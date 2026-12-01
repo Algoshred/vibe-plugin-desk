@@ -1,7 +1,11 @@
 # =============================================================================
 # Manual unpublish of @vibecontrols/vibe-plugin-desk versions from npmjs.
 # =============================================================================
-# Uses the same NPM_TOKEN granular token as release.yml.
+# Note (BOFF-17508): release.yml publishes through npm trusted publishing
+# (OIDC) and no longer holds an npm token. npm unpublish and npm deprecate are
+# not trusted-publishing operations and npm tokens can no longer perform them,
+# so a maintainer runs them from their own npm session with 2FA instead of
+# dispatching this workflow.
 # Within the npm 72-hour unpublish window; after that, falls back to deprecate.
 # =============================================================================
 
