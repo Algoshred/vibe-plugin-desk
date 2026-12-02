@@ -32,6 +32,14 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 export const DESK_PROVIDER_TYPE = "desk";
 
+/** The actions a takeover on the live-view stream can send (`input`). */
+const STREAM_INPUT_ACTIONS: ReadonlySet<DeskActionType> = new Set([
+  "click",
+  "scroll",
+  "type",
+  "key",
+]);
+
 /** Agent config keys (`vibe config set <key> <value>`). */
 export const DESK_CONFIG = {
   /** Must be "on" before any action runs. Off by default (spec §5.8). */
@@ -408,6 +416,186 @@ export class DeskManager {
   }
 
   /**
+   * The highest fencing token the provider has seen for a desk, or null
+   * before its first action. The live-view stream uses it to notice that the
+   * lease it was opened for has been fenced out.
+   */
+  async fenceOf(deskId: string, provider?: string): Promise<bigint | null> {
+    const pluginName = await this.resolveProviderName(provider);
+    return this.guardFor(pluginName).fenceOf(deskId);
+  }
+
+  /**
+   * One screen frame for the live-view stream (BOFF-16552).
+   *
+   * The same safety rules as an action apply (remote control on, kill switch
+   * off, a token that is not below the desk's fence), but a frame is not an
+   * action: it neither raises the fence (watching never moves the lease) nor
+   * takes an idempotency slot (frames would push the Steward's own entries
+   * out), and it is not audited one by one (the stream audits a summary when
+   * it closes). The image itself is never audited or logged.
+   */
+  async capture(
+    deskId: string,
+    fencingToken: string,
+    options: { provider?: string; timeoutMs: number },
+  ): Promise<DeskActResult> {
+    const refuse = (
+      code: NonNullable<DeskActResult["error"]>["code"],
+      message: string,
+    ): DeskActResult => ({
+      ok: false,
+      provenance: "UNTRUSTED",
+      error: { code, message },
+    });
+    if (this.stopped)
+      return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+    const pluginName = await this.resolveProviderName(options.provider);
+    await this.refreshSafety();
+    if (this.killSwitchEngaged) {
+      return refuse("KILL_SWITCH", "the kill switch was pressed");
+    }
+    if (!this.consent) {
+      return refuse(
+        "LOCAL_CONSENT_OFF",
+        "remote control is off on this machine",
+      );
+    }
+    const fence = this.guardFor(pluginName).fenceOf(deskId);
+    if (fence !== null && BigInt(fencingToken) < fence) {
+      return refuse(
+        "STALE_FENCING_TOKEN",
+        `fencing token ${fencingToken} is below the desk's fence`,
+      );
+    }
+    const backend = this.backendOf(pluginName);
+    if (!backend || !backend.actions.includes("screenshot")) {
+      return refuse(
+        "DESK_OFFLINE",
+        `desk provider '${pluginName}' cannot take screenshots`,
+      );
+    }
+    const timeout = AbortSignal.timeout(options.timeoutMs);
+    const action: DeskAction = { type: "screenshot" };
+    // Registered as the caller's signal so a backend that ignores its signal
+    // is still answered TIMEOUT when the frame budget runs out.
+    this.callerSignals.set(action, timeout);
+    try {
+      const result = await this.runCancellable(backend, action, {
+        deskId,
+        signal: timeout,
+        paths: {},
+      });
+      // The fence may have moved while the screenshot was taken (a takeover):
+      // the image may then show what happened after this lease ended.
+      const after = this.guardFor(pluginName).fenceOf(deskId);
+      if (after !== null && BigInt(fencingToken) < after) {
+        return refuse(
+          "STALE_FENCING_TOKEN",
+          `fencing token ${fencingToken} was fenced out during the capture`,
+        );
+      }
+      return { ...result, provenance: "UNTRUSTED" };
+    } catch (err) {
+      return refuse(
+        "DESK_OFFLINE",
+        err instanceof Error ? err.message : "the screenshot failed",
+      );
+    }
+  }
+
+  /**
+   * One input action from a takeover on the live-view stream (BOFF-16552).
+   *
+   * The safety rules of an action apply (remote control on, kill switch off,
+   * a token that is not below the desk's fence, an action the provider
+   * supports, a timeout), and the token becomes the desk's fence, so a
+   * takeover fences the Steward out exactly as an action would. Two things
+   * differ from `act`, on purpose:
+   *
+   * - It is not audited one by one. A `desk.act` event per keystroke would
+   *   record the count and timing of everything the person typed, a password
+   *   included. The stream audits a summary (with an input count) when it
+   *   closes.
+   * - It takes no idempotency slot. Stream input is never retried, and one
+   *   slot per keystroke would push the Steward's own entries out.
+   *
+   * Only pointer, scroll and keyboard actions are accepted: they touch no
+   * file, so the workspace-folder confinement of `act` does not apply.
+   */
+  async input(
+    deskId: string,
+    fencingToken: string,
+    action: DeskAction,
+    options: { provider?: string; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<DeskActResult> {
+    const refuse = (
+      code: NonNullable<DeskActResult["error"]>["code"],
+      message: string,
+    ): DeskActResult => ({
+      ok: false,
+      provenance: "UNTRUSTED",
+      error: { code, message },
+    });
+    if (!STREAM_INPUT_ACTIONS.has(action.type)) {
+      return refuse(
+        "DESK_OFFLINE",
+        `${action.type} is not a live-view input action`,
+      );
+    }
+    if (this.stopped)
+      return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+    const pluginName = await this.resolveProviderName(options.provider);
+    await this.refreshSafety();
+    if (this.killSwitchEngaged) {
+      return refuse("KILL_SWITCH", "the kill switch was pressed");
+    }
+    if (!this.consent) {
+      return refuse(
+        "LOCAL_CONSENT_OFF",
+        "remote control is off on this machine",
+      );
+    }
+    const guard = this.guardFor(pluginName);
+    const fence = guard.fenceOf(deskId);
+    if (fence !== null && BigInt(fencingToken) < fence) {
+      return refuse(
+        "STALE_FENCING_TOKEN",
+        `fencing token ${fencingToken} is below the desk's fence`,
+      );
+    }
+    const backend = this.backendOf(pluginName);
+    if (!backend || !backend.actions.includes(action.type)) {
+      return refuse(
+        "DESK_OFFLINE",
+        `desk provider '${pluginName}' cannot ${action.type}`,
+      );
+    }
+    // The takeover's token is the desk's fence from now on.
+    guard.raiseFence(deskId, fencingToken);
+    const timeout = AbortSignal.timeout(options.timeoutMs);
+    const caller = options.signal
+      ? AbortSignal.any([timeout, options.signal])
+      : timeout;
+    // Registered as the caller's signal so a backend that ignores its signal
+    // is still answered when the stream ends or the input times out.
+    this.callerSignals.set(action, caller);
+    try {
+      const result = await this.runCancellable(backend, action, {
+        deskId,
+        signal: caller,
+        paths: {},
+      });
+      return { ...result, provenance: "UNTRUSTED" };
+    } catch (err) {
+      return refuse(
+        "DESK_OFFLINE",
+        err instanceof Error ? err.message : "the input failed",
+      );
+    }
+  }
+
+  /**
    * A person took over the desk, or the lease moved: every fencing token
    * below `token` is now stale on that provider.
    */
@@ -423,6 +611,11 @@ export class DeskManager {
       deskId,
       token: String(token),
     });
+  }
+
+  /** Record an audit event. Callers pass ids, types and counts, never payloads. */
+  audit(event: string, payload: Record<string, unknown>): void {
+    this.host?.audit?.emit(event, payload);
   }
 
   /** Current safety state, for `GET /health` and `vibe status`. */

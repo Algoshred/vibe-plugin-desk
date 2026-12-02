@@ -8,6 +8,10 @@
  *                                               idempotencyKey, timeoutMs, action }
  *   POST /fence      raise a desk's fence    { provider?, deskId, fencingToken }
  *
+ * The live view and takeover WebSocket, `GET /api/desk/stream` (BOFF-16552),
+ * is served by the agent itself and backed by the `desk` / `stream` service
+ * (stream.ts): a plugin router cannot upgrade a connection.
+ *
  * Own-machine safety (BOFF-16567), for the person who owns this agent:
  *
  *   GET  /session                       the Steward in control, or null

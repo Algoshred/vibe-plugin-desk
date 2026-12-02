@@ -48,6 +48,7 @@ import { DeskManager } from "./manager.js";
 import { DeskRemote } from "./remote.js";
 import { createDeskRoutes } from "./routes.js";
 import { DeskSafety, SESSION_FILE } from "./safety.js";
+import { createDeskStreamService } from "./stream.js";
 
 const PLUGIN_NAME = "desk";
 
@@ -145,6 +146,13 @@ export const createPlugin: VibePluginFactory = (
         "remote",
         remote,
       );
+      // The live view and takeover stream (BOFF-16552). The agent owns the
+      // `/api/desk/stream` socket, authenticates it and calls this service.
+      hostServices.serviceRegistry?.registerService?.(
+        PLUGIN_NAME,
+        "stream",
+        createDeskStreamService(manager, { log }),
+      );
       // Providers with their own stop control (the macOS menu bar item and
       // hotkey) press the kill switch here. Only pressing is offered:
       // releasing it stays with the person (CLI or the owner-authenticated
@@ -206,6 +214,18 @@ export {
   type DeskSessionEvent,
   SAFETY_LIMITS,
 } from "./safety.js";
+export {
+  createDeskStreamService,
+  DESK_STREAM_CLOSE,
+  type DeskLeaseHolder,
+  type DeskStreamConnection,
+  type DeskStreamMode,
+  type DeskStreamOptions,
+  type DeskStreamRequest,
+  type DeskStreamService,
+  parseStreamHeaders,
+  translateInput,
+} from "./stream.js";
 export {
   DESK_CONFIG,
   DESK_PROVIDER_TYPE,
