@@ -361,6 +361,8 @@ export class DeskStreamSession {
   private failures = 0;
   private pendingInputs = 0;
   private inputChain: Promise<void> = Promise.resolve();
+  /** Aborts the input action in flight when the stream ends. */
+  private readonly inputAbort = new AbortController();
   private frames = 0;
   private skipped = 0;
   private inputs = 0;
@@ -521,6 +523,7 @@ export class DeskStreamSession {
           action,
         },
         provider,
+        { signal: this.inputAbort.signal },
       );
     } catch {
       this.close(DESK_STREAM_CLOSE.UNAVAILABLE);
@@ -558,6 +561,8 @@ export class DeskStreamSession {
     if (this.deadline) clearTimeout(this.deadline);
     this.timer = null;
     this.deadline = null;
+    // An input already running for this lease must not land after it ended.
+    this.inputAbort.abort();
     // Ids, mode and counts only: never a frame or what was typed.
     const summary = {
       deskId: this.request.deskId,

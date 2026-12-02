@@ -478,6 +478,15 @@ export class DeskManager {
         signal: timeout,
         paths: {},
       });
+      // The fence may have moved while the screenshot was taken (a takeover):
+      // the image may then show what happened after this lease ended.
+      const after = this.guardFor(pluginName).fenceOf(deskId);
+      if (after !== null && BigInt(fencingToken) < after) {
+        return refuse(
+          "STALE_FENCING_TOKEN",
+          `fencing token ${fencingToken} was fenced out during the capture`,
+        );
+      }
       return { ...result, provenance: "UNTRUSTED" };
     } catch (err) {
       return refuse(

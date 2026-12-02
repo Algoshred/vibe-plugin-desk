@@ -547,6 +547,49 @@ describe("DeskStreamSession", () => {
     expect(summary?.payload?.["inputs"]).toBe(7);
   });
 
+  it("drops a frame taken while the fence moved", async () => {
+    let raise: () => Promise<void> = async () => undefined;
+    const ctx = await setup(undefined, async (action) => {
+      if (action.type === "screenshot") await raise();
+      return { ok: true, screenshotPng: png(10, 10) };
+    });
+    raise = () => ctx.manager.raiseFence("desk-1", "9");
+    const result = await ctx.manager.capture("desk-1", "5", {
+      timeoutMs: 1000,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("STALE_FENCING_TOKEN");
+    expect(result.screenshotPng).toBeUndefined();
+  });
+
+  it("aborts the input in flight when the stream ends", async () => {
+    let seen: AbortSignal | undefined;
+    const ctx = await setup(undefined, async (action) => {
+      if (action.type === "screenshot") return { ok: true };
+      // Never finishes on its own: only the abort ends it.
+      return new Promise<DeskBackendResult>(() => undefined);
+    });
+    const original = ctx.manager.act.bind(ctx.manager);
+    ctx.manager.act = (request, provider, options) => {
+      seen = options?.signal;
+      return original(request, provider, options);
+    };
+    const s = fakeSocket();
+    const session = new DeskStreamSession(ctx.manager, s.socket, control, {
+      frameIntervalMs: 5_000,
+    });
+    session.message({
+      type: "key",
+      action: "down",
+      key: "Enter",
+      code: "Enter",
+    });
+    await until(() => seen !== undefined);
+    expect(seen?.aborted).toBe(false);
+    session.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+    expect(seen?.aborted).toBe(true);
+  });
+
   it("closes with 4410 when input meets a higher fence", async () => {
     const ctx = await setup();
     await ctx.manager.raiseFence("desk-1", "7");
