@@ -27,7 +27,7 @@ Every provider is wrapped in the desk guard from `@vibecontrols/plugin-sdk/desk`
 
 ## Configuration
 
-Set these with `vibe config set <key> <value>`:
+Set these with `vibe config --set <key>=<value>`, for example `vibe config --set desk.remote-control=on`:
 
 | Key                     | Default                             | Meaning                                                        |
 | ----------------------- | ----------------------------------- | -------------------------------------------------------------- |
