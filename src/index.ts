@@ -179,7 +179,7 @@ export const createPlugin: VibePluginFactory = (
     metaProviders: DESK_PROVIDERS,
     provisionProviders: (hostServices: HostServices) =>
       provisionMetaProviders(hostServices, DESK_PROVIDERS),
-    createRoutes: () => createDeskRoutes(manager, safety),
+    createRoutes: () => createDeskRoutes(manager, safety, { log }),
     onCliSetup: (program: unknown) => {
       // The agent passes its commander program; only the methods in
       // CliCommand are used.
@@ -206,6 +206,15 @@ export {
   type DeskSessionEvent,
   SAFETY_LIMITS,
 } from "./safety.js";
+export {
+  DESK_STREAM_CLOSE,
+  type DeskLeaseHolder,
+  type DeskStreamMode,
+  type DeskStreamOptions,
+  type DeskStreamRequest,
+  parseStreamHeaders,
+  translateInput,
+} from "./stream.js";
 export {
   DESK_CONFIG,
   DESK_PROVIDER_TYPE,

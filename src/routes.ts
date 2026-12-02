@@ -7,6 +7,7 @@
  *   POST /act        run one action          { provider?, deskId, fencingToken,
  *                                               idempotencyKey, timeoutMs, action }
  *   POST /fence      raise a desk's fence    { provider?, deskId, fencingToken }
+ *   GET  /stream     WebSocket: live view and takeover (BOFF-16552, stream.ts)
  *
  * Own-machine safety (BOFF-16567), for the person who owns this agent:
  *
@@ -27,12 +28,14 @@ import type {
   DeskActRequest,
   DeskActResult,
 } from "@vibecontrols/plugin-sdk/desk";
+import type { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { Elysia } from "elysia";
 
 import { DESK_LIMITS, type ParseResult, parseDeskAction } from "./actions.js";
 import { ConsentError } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import type { DeskSafety } from "./safety.js";
+import { createDeskStreamRoute, type DeskStreamOptions } from "./stream.js";
 
 type Body = Record<string, unknown>;
 
@@ -118,7 +121,11 @@ export function toWire(result: DeskActResult): Record<string, unknown> {
     : rest;
 }
 
-export function createDeskRoutes(manager: DeskManager, safety?: DeskSafety) {
+export function createDeskRoutes(
+  manager: DeskManager,
+  safety?: DeskSafety,
+  stream: { options?: DeskStreamOptions; log?: BoundLogger } = {},
+) {
   const fail = (
     set: { status?: number | string },
     status: number,
@@ -134,81 +141,88 @@ export function createDeskRoutes(manager: DeskManager, safety?: DeskSafety) {
     return fail(set, 500, "desk request failed");
   };
 
-  return new Elysia()
-    .get("/providers", () => ({ providers: manager.listProviders() }))
+  return (
+    new Elysia()
+      // Live view and takeover (BOFF-16552): a WebSocket, see stream.ts.
+      .use(createDeskStreamRoute(manager, stream))
 
-    .get("/health", () => manager.health())
+      .get("/providers", () => ({ providers: manager.listProviders() }))
 
-    .post("/act", async ({ body, set }) => {
-      const parsed = parseActBody(body);
-      if (!parsed.ok) return fail(set, 400, parsed.error);
-      try {
-        const result = await manager.act(
-          parsed.value.request,
-          parsed.value.provider,
-        );
-        return toWire(result);
-      } catch (err) {
-        return managerFailure(set, err);
-      }
-    })
+      .get("/health", () => manager.health())
 
-    .get("/session", () => ({ inControl: safety?.current() ?? null }))
+      .post("/act", async ({ body, set }) => {
+        const parsed = parseActBody(body);
+        if (!parsed.ok) return fail(set, 400, parsed.error);
+        try {
+          const result = await manager.act(
+            parsed.value.request,
+            parsed.value.provider,
+          );
+          return toWire(result);
+        } catch (err) {
+          return managerFailure(set, err);
+        }
+      })
 
-    .get("/consent", ({ set }) =>
-      safety ? safety.store.read() : fail(set, 503, "desk safety is not ready"),
-    )
+      .get("/session", () => ({ inControl: safety?.current() ?? null }))
 
-    .post("/consent/:stewardId/approve", ({ params, body, set }) => {
-      if (!safety) return fail(set, 503, "desk safety is not ready");
-      const apps = isBody(body) ? body["apps"] : undefined;
-      if (
-        apps !== undefined &&
-        (!Array.isArray(apps) || !apps.every((a) => typeof a === "string"))
-      ) {
-        return fail(set, 400, "apps must be a list of app names");
-      }
-      try {
-        return { approval: safety.approve(params.stewardId, apps) };
-      } catch (err) {
-        if (err instanceof ConsentError) return fail(set, 404, err.message);
-        throw err;
-      }
-    })
+      .get("/consent", ({ set }) =>
+        safety
+          ? safety.store.read()
+          : fail(set, 503, "desk safety is not ready"),
+      )
 
-    .post("/consent/:stewardId/revoke", ({ params, set }) =>
-      safety
-        ? { revoked: safety.revoke(params.stewardId) }
-        : fail(set, 503, "desk safety is not ready"),
-    )
+      .post("/consent/:stewardId/approve", ({ params, body, set }) => {
+        if (!safety) return fail(set, 503, "desk safety is not ready");
+        const apps = isBody(body) ? body["apps"] : undefined;
+        if (
+          apps !== undefined &&
+          (!Array.isArray(apps) || !apps.every((a) => typeof a === "string"))
+        ) {
+          return fail(set, 400, "apps must be a list of app names");
+        }
+        try {
+          return { approval: safety.approve(params.stewardId, apps) };
+        } catch (err) {
+          if (err instanceof ConsentError) return fail(set, 404, err.message);
+          throw err;
+        }
+      })
 
-    .post("/kill", ({ set }) => {
-      if (!safety) return fail(set, 503, "desk safety is not ready");
-      safety.kill("api");
-      return { ok: true };
-    })
+      .post("/consent/:stewardId/revoke", ({ params, set }) =>
+        safety
+          ? { revoked: safety.revoke(params.stewardId) }
+          : fail(set, 503, "desk safety is not ready"),
+      )
 
-    .post("/resume", ({ set }) => {
-      if (!safety) return fail(set, 503, "desk safety is not ready");
-      safety.resume();
-      return { ok: true };
-    })
-
-    .post("/fence", async ({ body, set }) => {
-      if (!isBody(body)) return fail(set, 400, "body must be a JSON object");
-      const deskId = id(body, "deskId");
-      if (!deskId) return fail(set, 400, "deskId is required");
-      const fencingToken = token(body);
-      if (!fencingToken)
-        return fail(set, 400, "fencingToken must be a decimal string");
-      const name = provider(body);
-      if (name === null)
-        return fail(set, 400, "provider must be a plugin name");
-      try {
-        await manager.raiseFence(deskId, fencingToken, name);
+      .post("/kill", ({ set }) => {
+        if (!safety) return fail(set, 503, "desk safety is not ready");
+        safety.kill("api");
         return { ok: true };
-      } catch (err) {
-        return managerFailure(set, err);
-      }
-    });
+      })
+
+      .post("/resume", ({ set }) => {
+        if (!safety) return fail(set, 503, "desk safety is not ready");
+        safety.resume();
+        return { ok: true };
+      })
+
+      .post("/fence", async ({ body, set }) => {
+        if (!isBody(body)) return fail(set, 400, "body must be a JSON object");
+        const deskId = id(body, "deskId");
+        if (!deskId) return fail(set, 400, "deskId is required");
+        const fencingToken = token(body);
+        if (!fencingToken)
+          return fail(set, 400, "fencingToken must be a decimal string");
+        const name = provider(body);
+        if (name === null)
+          return fail(set, 400, "provider must be a plugin name");
+        try {
+          await manager.raiseFence(deskId, fencingToken, name);
+          return { ok: true };
+        } catch (err) {
+          return managerFailure(set, err);
+        }
+      })
+  );
 }
