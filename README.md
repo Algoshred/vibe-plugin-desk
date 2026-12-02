@@ -74,7 +74,7 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 | `POST /consent/:stewardId/approve` | Approve a pending request (`{ "apps"?: [...] }`)                |
 | `POST /consent/:stewardId/revoke`  | Withdraw an approval                                            |
 | `POST /kill` / `POST /resume`      | Press or release the kill switch                                |
-| `GET /stream` (WebSocket)          | Live view and takeover of a desk (see below)                    |
+| `GET /stream` (WebSocket)          | Live view and takeover of a desk, served by the agent (below)   |
 
 `POST /act` body:
 
@@ -91,11 +91,11 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 
 `fencingToken` is a decimal string, because JSON has no big integers. A screenshot comes back as `screenshotPngBase64`. A request that is not valid gets `400`. A desk-level refusal (stale token, kill switch, outside the folder) gets `200` with `ok: false` and an `error.code`.
 
-Other plugins reach the same manager in process as the `desk` / `manager` service.
+Other plugins reach the same manager in process as the `desk` / `manager` service, and the agent reaches the live view stream as the `desk` / `stream` service.
 
 ## Live view and takeover stream
 
-`GET /api/desk/stream` is a WebSocket for BotManor's live view and takeover (BOFF-16552). It sits behind the agent's authentication like every other desk route. On a cloud desk only wspace-sandbox-svc can reach it, after wspace-botmanor-svc has checked the desk lease.
+`GET /api/desk/stream` is a WebSocket for BotManor's live view and takeover (BOFF-16552). The agent owns the socket, because the plugin router behind the agent's `/api/*` catch-all cannot upgrade a connection, and it hands each accepted socket to this plugin's `desk` / `stream` service. The socket needs `@vibecontrols/agent` with the desk stream socket (BOFF-16552). The agent authenticates the upgrade like any other request and requires the `mutate` scope (or the administrator key) for it, because a control stream clicks and types. On a cloud desk only wspace-sandbox-svc can reach it, after wspace-botmanor-svc has checked the desk lease.
 
 The upgrade request names the stream in headers:
 
@@ -107,10 +107,10 @@ The upgrade request names the stream in headers:
 | `x-desk-lease-holder`  | `RUN` (a Steward) or `PERSON` (a takeover) |
 | `x-desk-provider`      | Optional: the desk provider plugin to use  |
 
-- **Frames.** The stream sends one binary message per screen image (PNG, as the providers capture it), two per second by default. It skips a frame rather than queue it when the viewer falls behind. A frame is not an action: it does not move the fence, does not use an idempotency slot and is not audited one by one.
-- **Input.** Only a `control` stream on a `PERSON` lease takes input. The viewer sends small JSON messages (`pointer`, `wheel`, `key`, with positions as fractions of the screen), and the stream turns them into `click`, `scroll`, `type` and `key` actions under the stream's fencing token. A takeover therefore fences the Steward out exactly as its own actions would. A `view` stream closes on any input.
+- **Frames.** The stream sends one binary message per screen image, two per second by default. The providers capture PNG, and the stream re-encodes each frame as JPEG at quality 65 (`frameFormat` and `jpegQuality` stream options) with the runtime's `Bun.Image`, which is several times smaller for a desktop. When the runtime cannot encode, the stream sends the PNG instead. Pointer positions are always scaled to the captured screen size. The stream skips a frame rather than queue it when the viewer falls behind. A frame is not an action: it does not move the fence, does not use an idempotency slot and is not audited one by one.
+- **Input.** Only a `control` stream on a `PERSON` lease takes input. The viewer sends small JSON messages (`pointer`, `wheel`, `key`, with positions as fractions of the screen), and the stream turns them into `click`, `scroll`, `type` and `key` actions under the stream's fencing token. A takeover therefore fences the Steward out exactly as its own actions would. Input is not audited one key at a time and takes no idempotency slot, so the Steward's own idempotency entries are kept. A `view` stream closes on any input.
 - **Ending.** The stream closes with `4410` as soon as the desk's fence passes its token (the lease moved on), and with `4503` when the kill switch is pressed, remote control is off or the desk cannot take screenshots. `4400` is a bad request, `4403` input or control that is not allowed, `4429` too much input.
-- **Privacy.** What a person types during a takeover goes to the provider and nowhere else. It is never logged or audited. When the stream closes it audits `desk.stream` with the desk, mode, holder, counts and close code only.
+- **Privacy.** What a person types during a takeover goes to the provider and nowhere else. It is never logged or audited, and no event is recorded per key, so the audit holds neither the length nor the timing of what was typed. When the stream closes it audits `desk.stream` with the desk, mode, holder, counts and close code only.
 
 ## Actions
 

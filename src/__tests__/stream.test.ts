@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { rmSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 
 import type {
   DeskAction,
@@ -9,15 +10,17 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { Elysia } from "elysia";
 
 import { DESK_CONFIG, DeskManager } from "../manager.js";
-import { createDeskRoutes } from "../routes.js";
 import {
+  createDeskStreamService,
   DESK_STREAM_CLOSE,
   DeskStreamSession,
+  type DeskStreamConnection,
   type DeskStreamOptions,
   type DeskStreamRequest,
   newInputState,
   parseStreamHeaders,
   pngSize,
+  runtimeJpegEncoder,
   translateInput,
 } from "../stream.js";
 import { fakeBackend, fakeHost, tempDir } from "./helpers.js";
@@ -37,6 +40,52 @@ function png(width: number, height: number): Uint8Array {
   return bytes;
 }
 
+/** A real, decodable PNG: a solid grey image of the given size. */
+function realPng(width: number, height: number): Uint8Array {
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc = (bytes: Uint8Array) => {
+    let c = 0xffffffff;
+    for (const b of bytes) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, data.length);
+    out.set(new TextEncoder().encode(type), 4);
+    out.set(data, 8);
+    view.setUint32(8 + data.length, crc(out.subarray(4, 8 + data.length)));
+    return out;
+  };
+  const header = new Uint8Array(13);
+  const hv = new DataView(header.buffer);
+  hv.setUint32(0, width);
+  hv.setUint32(4, height);
+  header.set([8, 0, 0, 0, 0], 8); // 8-bit greyscale
+  const raw = new Uint8Array(height * (width + 1)).fill(128);
+  for (let y = 0; y < height; y += 1) raw[y * (width + 1)] = 0; // filter: none
+  const parts = [
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", new Uint8Array(deflateSync(raw))),
+    chunk("IEND", new Uint8Array()),
+  ];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+const isJpeg = (bytes: Uint8Array) =>
+  bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function until(check: () => boolean, ms = 2000): Promise<void> {
@@ -50,6 +99,7 @@ async function until(check: () => boolean, ms = 2000): Promise<void> {
 async function setup(
   config: Record<string, string> = { [DESK_CONFIG.remoteControl]: "on" },
   act?: (action: DeskAction) => Promise<DeskBackendResult>,
+  screen: () => Uint8Array = () => png(1001, 501),
 ) {
   const dataDir = tempDir();
   dirs.push(dataDir);
@@ -59,7 +109,7 @@ async function setup(
       calls.push(action);
       if (act) return act(action);
       return action.type === "screenshot"
-        ? { ok: true, screenshotPng: png(1001, 501) }
+        ? { ok: true, screenshotPng: screen() }
         : { ok: true };
     },
   });
@@ -102,7 +152,8 @@ const control: DeskStreamRequest = {
   mode: "control",
   holder: "PERSON",
 };
-const fast: DeskStreamOptions = { frameIntervalMs: 100 };
+/** Fast frames, sent as captured (the fake PNG headers cannot be decoded). */
+const fast: DeskStreamOptions = { frameIntervalMs: 100, frameFormat: "png" };
 
 describe("parseStreamHeaders", () => {
   const base = {
@@ -543,6 +594,9 @@ describe("DeskStreamSession", () => {
       expect(everything).not.toContain(`"${key}"`);
     }
     expect(everything).not.toContain("hunter2");
+    // Not even one event per key: the count and timing of keystrokes would
+    // leak the length and rhythm of a password.
+    expect(ctx.audit.some((a) => a.event === "desk.act")).toBe(false);
     const summary = ctx.audit.find((a) => a.event === "desk.stream");
     expect(summary?.payload?.["inputs"]).toBe(7);
   });
@@ -569,10 +623,10 @@ describe("DeskStreamSession", () => {
       // Never finishes on its own: only the abort ends it.
       return new Promise<DeskBackendResult>(() => undefined);
     });
-    const original = ctx.manager.act.bind(ctx.manager);
-    ctx.manager.act = (request, provider, options) => {
-      seen = options?.signal;
-      return original(request, provider, options);
+    const original = ctx.manager.input.bind(ctx.manager);
+    ctx.manager.input = (deskId, token, action, options) => {
+      seen = options.signal;
+      return original(deskId, token, action, options);
     };
     const s = fakeSocket();
     const session = new DeskStreamSession(ctx.manager, s.socket, control, {
@@ -673,14 +727,289 @@ describe("DeskStreamSession", () => {
   });
 });
 
-describe("GET /stream over a real WebSocket", () => {
+describe("frame encoding", () => {
+  it("sends JPEG frames and still scales input to the captured screen", async () => {
+    const encoder = runtimeJpegEncoder();
+    expect(encoder).not.toBeNull();
+    const ctx = await setup(undefined, undefined, () => realPng(201, 101));
+    const s = fakeSocket();
+    const session = new DeskStreamSession(
+      ctx.manager,
+      s.socket,
+      control,
+      { frameIntervalMs: 100 },
+      undefined,
+      encoder,
+    );
+    session.start();
+    await until(() => s.sent.length >= 1);
+    expect(isJpeg(s.sent[0]!)).toBe(true);
+    session.message({ type: "pointer", action: "down", x: 1, y: 1, button: 0 });
+    session.message({ type: "pointer", action: "up", x: 1, y: 1, button: 0 });
+    await until(() => ctx.calls.some((c) => c.type === "click"));
+    expect(ctx.calls.find((c) => c.type === "click")).toEqual({
+      type: "click",
+      target: { by: "point", x: 200, y: 100 },
+    });
+    session.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+  });
+
+  it("passes the quality through, clamped", async () => {
+    const qualities: number[] = [];
+    const ctx = await setup();
+    const s = fakeSocket();
+    const session = new DeskStreamSession(
+      ctx.manager,
+      s.socket,
+      view,
+      { frameIntervalMs: 100, jpegQuality: 250 },
+      undefined,
+      async (_png, quality) => {
+        qualities.push(quality);
+        return new Uint8Array([0xff, 0xd8, 0xff]);
+      },
+    );
+    session.start();
+    await until(() => s.sent.length >= 1);
+    session.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+    expect(qualities[0]).toBe(100);
+    expect([...s.sent[0]!]).toEqual([0xff, 0xd8, 0xff]);
+  });
+
+  it("falls back to PNG for the rest of the stream when encoding fails", async () => {
+    const ctx = await setup();
+    const warnings: string[] = [];
+    const record = (_source: string, message: string) =>
+      void warnings.push(message);
+    const log = new BoundLogger(
+      {
+        info: () => undefined,
+        warn: record,
+        error: record,
+        debug: () => undefined,
+      },
+      "desk",
+    );
+    let attempts = 0;
+    const s = fakeSocket();
+    const session = new DeskStreamSession(
+      ctx.manager,
+      s.socket,
+      view,
+      { frameIntervalMs: 100 },
+      log,
+      async () => {
+        attempts += 1;
+        throw new Error("no codec");
+      },
+    );
+    session.start();
+    await until(() => s.sent.length >= 2);
+    session.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+    expect(attempts).toBe(1);
+    expect(pngSize(s.sent[1]!)).toEqual({ width: 1001, height: 501 });
+    expect(warnings.filter((w) => w.includes("fall back to PNG"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("sends a non-PNG capture unchanged, and PNG when asked to", async () => {
+    let encoded = 0;
+    const encoder = async () => {
+      encoded += 1;
+      return new Uint8Array([0xff, 0xd8, 0xff]);
+    };
+    const other = await setup(
+      undefined,
+      undefined,
+      () => new Uint8Array([1, 2, 3, 4]),
+    );
+    const s1 = fakeSocket();
+    const first = new DeskStreamSession(
+      other.manager,
+      s1.socket,
+      view,
+      { frameIntervalMs: 100 },
+      undefined,
+      encoder,
+    );
+    first.start();
+    await until(() => s1.sent.length >= 1);
+    first.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+    expect([...s1.sent[0]!]).toEqual([1, 2, 3, 4]);
+
+    const ctx = await setup();
+    const s2 = fakeSocket();
+    const second = new DeskStreamSession(
+      ctx.manager,
+      s2.socket,
+      view,
+      { frameIntervalMs: 100, frameFormat: "png" },
+      undefined,
+      encoder,
+    );
+    second.start();
+    await until(() => s2.sent.length >= 1);
+    second.close(DESK_STREAM_CLOSE.LEASE_ENDED);
+    expect(pngSize(s2.sent[0]!)).not.toBeNull();
+    expect(encoded).toBe(0);
+  });
+});
+
+describe("DeskManager.input", () => {
+  it("fences the Steward out without an audit event or an idempotency slot", async () => {
+    const ctx = await setup();
+    const result = await ctx.manager.input(
+      "desk-1",
+      "7",
+      { type: "type", text: "secret" },
+      { timeoutMs: 1000 },
+    );
+    expect(result).toMatchObject({ ok: true, provenance: "UNTRUSTED" });
+    expect(await ctx.manager.fenceOf("desk-1")).toBe(7n);
+    expect(ctx.audit).toHaveLength(0);
+    // The Steward's own action with a lower token is now stale.
+    const steward = await ctx.manager.act({
+      deskId: "desk-1",
+      fencingToken: "5",
+      idempotencyKey: "k1",
+      timeoutMs: 1000,
+      action: { type: "screenshot" },
+    });
+    expect(steward.error?.code).toBe("STALE_FENCING_TOKEN");
+  });
+
+  it("refuses what a takeover cannot send, and every safety stop", async () => {
+    const ctx = await setup();
+    const shell = await ctx.manager.input(
+      "desk-1",
+      "7",
+      { type: "shell", command: "id", timeoutMs: 1000 },
+      { timeoutMs: 1000 },
+    );
+    expect(shell.error?.code).toBe("DESK_OFFLINE");
+    expect(ctx.calls).toHaveLength(0);
+
+    await ctx.manager.raiseFence("desk-1", "9");
+    const stale = await ctx.manager.input(
+      "desk-1",
+      "7",
+      { type: "key", keys: ["Enter"] },
+      { timeoutMs: 1000 },
+    );
+    expect(stale.error?.code).toBe("STALE_FENCING_TOKEN");
+
+    ctx.manager.engageKillSwitch();
+    const killed = await ctx.manager.input(
+      "desk-1",
+      "9",
+      { type: "key", keys: ["Enter"] },
+      { timeoutMs: 1000 },
+    );
+    expect(killed.error?.code).toBe("KILL_SWITCH");
+
+    const off = await setup({});
+    const consent = await off.manager.input(
+      "desk-1",
+      "1",
+      { type: "key", keys: ["Enter"] },
+      { timeoutMs: 1000 },
+    );
+    expect(consent.error?.code).toBe("LOCAL_CONSENT_OFF");
+
+    off.manager.stop();
+    const stopped = await off.manager.input(
+      "desk-1",
+      "1",
+      { type: "key", keys: ["Enter"] },
+      { timeoutMs: 1000 },
+    );
+    expect(stopped.error?.code).toBe("DESK_OFFLINE");
+  });
+
+  it("refuses an action the provider cannot do, and a provider that fails", async () => {
+    const ctx = await setup(undefined, async (action) => {
+      if (action.type === "key") throw new Error("xdotool died");
+      return { ok: true };
+    });
+    const failed = await ctx.manager.input(
+      "desk-1",
+      "1",
+      { type: "key", keys: ["Enter"] },
+      { timeoutMs: 1000 },
+    );
+    expect(failed.error).toEqual({
+      code: "DESK_OFFLINE",
+      message: "xdotool died",
+    });
+
+    const dataDir = tempDir();
+    dirs.push(dataDir);
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    h.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      {
+        kind: "view-only",
+        actions: ["screenshot"],
+        act: async () => ({ ok: true }),
+      },
+      "desk-view",
+    );
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const cannot = await manager.input(
+      "desk-1",
+      "1",
+      { type: "click", target: { by: "point", x: 1, y: 1 } },
+      { timeoutMs: 1000 },
+    );
+    expect(cannot.error?.code).toBe("DESK_OFFLINE");
+  });
+});
+
+describe("the desk/stream service over a real WebSocket", () => {
+  /**
+   * A stand-in for the agent's `/api/desk/stream` socket
+   * (vibecontrols-agent src/ws/desk-stream.ws.ts), which owns the upgrade
+   * and calls the plugin's service.
+   */
   async function serve() {
     const ctx = await setup();
-    const app = new Elysia({ prefix: "/api/desk" }).use(
-      createDeskRoutes(ctx.manager, undefined, {
-        options: { frameIntervalMs: 100 },
-      }),
-    );
+    const service = createDeskStreamService(ctx.manager, {
+      options: { frameIntervalMs: 100 },
+      encoder: null,
+    });
+    const connections = new Map<object, DeskStreamConnection>();
+    interface Raw {
+      send(data: Uint8Array): number;
+      getBufferedAmount(): number;
+      close(code?: number, reason?: string): void;
+    }
+    const rawOf = (ws: unknown) => (ws as { raw: Raw }).raw;
+    const headersOf = (ws: unknown) =>
+      (ws as { data: { headers: Record<string, string | undefined> } }).data
+        .headers;
+    const app = new Elysia().ws("/api/desk/stream", {
+      open(ws) {
+        const raw = rawOf(ws);
+        const connection = service.open(
+          {
+            sendBinary: (data) => void raw.send(data),
+            bufferedAmount: () => raw.getBufferedAmount(),
+            close: (code, reason) => raw.close(code, reason),
+          },
+          headersOf(ws),
+        );
+        if (connection) connections.set(raw, connection);
+      },
+      message(ws, message) {
+        connections.get(rawOf(ws))?.message(message);
+      },
+      close(ws) {
+        connections.get(rawOf(ws))?.ended();
+        connections.delete(rawOf(ws));
+      },
+    });
     app.listen({ port: 0, hostname: "127.0.0.1" });
     const port = app.server?.port;
     return { ctx, app, url: `ws://127.0.0.1:${port}/api/desk/stream` };
@@ -700,7 +1029,7 @@ describe("GET /stream over a real WebSocket", () => {
     return { ws, frames, closed: () => closed };
   }
 
-  it("streams PNG frames and takes control input", async () => {
+  it("streams frames and takes control input", async () => {
     const { ctx, app, url } = await serve();
     try {
       const c = open(url, {

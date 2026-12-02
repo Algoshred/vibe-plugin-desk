@@ -1,7 +1,13 @@
 /**
  * Live view and takeover stream (BOFF-16552): `GET /api/desk/stream`, a
- * WebSocket, behind the agent's own authentication like every other desk
- * route.
+ * WebSocket.
+ *
+ * The agent owns the socket (vibecontrols-agent `src/ws/desk-stream.ws.ts`):
+ * plugin routes are reached through the agent's `/api/*` catch-all, which
+ * cannot upgrade a connection. The agent authenticates the upgrade with its
+ * global auth plugin, requires `mutate` (or the administrator key) for this
+ * path, and hands each accepted socket to this plugin's `desk` / `stream`
+ * service (`createDeskStreamService`).
  *
  * On a cloud desk the chain is:
  *
@@ -23,14 +29,18 @@
  *   x-desk-provider       optional: the desk provider plugin to use
  *
  * Frames to the client: each frame is one binary message holding a screen
- * image (PNG from the providers), sent at a bounded rate and only when the
- * client keeps up. Nothing else is sent.
+ * image, sent at a bounded rate and only when the client keeps up. The
+ * providers capture PNG; the stream re-encodes it as JPEG (quality 65 by
+ * default), which is several times smaller for a desktop, and falls back to
+ * the PNG when the runtime cannot encode. Nothing else is sent.
  *
  * Frames from the client (control mode only): small JSON messages, the
  * viewer's input vocabulary, with pointer positions as fractions of the
  * screen. They become desk actions (`click`, `scroll`, `type`, `key`) under
  * the stream's fencing token, so a takeover's input fences the Steward out
  * exactly as its actions would. In view mode any input closes the stream.
+ * Input is not audited one by one and takes no idempotency slot
+ * (`DeskManager.input`).
  *
  * Close codes: 4400 bad request, 4403 input or control not allowed, 4410 the
  * lease ended (the desk's fence moved past the stream's token), 4429 too much
@@ -39,14 +49,12 @@
  *
  * Privacy: what the person types during a takeover can be a password or a
  * one-time code. It is passed to the provider and nowhere else: it is never
- * logged, never audited (the audit holds action types and counts) and never
- * kept by the stream.
+ * logged, never audited (the stream's close summary holds an input count
+ * only, so not even the number or timing of keystrokes is recorded per key)
+ * and never kept by the stream.
  */
-import { randomUUID } from "node:crypto";
-
 import type { DeskAction } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
-import { Elysia } from "elysia";
 
 import { DESK_LIMITS, parseDeskAction } from "./actions.js";
 import type { DeskManager } from "./manager.js";
@@ -97,6 +105,10 @@ export interface DeskStreamOptions {
   maxPendingInputs?: number;
   /** Hard ceiling on one stream, whatever the hops before it allow. */
   maxSessionMs?: number;
+  /** Frame encoding sent to the viewer. Default `jpeg`. */
+  frameFormat?: "jpeg" | "png";
+  /** JPEG quality, 1 to 100. Default 65. */
+  jpegQuality?: number;
 }
 
 const DEFAULTS: Required<DeskStreamOptions> = {
@@ -107,6 +119,8 @@ const DEFAULTS: Required<DeskStreamOptions> = {
   maxCaptureFailures: 5,
   maxPendingInputs: 32,
   maxSessionMs: 15 * 60_000,
+  frameFormat: "jpeg",
+  jpegQuality: 65,
 };
 
 const MIN_INTERVAL_MS = 100;
@@ -169,6 +183,22 @@ export function pngSize(
   const width = view.getUint32(16);
   const height = view.getUint32(20);
   return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/** Something that encodes a PNG as JPEG; `Bun.Image` in the agent. */
+export type JpegEncoder = (
+  png: Uint8Array,
+  quality: number,
+) => Promise<Uint8Array>;
+
+/**
+ * The runtime's JPEG encoder: `Bun.Image` (Bun 1.4+, libjpeg-turbo on a
+ * worker thread). Null on a runtime without it; frames then stay PNG.
+ */
+export function runtimeJpegEncoder(): JpegEncoder | null {
+  const image = typeof Bun === "undefined" ? undefined : Bun.Image;
+  if (typeof image !== "function") return null;
+  return (png, quality) => new image(png).jpeg({ quality }).bytes();
 }
 
 /** Keys that only modify the next key. */
@@ -366,6 +396,8 @@ export class DeskStreamSession {
   private frames = 0;
   private skipped = 0;
   private inputs = 0;
+  /** Null once encoding failed: the rest of the stream sends PNG. */
+  private encoder: JpegEncoder | null;
 
   constructor(
     private readonly manager: DeskManager,
@@ -373,13 +405,19 @@ export class DeskStreamSession {
     readonly request: DeskStreamRequest,
     options: DeskStreamOptions = {},
     private readonly log?: BoundLogger,
+    encoder: JpegEncoder | null = runtimeJpegEncoder(),
   ) {
     const merged = { ...DEFAULTS, ...options };
     merged.frameIntervalMs = Math.min(
       MAX_INTERVAL_MS,
       Math.max(MIN_INTERVAL_MS, merged.frameIntervalMs),
     );
+    merged.jpegQuality = Math.min(
+      100,
+      Math.max(1, Math.round(merged.jpegQuality)),
+    );
     this.options = merged;
+    this.encoder = merged.frameFormat === "jpeg" ? encoder : null;
   }
 
   /** Begin sending frames. */
@@ -447,10 +485,14 @@ export class DeskStreamSession {
     if (this.closed) return;
     if (result.ok && result.screenshotPng && result.screenshotPng.length > 0) {
       this.failures = 0;
+      // Input positions are scaled to the captured screen, whatever the
+      // frame's encoding.
       const size = pngSize(result.screenshotPng);
       if (size) this.state.screen = size;
+      const frame = await this.encode(result.screenshotPng, size !== null);
+      if (this.closed) return;
       this.frames += 1;
-      this.socket.sendBinary(result.screenshotPng);
+      this.socket.sendBinary(frame);
       return;
     }
     const code = result.error?.code;
@@ -469,6 +511,25 @@ export class DeskStreamSession {
     this.failures += 1;
     if (this.failures >= this.options.maxCaptureFailures) {
       this.close(DESK_STREAM_CLOSE.UNAVAILABLE);
+    }
+  }
+
+  /** The frame to send: JPEG when possible, else the captured image. */
+  private async encode(
+    captured: Uint8Array,
+    isPng: boolean,
+  ): Promise<Uint8Array> {
+    const encoder = this.encoder;
+    if (!encoder || !isPng) return captured;
+    try {
+      return await encoder(captured, this.options.jpegQuality);
+    } catch (err) {
+      // One failure is enough: the runtime cannot encode, so stop trying.
+      this.encoder = null;
+      this.log?.warn(
+        `desk stream frames fall back to PNG: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return captured;
     }
   }
 
@@ -514,17 +575,12 @@ export class DeskStreamSession {
     const { deskId, fencingToken, provider } = this.request;
     let result;
     try {
-      result = await this.manager.act(
-        {
-          deskId,
-          fencingToken,
-          idempotencyKey: `stream-${randomUUID()}`,
-          timeoutMs: this.options.inputTimeoutMs,
-          action,
-        },
-        provider,
-        { signal: this.inputAbort.signal },
-      );
+      // Not `act`: no per-key audit event and no idempotency slot.
+      result = await this.manager.input(deskId, fencingToken, action, {
+        ...(provider ? { provider } : {}),
+        timeoutMs: this.options.inputTimeoutMs,
+        signal: this.inputAbort.signal,
+      });
     } catch {
       this.close(DESK_STREAM_CLOSE.UNAVAILABLE);
       return;
@@ -602,67 +658,56 @@ function decodeInput(data: unknown): unknown {
 }
 
 /**
- * The parts of Elysia's socket wrapper the route uses. Elysia types `ws` with
- * the whole route context, so the handlers narrow it to this shape; `raw` is
- * Bun's socket, used directly because Elysia's own `send` would JSON-encode
- * binary frames.
+ * One stream the plugin accepted, as the agent's socket sees it. Matches the
+ * agent's `DeskStreamConnection`.
  */
-interface WsLike {
-  data: unknown;
-  raw: {
-    send(data: Uint8Array): number;
-    getBufferedAmount(): number;
-    close(code?: number, reason?: string): void;
-  };
-}
-
-function headersOf(ws: WsLike): Headers {
-  const data = ws.data as { headers?: Headers } | undefined;
-  return data?.headers ?? {};
+export interface DeskStreamConnection {
+  /** A frame from the client: a parsed JSON value, text or bytes. */
+  message(data: unknown): void;
+  /** The client closed the socket. */
+  ended(): void;
 }
 
 /**
- * The `/stream` WebSocket route. The agent mounts it under `/api/desk`,
- * behind its API-key authentication.
+ * The `desk` / `stream` service the agent's `/api/desk/stream` socket calls.
+ * `open` returns null after closing the socket when it refuses the stream.
  */
-export function createDeskStreamRoute(
+export interface DeskStreamService {
+  open(
+    socket: StreamSocket,
+    headers: Record<string, string | undefined>,
+  ): DeskStreamConnection | null;
+}
+
+/** The stream service, registered by the plugin as `desk` / `stream`. */
+export function createDeskStreamService(
   manager: DeskManager,
-  deps: { options?: DeskStreamOptions; log?: BoundLogger } = {},
-) {
-  const sessions = new WeakMap<object, DeskStreamSession>();
-  return new Elysia().ws("/stream", {
-    // Input frames are small; anything large is not input.
-    maxPayloadLength: 64 * 1024,
-    idleTimeout: 120,
-    open(ws) {
-      const socket: WsLike = ws as unknown as WsLike;
-      const parsed = parseStreamHeaders(headersOf(socket));
+  deps: {
+    options?: DeskStreamOptions;
+    log?: BoundLogger;
+    encoder?: JpegEncoder | null;
+  } = {},
+): DeskStreamService {
+  return {
+    open(socket, headers) {
+      const parsed = parseStreamHeaders(headers);
       if (!parsed.ok) {
-        socket.raw.close(parsed.code, CLOSE_REASONS[parsed.code]);
-        return;
+        socket.close(parsed.code, CLOSE_REASONS[parsed.code]);
+        return null;
       }
       const session = new DeskStreamSession(
         manager,
-        {
-          sendBinary: (data) => void socket.raw.send(data),
-          bufferedAmount: () => socket.raw.getBufferedAmount(),
-          close: (code, reason) => socket.raw.close(code, reason),
-        },
+        socket,
         parsed.value,
         deps.options,
         deps.log,
+        deps.encoder === undefined ? runtimeJpegEncoder() : deps.encoder,
       );
-      sessions.set(socket.raw, session);
       session.start();
+      return {
+        message: (data) => session.message(data),
+        ended: () => session.ended(),
+      };
     },
-    message(ws, message) {
-      const socket: WsLike = ws as unknown as WsLike;
-      sessions.get(socket.raw)?.message(message);
-    },
-    close(ws) {
-      const socket: WsLike = ws as unknown as WsLike;
-      sessions.get(socket.raw)?.ended();
-      sessions.delete(socket.raw);
-    },
-  });
+  };
 }
