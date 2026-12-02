@@ -596,6 +596,12 @@ function decodeInput(data: unknown): unknown {
   return undefined;
 }
 
+/**
+ * The parts of Elysia's socket wrapper the route uses. Elysia types `ws` with
+ * the whole route context, so the handlers narrow it to this shape; `raw` is
+ * Bun's socket, used directly because Elysia's own `send` would JSON-encode
+ * binary frames.
+ */
 interface WsLike {
   data: unknown;
   raw: {
