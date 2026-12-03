@@ -4,11 +4,12 @@ The desk meta plugin for [VibeControls](https://vibecontrols.com). It lets a Bot
 
 The meta does not drive a screen itself. Desk providers do the work, and the meta routes each action to one of them:
 
-| Provider                       | Package                                              | Status  |
-| ------------------------------ | ---------------------------------------------------- | ------- |
-| Managed browser (Playwright)   | `@vibecontrols/vibe-plugin-desk-browser`             | planned |
-| Linux desktop (Xvfb + xdotool) | `@vibecontrols/vibe-plugin-desk-x11`                 | planned |
-| macOS, Windows                 | `vibe-plugin-desk-macos`, `vibe-plugin-desk-windows` | planned |
+| Provider                                 | Package                                  | Status                                                                        |
+| ---------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------- |
+| Managed browser (Playwright)             | `@vibecontrols/vibe-plugin-desk-browser` | available, opt-in                                                             |
+| Linux desktop (Xvfb + xdotool)           | `@vibecontrols/vibe-plugin-desk-x11`     | available, opt-in                                                             |
+| macOS (Accessibility + ScreenCaptureKit) | `@vibecontrols/vibe-plugin-desk-macos`   | available, opt-in (helper signed with Developer ID and notarised, BOFF-18070) |
+| Windows                                  | `vibe-plugin-desk-windows`               | planned                                                                       |
 
 No provider is installed by default. Each one is installed on purpose.
 
