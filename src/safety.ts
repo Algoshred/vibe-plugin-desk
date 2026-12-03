@@ -225,7 +225,7 @@ export class DeskSafety {
     try {
       const state = this.options.store.read();
       this.applyFileState(state);
-      // `vibe config set desk.kill-switch on` is the older switch; it must
+      // `vibe config --set desk.kill-switch=on` is the older switch; it must
       // stop actions in flight too, not only refuse new ones.
       await this.options.manager.health();
       const configKill =

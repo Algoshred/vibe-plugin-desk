@@ -40,7 +40,7 @@ const STREAM_INPUT_ACTIONS: ReadonlySet<DeskActionType> = new Set([
   "key",
 ]);
 
-/** Agent config keys (`vibe config set <key> <value>`). */
+/** Agent config keys (`vibe config --set <key>=<value>`). */
 export const DESK_CONFIG = {
   /** Must be "on" before any action runs. Off by default (spec §5.8). */
   remoteControl: "desk.remote-control",

@@ -10,7 +10,7 @@
  *   - `@vibecontrols/vibe-plugin-desk-x11`      a Linux desktop  (BOFF-16563)
  *   - `@vibecontrols/vibe-plugin-desk-macos`    the person's Mac (BOFF-16565,
  *                                                Developer ID + notarised, BOFF-18070)
- *   - a Windows provider                        (BOFF-16566)
+ *   - `@vibecontrols/vibe-plugin-desk-windows`  the person's Windows PC (BOFF-16566)
  *
  * This meta routes each action to one provider and wraps every provider in
  * the SDK desk guard, so fencing, idempotency, workspace-folder confinement,
@@ -18,7 +18,7 @@
  * enforced once, here, and not re-implemented by each provider.
  *
  * Remote control is OFF until the machine's owner runs
- * `vibe config set desk.remote-control on`. On top of that master switch,
+ * `vibe config --set desk.remote-control=on`. On top of that master switch,
  * own-machine safety (BOFF-16567, `safety.ts`) asks the person to approve
  * each Steward and grant (`vibe desk consent approve`), limits it to the apps
  * they allowed, shows who is in control, and gives them a kill switch
@@ -115,6 +115,11 @@ function getPluginVersion(): string {
  * app allow list (it reports the app in front), the "Steward in control"
  * indicator, the kill hotkey, and refusals for UAC prompts and elevated
  * windows (BOFF-16566).
+ *
+ * The list is the same on every platform. The agent's plugin catalogue pins
+ * each provider to a signed release and to the platform it runs on (x11 on
+ * Linux, macOS on darwin, Windows on win32), and refuses an install on any
+ * other platform before anything is downloaded (BOFF-18233).
  */
 export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
   {
