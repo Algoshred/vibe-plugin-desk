@@ -9,7 +9,7 @@ The meta does not drive a screen itself. Desk providers do the work, and the met
 | Managed browser (Playwright)             | `@vibecontrols/vibe-plugin-desk-browser` | available, opt-in                                                             |
 | Linux desktop (Xvfb + xdotool)           | `@vibecontrols/vibe-plugin-desk-x11`     | available, opt-in                                                             |
 | macOS (Accessibility + ScreenCaptureKit) | `@vibecontrols/vibe-plugin-desk-macos`   | available, opt-in (helper signed with Developer ID and notarised, BOFF-18070) |
-| Windows                                  | `vibe-plugin-desk-windows`               | planned                                                                       |
+| Windows (UI Automation + screen capture) | `@vibecontrols/vibe-plugin-desk-windows` | available, opt-in (checked on a real Windows Server 2025 desktop, BOFF-16566) |
 
 No provider is installed by default. Each one is installed on purpose.
 

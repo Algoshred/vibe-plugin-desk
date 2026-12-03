@@ -109,6 +109,12 @@ function getPluginVersion(): string {
  * Gatekeeper accepts it and that the person's Accessibility and Screen
  * Recording grants survive an update (BOFF-18070). Like the others it has no
  * `defaultOn`: it is offered, never installed by itself.
+ *
+ * The Windows provider joined it after a real Windows Server 2025 desktop
+ * showed a Notepad task through this meta's remote service with consent, the
+ * app allow list (it reports the app in front), the "Steward in control"
+ * indicator, the kill hotkey, and refusals for UAC prompts and elevated
+ * windows (BOFF-16566).
  */
 export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
   {
@@ -124,6 +130,11 @@ export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
   {
     packageName: "@vibecontrols/vibe-plugin-desk-macos",
     pluginName: "desk-macos",
+    providerType: "desk",
+  },
+  {
+    packageName: "@vibecontrols/vibe-plugin-desk-windows",
+    pluginName: "desk-windows",
     providerType: "desk",
   },
 ];
