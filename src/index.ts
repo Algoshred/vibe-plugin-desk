@@ -8,7 +8,9 @@
  *
  *   - `@vibecontrols/vibe-plugin-desk-browser`  a managed browser (BOFF-16562)
  *   - `@vibecontrols/vibe-plugin-desk-x11`      a Linux desktop  (BOFF-16563)
- *   - macOS and Windows providers               (BOFF-16565, BOFF-16566)
+ *   - `@vibecontrols/vibe-plugin-desk-macos`    the person's Mac (BOFF-16565,
+ *                                                Developer ID + notarised, BOFF-18070)
+ *   - a Windows provider                        (BOFF-16566)
  *
  * This meta routes each action to one provider and wraps every provider in
  * the SDK desk guard, so fencing, idempotency, workspace-folder confinement,
@@ -101,6 +103,12 @@ function getPluginVersion(): string {
  * Desk providers this meta routes to. None is a platform default: a desk
  * hands a machine to a Steward, so every provider is installed on purpose,
  * never as a side effect of installing the meta.
+ *
+ * The macOS provider joined this list once its helper app was signed with the
+ * company's Developer ID, notarised and stapled, and a real Mac showed that
+ * Gatekeeper accepts it and that the person's Accessibility and Screen
+ * Recording grants survive an update (BOFF-18070). Like the others it has no
+ * `defaultOn`: it is offered, never installed by itself.
  */
 export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
   {
@@ -111,6 +119,11 @@ export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
   {
     packageName: "@vibecontrols/vibe-plugin-desk-x11",
     pluginName: "desk-x11",
+    providerType: "desk",
+  },
+  {
+    packageName: "@vibecontrols/vibe-plugin-desk-macos",
+    pluginName: "desk-macos",
     providerType: "desk",
   },
 ];

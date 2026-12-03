@@ -38,6 +38,18 @@ describe("vibe-plugin-desk", () => {
     expect(typeof p.createRoutes).toBe("function");
   });
 
+  it("offers the browser, Linux and macOS providers (BOFF-18070)", () => {
+    expect(DESK_PROVIDERS.map((ref) => ref.pluginName)).toEqual([
+      "desk-browser",
+      "desk-x11",
+      "desk-macos",
+    ]);
+    expect(
+      DESK_PROVIDERS.find((ref) => ref.pluginName === "desk-macos")
+        ?.packageName,
+    ).toBe("@vibecontrols/vibe-plugin-desk-macos");
+  });
+
   it("makes every provider opt-in (none is installed by default)", () => {
     for (const ref of DESK_PROVIDERS) {
       expect(ref.providerType).toBe("desk");
