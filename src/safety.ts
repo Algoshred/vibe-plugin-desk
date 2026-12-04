@@ -92,7 +92,7 @@ import {
 
 export const SAFETY_LIMITS = {
   /** How often the daemon re-reads the kill switch and consent file. */
-  pollMs: 250,
+  pollMs: 100,
   /** A session with no action for this long ends. */
   idleMs: 5 * 60_000,
   /** Longest wait for a provider to report the app in front. */
