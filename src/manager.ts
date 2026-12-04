@@ -79,14 +79,60 @@ export interface DeskIndicatorState {
 }
 
 /**
+ * The apps one own-machine action may touch (BOFF-18156). The meta passes it
+ * to a provider that sets {@link DeskSafetyHooks.enforcesAppScope}, as
+ * `context.appScope` of `DeskBackend.act`.
+ */
+export interface DeskAppScope {
+  /**
+   * The approved apps, trimmed and lower-cased. An app is in scope when its
+   * name or its platform id (`DeskAppInfo.bundleId`), trimmed and
+   * lower-cased, is in this list.
+   */
+  readonly apps: readonly string[];
+}
+
+/** What a scope-aware provider receives in `act`'s context. */
+export interface DeskAppScopedContext {
+  appScope?: DeskAppScope;
+}
+
+/**
+ * The refusal message for an app outside the allow list. A provider uses it
+ * for every app-scope refusal, with `none` when no app's window is at the
+ * target, so the meta can audit the app.
+ */
+export function notOnAllowList(app: string): string {
+  return `app '${app}' is not on the allow list`;
+}
+
+/**
  * Optional hooks a desk provider implements on top of `DeskBackend` for
  * own-machine safety (BOFF-16567). Desktop providers report the frontmost
  * app, so the app allow list can be enforced, and draw the on-screen
  * "Steward in control" indicator.
+ *
+ * `enforcesAppScope` (BOFF-18156): true when `act` honours
+ * `context.appScope`. With a scope, the provider must refuse with
+ * `LOCAL_CONSENT_OFF` and the message {@link notOnAllowList} when
+ *
+ * - a point, ref or window target lands in a window of an app outside the
+ *   scope (the app that would receive the input, not the app in front);
+ * - the app in front is outside the scope, or changed, after a target was
+ *   clicked or focused and before a keystroke is sent (`type`, `key`);
+ * - an untargeted `scroll` would reach an app outside the scope under the
+ *   pointer;
+ *
+ * and it must leave out of a `snapshot` every element and window of an app
+ * outside the scope (covered windows included), and black out of a
+ * `screenshot` every pixel that an app outside the scope draws. Without the
+ * flag, the meta runs only the actions whose input goes to the app in front
+ * (`focus_window`, `key`, an untargeted `type`) on a person's own machine.
  */
 export interface DeskSafetyHooks {
   activeApp?(signal: AbortSignal): Promise<DeskAppInfo | null>;
   showIndicator?(state: DeskIndicatorState | null): void;
+  readonly enforcesAppScope?: boolean;
 }
 
 export interface DeskProviderInfo {
@@ -142,6 +188,8 @@ export class DeskManager {
   // passes the request's action object through to the backend unchanged, so
   // the action identifies the call.
   private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
+  // The own-machine app scope of a call (BOFF-18156), keyed the same way.
+  private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
 
   constructor(private readonly options: DeskManagerOptions) {}
 
@@ -205,6 +253,11 @@ export class DeskManager {
     const hooks = this.hooksOf(pluginName);
     if (typeof hooks?.activeApp !== "function") return undefined;
     return hooks.activeApp(signal);
+  }
+
+  /** True when the provider honours `context.appScope` (BOFF-18156). */
+  enforcesAppScope(pluginName: string): boolean {
+    return this.hooksOf(pluginName)?.enforcesAppScope === true;
   }
 
   /** Show or hide the "Steward in control" indicator on every provider. */
@@ -353,10 +406,26 @@ export class DeskManager {
   ): Promise<DeskBackendResult> {
     const epoch = this.epoch.signal;
     const caller = this.callerSignals.get(action);
+    const appScope = this.appScopes.get(action);
     const signals = [context.signal, epoch, ...(caller ? [caller] : [])];
     const signal = AbortSignal.any(signals);
     if (epoch.aborted) {
       return Promise.resolve(killed());
+    }
+    // The provider may have been reloaded since the safety layer checked
+    // it: a scope must never reach a backend that would ignore it.
+    if (
+      appScope &&
+      (backend as DeskBackend & DeskSafetyHooks).enforcesAppScope !== true
+    ) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "DESK_OFFLINE",
+          message:
+            "the desk provider changed and cannot hold the app allow list; try again",
+        },
+      });
     }
     let onAbort: (() => void) | undefined;
     const cancelled = new Promise<DeskBackendResult>((resolve) => {
@@ -375,22 +444,28 @@ export class DeskManager {
       epoch.addEventListener("abort", onAbort, { once: true });
       caller?.addEventListener("abort", onAbort, { once: true });
     });
-    return Promise.race([
-      backend.act(action, { ...context, signal }),
-      cancelled,
-    ]).finally(() => {
-      if (onAbort) {
-        epoch.removeEventListener("abort", onAbort);
-        caller?.removeEventListener("abort", onAbort);
-      }
-    });
+    // A provider that does not know `appScope` ignores the extra field; the
+    // safety layer only sends it to providers that declare support.
+    const scoped: Parameters<DeskBackend["act"]>[1] & DeskAppScopedContext = {
+      ...context,
+      signal,
+      ...(appScope ? { appScope } : {}),
+    };
+    return Promise.race([backend.act(action, scoped), cancelled]).finally(
+      () => {
+        if (onAbort) {
+          epoch.removeEventListener("abort", onAbort);
+          caller?.removeEventListener("abort", onAbort);
+        }
+      },
+    );
   }
 
   /** Run one action on a desk. Never throws for desk-level failures. */
   async act(
     request: DeskActRequest,
     provider?: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; appScope?: DeskAppScope } = {},
   ): Promise<DeskActResult> {
     if (this.stopped) {
       return {
@@ -402,6 +477,7 @@ export class DeskManager {
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
     if (options.signal) this.callerSignals.set(request.action, options.signal);
+    if (options.appScope) this.appScopes.set(request.action, options.appScope);
     const result = await this.guardFor(pluginName).act(request);
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.

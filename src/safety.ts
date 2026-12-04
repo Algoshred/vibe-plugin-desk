@@ -13,7 +13,15 @@
  *   3. one Steward      while one Steward is in control, another is refused
  *   4. app allow list   on a desktop desk, the action's target app and the
  *                       app in front must be approved for this Steward;
- *                       otherwise refused LOCAL_CONSENT_OFF and audited
+ *                       otherwise refused LOCAL_CONSENT_OFF and audited.
+ *                       The provider then receives the approved apps as the
+ *                       action's app scope (BOFF-18156) and holds the list
+ *                       for the app that receives the input (a point, ref
+ *                       or window target), for the app in front right
+ *                       before each keystroke, and for what a snapshot or
+ *                       screenshot shows. A provider that cannot hold a
+ *                       scope runs only the actions whose input goes to the
+ *                       app in front.
  *
  * The first accepted action starts a session: the "Steward in control"
  * indicator appears (on every provider that draws one, in `vibe desk status`
@@ -48,9 +56,11 @@ import {
 } from "./consent.js";
 import {
   type DeskAppInfo,
+  type DeskAppScope,
   type DeskIndicatorState,
   type DeskManager,
   DeskManagerError,
+  notOnAllowList,
 } from "./manager.js";
 
 export const SAFETY_LIMITS = {
@@ -75,6 +85,30 @@ const FOLDER_ACTIONS: ReadonlySet<DeskAction["type"]> = new Set([
   "read_file",
   "write_file",
 ]);
+
+/**
+ * On a provider that cannot hold an app scope, whether the input of
+ * `action` goes only to the app in front, which the meta checked. A point,
+ * ref or window target sends input to whatever window lies there, an
+ * untargeted scroll to the window under the pointer, and a snapshot or
+ * screenshot reads every app on screen, so those are refused (BOFF-18156).
+ */
+export function frontAppOnly(action: DeskAction): boolean {
+  switch (action.type) {
+    case "focus_window":
+    case "key":
+      return true;
+    case "type":
+      return action.target === undefined;
+    default:
+      return false;
+  }
+}
+
+/** `app '<name>' is not on the allow list`, as a provider refuses it. */
+const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
+/** Longest app name an audit event carries. */
+const MAX_AUDIT_APP = 256;
 
 export type SessionEndReason =
   "kill_switch" | "consent_revoked" | "idle" | "stopped";
@@ -403,7 +437,9 @@ export class DeskSafety {
     provider: string | undefined,
     action: DeskAction,
     signal: AbortSignal,
-  ): Promise<{ ok: true; provider: string } | Refusal> {
+  ): Promise<
+    { ok: true; provider: string; appScope?: DeskAppScope } | Refusal
+  > {
     const manager = this.options.manager;
     const fileState = this.options.store.read();
     if (fileState.killSwitch || manager.killSwitchEngaged) {
@@ -457,6 +493,19 @@ export class DeskSafety {
     }
 
     const apps = await this.checkApps(consent.approval, name, action, signal);
+    if (!apps.ok && apps.outdated) {
+      // Not a consent or app refusal: the provider plugin needs an update
+      // before it may run this action on a person's own machine.
+      this.options.logger?.warn(
+        `desk action refused for Steward ${steward.name}: ${apps.message}`,
+      );
+      this.host?.audit?.emit("desk.provider.outdated", {
+        stewardId: steward.id,
+        provider: name,
+        action: action.type,
+      });
+      return { ok: false, code: "DESK_OFFLINE", message: apps.message };
+    }
     if (!apps.ok) {
       this.options.logger?.warn(
         `desk action refused for Steward ${steward.name}: ${apps.message}`,
@@ -471,7 +520,21 @@ export class DeskSafety {
     }
 
     this.startOrTouch(steward);
-    return { ok: true, provider: name };
+    return {
+      ok: true,
+      provider: name,
+      ...(apps.scope ? { appScope: apps.scope } : {}),
+    };
+  }
+
+  /** The app scope for a provider that holds one, else none. */
+  private scopeFor(
+    approval: Approval,
+    provider: string,
+  ): { ok: true; scope?: DeskAppScope } {
+    return this.options.manager.enforcesAppScope(provider)
+      ? { ok: true, scope: { apps: [...approval.apps] } }
+      : { ok: true };
   }
 
   private async checkApps(
@@ -479,7 +542,10 @@ export class DeskSafety {
     provider: string,
     action: DeskAction,
     signal: AbortSignal,
-  ): Promise<{ ok: true } | { ok: false; message: string; app: string }> {
+  ): Promise<
+    | { ok: true; scope?: DeskAppScope }
+    | { ok: false; message: string; app: string; outdated?: true }
+  > {
     const kind = this.options.manager.kindOf(provider);
     if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind))
       return { ok: true };
@@ -490,12 +556,13 @@ export class DeskSafety {
         return {
           ok: false,
           app,
-          message: `app '${app}' is not on the allow list`,
+          message: notOnAllowList(app),
         };
       }
     }
     // Focusing an allowed app is how a Steward gets out of a disallowed one.
-    if (action.type === "focus_window") return { ok: true };
+    if (action.type === "focus_window")
+      return this.scopeFor(approval, provider);
 
     const timeout = AbortSignal.timeout(SAFETY_LIMITS.activeAppTimeoutMs);
     let active: DeskAppInfo | null | undefined;
@@ -529,10 +596,21 @@ export class DeskSafety {
       return {
         ok: false,
         app: describeApp(active),
-        message: `app '${describeApp(active)}' is not on the allow list`,
+        message: notOnAllowList(describeApp(active)),
       };
     }
-    return { ok: true };
+    if (
+      !this.options.manager.enforcesAppScope(provider) &&
+      !frontAppOnly(action)
+    ) {
+      return {
+        ok: false,
+        app: "unknown",
+        outdated: true,
+        message: `the ${kind ?? provider} desk cannot keep ${action.type} to the approved apps; update the provider plugin`,
+      };
+    }
+    return this.scopeFor(approval, provider);
   }
 
   /** Run an authorized request through the manager (the desk guard). */
@@ -551,8 +629,29 @@ export class DeskSafety {
     if (!verdict.ok) return refusal(verdict.code, verdict.message);
     const result = await this.options.manager.act(request, verdict.provider, {
       signal,
+      ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
     });
     if (result.error?.code === "KILL_SWITCH") this.endSession("kill_switch");
+    const refused =
+      verdict.appScope && result.error?.code === "LOCAL_CONSENT_OFF"
+        ? PROVIDER_REFUSAL.exec(result.error.message)
+        : null;
+    if (refused && result.error) {
+      // The provider refused: the input would have reached an app outside
+      // the list. Logged like the meta's own refusals. Other LOCAL_CONSENT_OFF
+      // answers (the guard's remote-control switch) are not app refusals.
+      const app = refused[1]!.slice(0, MAX_AUDIT_APP);
+      this.options.logger?.warn(
+        `desk action refused for Steward ${steward.name}: ${result.error.message}`,
+      );
+      this.host?.audit?.emit("desk.app.refused", {
+        stewardId: steward.id,
+        provider: verdict.provider,
+        action: request.action.type,
+        app,
+        by: "provider",
+      });
+    }
     return result;
   }
 }

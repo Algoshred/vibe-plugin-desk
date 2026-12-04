@@ -241,6 +241,7 @@ export {
   DESK_SESSION_TOPIC,
   DeskSafety,
   type DeskSessionEvent,
+  frontAppOnly,
   SAFETY_LIMITS,
 } from "./safety.js";
 export {
@@ -259,10 +260,13 @@ export {
   DESK_CONFIG,
   DESK_PROVIDER_TYPE,
   type DeskAppInfo,
+  type DeskAppScope,
+  type DeskAppScopedContext,
   type DeskIndicatorState,
   DeskManager,
   DeskManagerError,
   type DeskProviderInfo,
   type DeskSafetyHooks,
   isDeskBackend,
+  notOnAllowList,
 } from "./manager.js";
