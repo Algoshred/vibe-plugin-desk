@@ -149,12 +149,17 @@ export class DeskRemote {
     return { ok: true };
   }
 
-  /** Safety state the server may show: never the consent details. */
+  /**
+   * Safety state the server may show: never the consent details. The
+   * pause-on-input setting is reported read-only; nothing on this service
+   * changes it.
+   */
   async health(): Promise<Record<string, unknown>> {
     const health = await this.manager.health();
     const session = this.safety.current();
     return {
       ...health,
+      pauseOnInput: this.safety.pauseOnInput(),
       inControl: session
         ? { stewardId: session.stewardId, since: session.since }
         : null,

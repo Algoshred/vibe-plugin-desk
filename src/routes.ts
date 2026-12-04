@@ -20,9 +20,24 @@
  *   POST /consent/:stewardId/revoke     withdraw an approval
  *   POST /kill                          press the kill switch
  *   POST /resume                        release it
+ *   GET  /settings                      the person's local settings
+ *   POST /settings                      change them  { pauseOnInput: { steward?, workflow? } }
  *
  * The BotManor command channel never reaches these routes: it calls the
- * `desk` / `remote` service, which cannot approve anything.
+ * `desk` / `remote` service, which cannot approve anything or change a
+ * setting.
+ *
+ * `POST /settings` (S-16567, threat review DR17) is stricter than the other
+ * routes: a setting that weakens a safety control must never be changed from
+ * outside the machine, even with the agent's key. It answers 403 unless the
+ * request comes from a loopback peer and carries no proxy, tunnel or browser
+ * header (`cf-connecting-ip`, `cf-ray`, `cdn-loop`, `x-forwarded-*`,
+ * `x-real-ip`, `forwarded`, `true-client-ip`, `origin`, `sec-fetch-site`):
+ * the agent's quick tunnel reaches it from loopback too, but with
+ * Cloudflare's headers. The app shows the settings read-only (`/health`).
+ * Under a non-default profile mount the agent dispatches to this router
+ * without a listening server, so the peer is unknown and the route answers
+ * 403: the CLI is the way to change the setting there.
  *
  * JSON has no bytes or bigints: `fencingToken` is a decimal string, and a
  * screenshot comes back as `screenshotPngBase64`.
@@ -34,11 +49,60 @@ import type {
 import { Elysia } from "elysia";
 
 import { DESK_LIMITS, type ParseResult, parseDeskAction } from "./actions.js";
-import { ConsentError } from "./consent.js";
+import { ConsentError, type HolderKind, isHolderKind } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import type { DeskSafety } from "./safety.js";
 
 type Body = Record<string, unknown>;
+
+/** Headers that mean the request crossed a proxy, a tunnel or a web page. */
+const NOT_LOCAL_HEADERS = [
+  "cf-connecting-ip",
+  "cf-ray",
+  "cf-ipcountry",
+  "cdn-loop",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip",
+  "forwarded",
+  "true-client-ip",
+  "origin",
+  "sec-fetch-site",
+] as const;
+
+const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1"]);
+
+/**
+ * True when a request comes from this machine itself: a loopback peer
+ * address and none of {@link NOT_LOCAL_HEADERS}.
+ */
+export function isLocalRequest(
+  headers: Headers,
+  peer: string | null | undefined,
+): boolean {
+  if (!peer) return false;
+  const address = peer
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/^::ffff:/, "");
+  if (!LOOPBACK_PEERS.has(address)) return false;
+  return NOT_LOCAL_HEADERS.every((name) => !headers.has(name));
+}
+
+/** The part of Bun's server the settings route asks for the peer address. */
+interface PeerServer {
+  requestIP(request: Request): { address: string } | null;
+}
+
+export interface DeskRoutesOptions {
+  /** The peer address of a request. Defaults to the server's view of it. */
+  peerOf?: (request: Request, server: PeerServer | null) => string | null;
+}
+
+const defaultPeerOf = (request: Request, server: PeerServer | null) =>
+  server?.requestIP(request)?.address ?? null;
 
 const isBody = (value: unknown): value is Body =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -122,7 +186,12 @@ export function toWire(result: DeskActResult): Record<string, unknown> {
     : rest;
 }
 
-export function createDeskRoutes(manager: DeskManager, safety?: DeskSafety) {
+export function createDeskRoutes(
+  manager: DeskManager,
+  safety?: DeskSafety,
+  options: DeskRoutesOptions = {},
+) {
+  const peerOf = options.peerOf ?? defaultPeerOf;
   const fail = (
     set: { status?: number | string },
     status: number,
@@ -141,7 +210,10 @@ export function createDeskRoutes(manager: DeskManager, safety?: DeskSafety) {
   return new Elysia()
     .get("/providers", () => ({ providers: manager.listProviders() }))
 
-    .get("/health", () => manager.health())
+    .get("/health", async () => ({
+      ...(await manager.health()),
+      ...(safety ? { pauseOnInput: safety.pauseOnInput() } : {}),
+    }))
 
     .post("/act", async ({ body, set }) => {
       const parsed = parseActBody(body);
@@ -196,6 +268,40 @@ export function createDeskRoutes(manager: DeskManager, safety?: DeskSafety) {
       if (!safety) return fail(set, 503, "desk safety is not ready");
       safety.resume();
       return { ok: true };
+    })
+
+    .get("/settings", ({ set }) =>
+      safety
+        ? { pauseOnInput: safety.pauseOnInput() }
+        : fail(set, 503, "desk safety is not ready"),
+    )
+
+    .post("/settings", ({ body, set, request, server }) => {
+      if (!safety) return fail(set, 503, "desk safety is not ready");
+      if (!isLocalRequest(request.headers, peerOf(request, server))) {
+        return fail(
+          set,
+          403,
+          "desk settings can only be changed on this machine: run 'vibe desk pause-on-input'",
+        );
+      }
+      const pause = isBody(body) ? body["pauseOnInput"] : undefined;
+      if (!isBody(pause)) {
+        return fail(set, 400, "pauseOnInput must be an object");
+      }
+      const changes: Array<[HolderKind, boolean]> = [];
+      for (const [kind, on] of Object.entries(pause)) {
+        if (!isHolderKind(kind) || typeof on !== "boolean") {
+          return fail(
+            set,
+            400,
+            "pauseOnInput takes steward and workflow, each true or false",
+          );
+        }
+        changes.push([kind, on]);
+      }
+      for (const [kind, on] of changes) safety.setPauseOnInput(kind, on);
+      return { pauseOnInput: safety.pauseOnInput() };
     })
 
     .post("/fence", async ({ body, set }) => {

@@ -234,8 +234,12 @@ export {
   CONSENT_FILE,
   ConsentError,
   ConsentStore,
+  HOLDER_KINDS,
+  type HolderKind,
+  PAUSE_ON_INPUT_DEFAULTS,
   type StewardRef,
 } from "./consent.js";
+export { isLocalRequest } from "./routes.js";
 export { DeskRemote, DeskRemoteError, parseSteward } from "./remote.js";
 export {
   DESK_SESSION_TOPIC,
@@ -267,6 +271,7 @@ export {
   DeskManagerError,
   type DeskProviderInfo,
   type DeskSafetyHooks,
+  type DeskUserInput,
   isDeskBackend,
   notOnAllowList,
 } from "./manager.js";

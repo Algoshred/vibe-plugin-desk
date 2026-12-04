@@ -35,6 +35,18 @@
  * writes the consent file), so the daemon re-reads that file every
  * {@link SAFETY_LIMITS.pollMs}; pressing it aborts every action in flight at
  * once, well within the one second the ticket allows.
+ *
+ * Pause on input (S-16567, plan decision OD-8): while a session is active
+ * and the person's setting for its holder kind is on (`vibe desk
+ * pause-on-input`), the meta listens to the providers' `onUserInput` hook.
+ * The person's own mouse or keyboard input then aborts the session's own
+ * actions in flight (answered `LEASE_PREEMPTED`; the live-view streams and
+ * other callers are not touched), raises the fence of every desk the
+ * session acted on above its lease token, remembers the preempted lease
+ * tokens so the same lease is refused on any desk, and ends the session
+ * with reason `preempted`, which the server reads as "the person took
+ * control". A new lease from the server, after the person hands the machine
+ * back, carries a new, higher token and starts a new session.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
@@ -52,6 +64,8 @@ import {
   type Approval,
   type ConsentState,
   ConsentStore,
+  HOLDER_KINDS,
+  type HolderKind,
   type StewardRef,
 } from "./consent.js";
 import {
@@ -60,6 +74,7 @@ import {
   type DeskIndicatorState,
   type DeskManager,
   DeskManagerError,
+  type DeskUserInput,
   notOnAllowList,
 } from "./manager.js";
 
@@ -111,7 +126,7 @@ const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
 const MAX_AUDIT_APP = 256;
 
 export type SessionEndReason =
-  "kill_switch" | "consent_revoked" | "idle" | "stopped";
+  "kill_switch" | "consent_revoked" | "idle" | "stopped" | "preempted";
 
 export interface DeskSessionEvent {
   event: "started" | "ended";
@@ -180,9 +195,23 @@ const describeApp = (app: string | DeskAppInfo) =>
       ? `${app.name} (${app.bundleId})`
       : app.name;
 
+/** A desk a session acted on, and the highest lease token it used there. */
+interface SessionLease {
+  provider: string;
+  fencingToken: bigint;
+}
+
 interface ActiveSession extends DeskIndicatorState {
   lastActionAt: number;
+  holderKind: HolderKind;
+  /** By desk id. */
+  leases: Map<string, SessionLease>;
+  /** Aborts the session's own actions in flight when the person takes control. */
+  preempt: AbortController;
 }
+
+/** Preempted lease tokens remembered per Steward (oldest dropped first). */
+const MAX_PREEMPTED_TOKENS = 32;
 
 export interface DeskSafetyOptions {
   store: ConsentStore;
@@ -204,6 +233,11 @@ export class DeskSafety {
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
+  private stopInputWatch: (() => void) | null = null;
+  // Lease tokens of sessions the person took over, by Steward (S-16567).
+  private readonly preempted = new Map<string, Set<string>>();
+  // The pause-on-input settings last seen, to audit changes made by the CLI.
+  private lastPause: Record<HolderKind, boolean> | null = null;
   private readonly listeners = new Set<(event: DeskSessionEvent) => void>();
   private readonly now: () => number;
 
@@ -267,6 +301,8 @@ export class DeskSafety {
       if (configKill && !this.configKill) this.trip("config");
       this.configKill = configKill;
       this.expireIdle();
+      this.auditPauseChanges("cli");
+      this.syncInputWatch();
     } catch (err) {
       this.options.logger?.warn(
         `desk safety check failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -314,6 +350,112 @@ export class DeskSafety {
     this.host?.audit?.emit("desk.kill_switch.released", {});
   }
 
+  /** Whether the person's own input pauses a session, per holder kind. */
+  pauseOnInput(): Record<HolderKind, boolean> {
+    return this.options.store.pauseOnInput();
+  }
+
+  /**
+   * Record the person's choice. Only for callers that proved they are the
+   * person at the machine (the CLI, or the local-only HTTP route); the
+   * bridge's `remote` service never calls this.
+   */
+  setPauseOnInput(kind: HolderKind, on: boolean): Record<HolderKind, boolean> {
+    this.auditPauseChanges("cli");
+    this.options.store.setPauseOnInput(kind, on);
+    const settings = this.auditPauseChanges("api");
+    this.syncInputWatch();
+    return settings;
+  }
+
+  /**
+   * Audit every pause-on-input change since the last look: the HTTP route's
+   * own changes (`api`), and those the CLI wrote to the consent file from
+   * another process (`cli`), noticed on the next tick. The first look only
+   * records the current settings.
+   */
+  private auditPauseChanges(
+    source: "api" | "cli",
+  ): Record<HolderKind, boolean> {
+    const now = this.options.store.pauseOnInput();
+    const before = this.lastPause;
+    this.lastPause = now;
+    if (!before) return now;
+    for (const kind of HOLDER_KINDS) {
+      if (before[kind] === now[kind]) continue;
+      this.host?.audit?.emit("desk.settings.changed", {
+        setting: "pause-on-input",
+        holderKind: kind,
+        on: now[kind],
+        source,
+      });
+      this.options.logger?.info(
+        `pause on input for ${kind} sessions is now ${now[kind] ? "on" : "off"} (${source})`,
+      );
+    }
+    return now;
+  }
+
+  /**
+   * Listen to the person's input exactly while a session is active whose
+   * holder kind pauses on input.
+   */
+  private syncInputWatch(): void {
+    const session = this.session;
+    const wanted =
+      session !== null && this.options.store.pauseOnInput()[session.holderKind];
+    if (wanted && !this.stopInputWatch) {
+      this.stopInputWatch = this.options.manager.watchUserInput(
+        (provider, input) => this.onUserInput(provider, input),
+      );
+    } else if (!wanted && this.stopInputWatch) {
+      const stop = this.stopInputWatch;
+      this.stopInputWatch = null;
+      stop();
+    } else if (wanted) {
+      this.options.manager.syncInputSubscriptions();
+    }
+  }
+
+  /** A provider saw the person's own input. Exposed for tests. */
+  onUserInput(provider: string, input: DeskUserInput): void {
+    const session = this.session;
+    if (!session || !this.options.store.pauseOnInput()[session.holderKind]) {
+      return;
+    }
+    const manager = this.options.manager;
+    session.preempt.abort();
+    const tokens = this.preempted.get(session.stewardId) ?? new Set<string>();
+    for (const lease of session.leases.values()) {
+      tokens.add(String(lease.fencingToken));
+    }
+    while (tokens.size > MAX_PREEMPTED_TOKENS) {
+      const oldest = tokens.values().next().value;
+      if (oldest === undefined) break;
+      tokens.delete(oldest);
+    }
+    this.preempted.set(session.stewardId, tokens);
+    for (const [deskId, lease] of session.leases) {
+      try {
+        manager.fenceOut(lease.provider, deskId, lease.fencingToken + 1n);
+      } catch (err) {
+        this.options.logger?.warn(
+          `could not fence out the paused session on desk ${deskId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    this.options.logger?.warn(
+      `the person at this machine took control (${input.kind} input on ${provider}); Steward ${session.stewardName} is paused`,
+    );
+    this.host?.audit?.emit("desk.session.preempted", {
+      stewardId: session.stewardId,
+      holderKind: session.holderKind,
+      provider,
+      input: input.kind,
+    });
+    this.endSession("preempted");
+  }
+
   approve(stewardId: string, apps?: readonly string[]): Approval {
     const approval = this.options.store.approve(stewardId, apps);
     this.host?.audit?.emit("desk.consent.granted", {
@@ -342,18 +484,28 @@ export class DeskSafety {
     }
   }
 
-  private startOrTouch(steward: StewardRef): void {
+  private startOrTouch(
+    steward: StewardRef,
+    lease: { deskId: string; provider: string; fencingToken: bigint },
+  ): ActiveSession {
     this.expireIdle();
     if (this.session) {
       this.session.lastActionAt = this.now();
-      return;
+      this.recordLease(this.session, lease);
+      return this.session;
     }
-    this.session = {
+    const session: ActiveSession = {
       stewardId: steward.id,
       stewardName: steward.name,
       since: new Date(this.now()).toISOString(),
       lastActionAt: this.now(),
+      holderKind: "steward",
+      leases: new Map(),
+      preempt: new AbortController(),
     };
+    this.session = session;
+    this.recordLease(session, lease);
+    this.syncInputWatch();
     const state = this.current();
     this.options.manager.showIndicator(state);
     this.writeSessionFile(state);
@@ -367,12 +519,31 @@ export class DeskSafety {
       stewardName: steward.name,
       at: new Date(this.now()).toISOString(),
     });
+    return session;
+  }
+
+  private recordLease(
+    session: ActiveSession,
+    lease: { deskId: string; provider: string; fencingToken: bigint },
+  ): void {
+    const known = session.leases.get(lease.deskId);
+    if (
+      !known ||
+      known.provider !== lease.provider ||
+      lease.fencingToken > known.fencingToken
+    ) {
+      session.leases.set(lease.deskId, {
+        provider: lease.provider,
+        fencingToken: lease.fencingToken,
+      });
+    }
   }
 
   private endSession(reason: SessionEndReason): void {
     const session = this.session;
     if (!session) return;
     this.session = null;
+    this.syncInputWatch();
     this.options.manager.showIndicator(null);
     this.writeSessionFile(null);
     this.options.logger?.info(
@@ -430,7 +601,8 @@ export class DeskSafety {
   }
 
   /**
-   * Checks 1 to 4 above. On success the session is started or kept alive.
+   * Checks 1 to 4 above. {@link run} starts or keeps the session once the
+   * request's token also passes the desk's fence.
    */
   async authorize(
     steward: StewardRef,
@@ -519,7 +691,6 @@ export class DeskSafety {
       return { ok: false, code: "LOCAL_CONSENT_OFF", message: apps.message };
     }
 
-    this.startOrTouch(steward);
     return {
       ok: true,
       provider: name,
@@ -627,10 +798,48 @@ export class DeskSafety {
       signal,
     );
     if (!verdict.ok) return refusal(verdict.code, verdict.message);
+    // A lease that was fenced out (the person took control, a takeover, a
+    // newer lease) must not bring the session and its indicator back; the
+    // guard would refuse the action anyway.
+    // The checks below and startOrTouch run without an await in between, so
+    // the person's input cannot land between the check and the session.
+    const token = BigInt(request.fencingToken);
+    if (this.preempted.get(steward.id)?.has(String(request.fencingToken))) {
+      return refusal(
+        "LEASE_PREEMPTED",
+        "the person at this machine took control from this lease; it needs a new lease",
+      );
+    }
+    let fence: bigint | null;
+    try {
+      fence = this.options.manager.fenceNow(verdict.provider, request.deskId);
+    } catch (err) {
+      if (err instanceof DeskManagerError) {
+        return refusal("DESK_OFFLINE", err.message);
+      }
+      throw err;
+    }
+    if (fence !== null && token < fence) {
+      return refusal(
+        "STALE_FENCING_TOKEN",
+        `fencing token ${request.fencingToken} is below the desk's fence`,
+      );
+    }
+    const preempt = this.startOrTouch(steward, {
+      deskId: request.deskId,
+      provider: verdict.provider,
+      fencingToken: token,
+    }).preempt.signal;
     const result = await this.options.manager.act(request, verdict.provider, {
-      signal,
+      signal: AbortSignal.any([signal, preempt]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
     });
+    if (preempt.aborted && !result.ok) {
+      return refusal(
+        "LEASE_PREEMPTED",
+        "the person at this machine took control",
+      );
+    }
     if (result.error?.code === "KILL_SWITCH") this.endSession("kill_switch");
     const refused =
       verdict.appScope && result.error?.code === "LOCAL_CONSENT_OFF"
