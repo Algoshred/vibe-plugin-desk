@@ -17,7 +17,7 @@
  * with code `BAD_REQUEST`.
  */
 import { DESK_LIMITS } from "./actions.js";
-import type { StewardRef } from "./consent.js";
+import { hasUnsafeText, type StewardRef } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import { parseActBody, toWire } from "./routes.js";
 import type { DeskSafety } from "./safety.js";
@@ -63,13 +63,22 @@ export function parseSteward(value: unknown): StewardRef {
     throw new DeskRemoteError("BAD_REQUEST", "steward.grantVersion is invalid");
   }
   const name = text(value["name"], MAX_NAME) ?? id;
+  // The person reads the name and apps in `vibe desk status` before they
+  // approve: no control or text-reordering characters (BOFF-18646).
+  if (hasUnsafeText(name)) {
+    throw new DeskRemoteError(
+      "BAD_REQUEST",
+      "steward.name has control characters",
+    );
+  }
   const rawApps: unknown = value["apps"] ?? [];
   const apps = Array.isArray(rawApps)
     ? rawApps.filter(
         (a): a is string =>
           typeof a === "string" &&
           a.length > 0 &&
-          a.length <= DESK_LIMITS.maxShortString,
+          a.length <= DESK_LIMITS.maxShortString &&
+          !hasUnsafeText(a),
       )
     : [];
   if (
@@ -79,7 +88,7 @@ export function parseSteward(value: unknown): StewardRef {
   ) {
     throw new DeskRemoteError(
       "BAD_REQUEST",
-      `steward.apps must be at most ${MAX_APPS} app names`,
+      `steward.apps must be at most ${MAX_APPS} app names without control characters`,
     );
   }
   return { id, name, grantId, grantVersion, apps };

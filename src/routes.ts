@@ -16,7 +16,8 @@
  *
  *   GET  /session                       the Steward in control, or null
  *   GET  /consent                       approvals, pending requests, kill switch
- *   POST /consent/:stewardId/approve    approve a pending request  { apps? }
+ *   POST /consent/:stewardId/approve    approve a pending request
+ *                                       { apps?, request?, allowShell? }
  *   POST /consent/:stewardId/revoke     withdraw an approval
  *   POST /kill                          press the kill switch
  *   POST /resume                        release it
@@ -49,7 +50,12 @@ import type {
 import { Elysia } from "elysia";
 
 import { DESK_LIMITS, type ParseResult, parseDeskAction } from "./actions.js";
-import { ConsentError, type HolderKind, isHolderKind } from "./consent.js";
+import {
+  ConsentError,
+  type HolderKind,
+  isHolderKind,
+  requestDigest,
+} from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import type { DeskSafety } from "./safety.js";
 
@@ -231,9 +237,18 @@ export function createDeskRoutes(
 
     .get("/session", () => ({ inControl: safety?.current() ?? null }))
 
-    .get("/consent", ({ set }) =>
-      safety ? safety.store.read() : fail(set, 503, "desk safety is not ready"),
-    )
+    .get("/consent", ({ set }) => {
+      if (!safety) return fail(set, 503, "desk safety is not ready");
+      const state = safety.store.read();
+      // Each pending request with the digest an approval can be bound to.
+      const pending = Object.fromEntries(
+        Object.entries(state.pending).map(([id, p]) => [
+          id,
+          { ...p, request: requestDigest(id, p) },
+        ]),
+      );
+      return { ...state, pending };
+    })
 
     .post("/consent/:stewardId/approve", ({ params, body, set }) => {
       if (!safety) return fail(set, 503, "desk safety is not ready");
@@ -244,10 +259,27 @@ export function createDeskRoutes(
       ) {
         return fail(set, 400, "apps must be a list of app names");
       }
+      const request = isBody(body) ? body["request"] : undefined;
+      if (request !== undefined && typeof request !== "string") {
+        return fail(set, 400, "request must be the request digest");
+      }
+      const allowShell = isBody(body) ? body["allowShell"] : undefined;
+      if (allowShell !== undefined && typeof allowShell !== "boolean") {
+        return fail(set, 400, "allowShell must be true or false");
+      }
       try {
-        return { approval: safety.approve(params.stewardId, apps) };
+        return {
+          approval: safety.approve(params.stewardId, apps, {
+            ...(request !== undefined ? { request } : {}),
+            allowShell: allowShell === true,
+          }),
+        };
       } catch (err) {
-        if (err instanceof ConsentError) return fail(set, 404, err.message);
+        if (err instanceof ConsentError) {
+          const status =
+            err.kind === "changed" ? 409 : err.kind === "busy" ? 503 : 404;
+          return fail(set, status, err.message);
+        }
         throw err;
       }
     })

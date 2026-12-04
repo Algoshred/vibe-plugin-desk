@@ -7,13 +7,18 @@
  *
  *   vibe desk status                         who is in control, kill switch, approvals
  *   vibe desk consent list                   approved Stewards and pending requests
- *   vibe desk consent approve <steward> [--apps "Safari,Notes"]
+ *   vibe desk consent approve <steward> [--request <digest>] [--apps "Safari,Notes"] [--allow-shell]
  *   vibe desk consent revoke <steward>
  *   vibe desk kill                           stop every Steward now
  *   vibe desk resume                         release the kill switch
  *   vibe desk pause-on-input [on|off] [--for steward|workflow|all]
  *                                            whether your own mouse or keyboard
  *                                            input pauses a session (S-16567)
+ *
+ * Everything a Steward sent (its name and the apps it asks for) is printed
+ * with control characters shown as `?`, and the suggested approve command
+ * carries only the Steward id (a restricted pattern) and the request digest,
+ * never text from the Steward (BOFF-18646).
  */
 import {
   ConsentError,
@@ -21,6 +26,8 @@ import {
   HOLDER_KINDS,
   type HolderKind,
   isHolderKind,
+  printable,
+  requestDigest,
 } from "./consent.js";
 import { readSessionState, SAFETY_LIMITS } from "./safety.js";
 
@@ -48,7 +55,10 @@ const consoleIo: DeskCliIo = {
 };
 
 const appsList = (apps: readonly string[]) =>
-  apps.length ? apps.join(", ") : "(none)";
+  apps.length ? printable(apps.join(", ")) : "(none)";
+
+/** A Steward id from the consent file, safe to print and to paste. */
+const shownId = (id: string) => printable(id);
 
 const KIND_LABEL: Record<HolderKind, string> = {
   steward: "Steward sessions",
@@ -63,6 +73,9 @@ function pauseLine(store: ConsentStore): string {
   return `Pause on your input: ${parts.join(", ")}. Change with 'vibe desk pause-on-input on|off --for steward|workflow'.`;
 }
 
+/** The Steward id pattern the bridge accepts (remote.ts). */
+const SAFE_ID = /^[A-Za-z0-9.:-]{1,256}$/;
+
 export function deskStatusLines(
   store: ConsentStore,
   sessionFile: string,
@@ -71,10 +84,10 @@ export function deskStatusLines(
   const session = readSessionState(sessionFile);
   const lines = [
     session
-      ? `Steward in control: ${session.stewardName} (${session.stewardId}) since ${session.since}`
+      ? `Steward in control: ${printable(session.stewardName)} (${shownId(session.stewardId)}) since ${printable(session.since)}`
       : "No Steward is in control of this machine.",
     state.killSwitch
-      ? `Kill switch: ENGAGED (${state.killSwitch.source}, ${state.killSwitch.at}). Run 'vibe desk resume' to release it.`
+      ? `Kill switch: ENGAGED (${printable(state.killSwitch.source)}, ${printable(state.killSwitch.at)}). Run 'vibe desk resume' to release it.`
       : "Kill switch: off. Run 'vibe desk kill' to stop every Steward at once.",
     pauseLine(store),
   ];
@@ -84,16 +97,22 @@ export function deskStatusLines(
   );
   for (const [id, a] of approved) {
     lines.push(
-      `  ${a.name} (${id}) grant ${a.grantId}@${a.grantVersion}, apps: ${appsList(a.apps)}`,
+      `  ${printable(a.name)} (${shownId(id)}) grant ${printable(`${a.grantId}@${a.grantVersion}`)}, apps: ${appsList(a.apps)}${a.shell ? ", shell commands allowed" : ""}`,
     );
   }
   const pending = Object.entries(state.pending);
   if (pending.length) lines.push("Waiting for your approval:");
   for (const [id, p] of pending) {
     lines.push(
-      `  ${p.name} (${id}) grant ${p.grantId}@${p.grantVersion}, asks for apps: ${appsList(p.apps)}`,
-      `    approve: vibe desk consent approve ${id} --apps "${p.apps.join(",")}"`,
+      `  ${printable(p.name)} (${shownId(id)}) grant ${printable(`${p.grantId}@${p.grantVersion}`)}, asks for apps: ${appsList(p.apps)}`,
     );
+    // Only ids that are safe to paste get a ready command; the request
+    // digest ties the approval to what is shown here.
+    if (SAFE_ID.test(id)) {
+      lines.push(
+        `    approve: vibe desk consent approve ${id} --request ${requestDigest(id, p)}`,
+      );
+    }
   }
   return lines;
 }
@@ -197,20 +216,36 @@ export function registerDeskCommands(
       "Let a Steward that asked use this machine, under the grant it asked with",
     )
     .option(
+      "--request <digest>",
+      "The request digest 'vibe desk status' shows; refuses if the request changed since",
+    )
+    .option(
       "--apps <apps>",
       "Comma-separated apps it may act in (default: the apps it asked for)",
+    )
+    .option(
+      "--allow-shell",
+      "Also let it run shell commands in the workspace folder (off by default)",
     )
     .action((...args: unknown[]) =>
       run(() => {
         const [stewardId, opts] = args;
-        const raw =
-          typeof opts === "object" && opts !== null && "apps" in opts
-            ? opts.apps
+        const options =
+          typeof opts === "object" && opts !== null
+            ? (opts as Record<string, unknown>)
+            : {};
+        const apps =
+          typeof options["apps"] === "string"
+            ? options["apps"].split(",")
             : undefined;
-        const apps = typeof raw === "string" ? raw.split(",") : undefined;
-        const approval = store.approve(String(stewardId), apps);
+        const approval = store.approve(String(stewardId), apps, {
+          ...(typeof options["request"] === "string"
+            ? { request: options["request"] }
+            : {}),
+          allowShell: options["allowShell"] === true,
+        });
         io.out(
-          `Approved ${approval.name} (grant ${approval.grantId}@${approval.grantVersion}) for apps: ${appsList(approval.apps)}`,
+          `Approved ${printable(approval.name)} (grant ${printable(`${approval.grantId}@${approval.grantVersion}`)}) for apps: ${appsList(approval.apps)}${approval.shell ? ", and shell commands" : ""}`,
         );
       })(),
     );
@@ -223,8 +258,8 @@ export function registerDeskCommands(
         const id = String(args[0]);
         io.out(
           store.revoke(id)
-            ? `Withdrew the approval of ${id}.`
-            : `${id} was neither approved nor waiting.`,
+            ? `Withdrew the approval of ${shownId(id)}.`
+            : `${shownId(id)} was neither approved nor waiting.`,
         );
       })(),
     );

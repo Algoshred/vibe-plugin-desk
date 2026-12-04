@@ -28,16 +28,29 @@
  * from a loopback peer with no proxy or tunnel headers. The bridge cannot
  * change it.
  *
- * The daemon and the CLI are separate processes. Every write re-reads the
- * file first and replaces it atomically (write to a temp file, then rename),
- * and readers cache by modification time.
+ * The daemon and the CLI are separate processes. Every write takes a lock
+ * file next to the consent file, re-reads the file and replaces it
+ * atomically (write to a temp file, then rename), so a request recorded by
+ * the daemon can never write over a kill switch or a revoke the CLI wrote a
+ * moment earlier (BOFF-18646). Readers cache by modification time.
+ *
+ * An approval binds to the request the person reviewed: `vibe desk status`
+ * shows each pending request with a digest of what it asks for
+ * ({@link requestDigest}), and `approve --request <digest>` refuses when the
+ * request changed since. Shell commands need their own approval
+ * (`--allow-shell`): an approval for apps does not let a Steward run
+ * commands on the machine.
  */
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -61,6 +74,8 @@ export interface Approval {
   /** Lower-cased app names or platform ids the Steward may act in. */
   apps: string[];
   approvedAt: string;
+  /** The person also allowed shell commands (off unless approved). */
+  shell?: true;
 }
 
 export interface PendingRequest {
@@ -117,6 +132,53 @@ const MAX_PENDING = 32;
 const MAX_APPS = 64;
 const MAX_FIELD = 256;
 
+/** How long a writer waits for the lock before it gives up. */
+const LOCK_WAIT_MS = 2_000;
+/** A lock older than this was left by a process that died mid-write. */
+const LOCK_STALE_MS = 10_000;
+
+/**
+ * Whether code point `c` is a control character (C0, DEL, C1) or a Unicode
+ * format character that reorders or hides text (zero-width marks, bidi
+ * overrides and isolates, line and paragraph separators, BOM). A
+ * Steward-supplied name or app holding one could forge what the person
+ * reads in a terminal (BOFF-18646).
+ */
+function unsafeCodePoint(c: number): boolean {
+  return (
+    c < 0x20 ||
+    (c >= 0x7f && c <= 0x9f) ||
+    (c >= 0x200b && c <= 0x200f) ||
+    (c >= 0x2028 && c <= 0x202e) ||
+    (c >= 0x2060 && c <= 0x2069) ||
+    c === 0xfeff
+  );
+}
+
+/** Whether `value` holds a character that can forge terminal output. */
+export function hasUnsafeText(value: string): boolean {
+  for (const ch of value) {
+    if (unsafeCodePoint(ch.codePointAt(0) ?? 0)) return true;
+  }
+  return false;
+}
+
+/** `value` with every such character shown as `?`, for printing. */
+export function printable(value: string): string {
+  return [...value]
+    .map((ch) => (unsafeCodePoint(ch.codePointAt(0) ?? 0) ? "?" : ch))
+    .join("");
+}
+
+/** An own entry only: a Steward id such as `constructor` is never inherited. */
+function own<T>(map: Record<string, T>, id: string): T | undefined {
+  return Object.hasOwn(map, id) ? map[id] : undefined;
+}
+
+/** Block this thread for `ms` (the CLI and the daemon write synchronously). */
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 const empty = (): ConsentState => ({ version: 1, stewards: {}, pending: {} });
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -124,6 +186,29 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 
 const isText = (v: unknown): v is string =>
   typeof v === "string" && v.length > 0 && v.length <= MAX_FIELD;
+
+/**
+ * A digest of what a pending request asks for: Steward id and name, grant,
+ * and apps. `vibe desk status` prints it and `approve --request` checks it,
+ * so a request that changed after the person looked is not approved.
+ */
+export function requestDigest(
+  stewardId: string,
+  request: Pick<PendingRequest, "name" | "grantId" | "grantVersion" | "apps">,
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        stewardId,
+        request.name,
+        request.grantId,
+        request.grantVersion,
+        request.apps,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 16);
+}
 
 /** Lower-cased, trimmed, deduplicated, bounded. */
 export function normalizeApps(apps: readonly string[]): string[] {
@@ -159,6 +244,7 @@ function parseApproval(v: unknown): Approval | null {
     grantVersion: v["grantVersion"],
     apps,
     approvedAt: v["approvedAt"],
+    ...(v["shell"] === true ? { shell: true as const } : {}),
   };
 }
 
@@ -209,13 +295,17 @@ export function parseConsentState(text: string): ConsentState {
   if (isRecord(raw["stewards"])) {
     for (const [id, value] of Object.entries(raw["stewards"])) {
       const approval = parseApproval(value);
-      if (approval && isText(id)) state.stewards[id] = approval;
+      if (approval && isText(id) && id !== "__proto__") {
+        state.stewards[id] = approval;
+      }
     }
   }
   if (isRecord(raw["pending"])) {
     for (const [id, value] of Object.entries(raw["pending"])) {
       const pending = parsePending(value);
-      if (pending && isText(id)) state.pending[id] = pending;
+      if (pending && isText(id) && id !== "__proto__") {
+        state.pending[id] = pending;
+      }
     }
   }
   const kill = raw["killSwitch"];
@@ -279,25 +369,72 @@ export class ConsentStore {
     return state;
   }
 
-  private update(change: (state: ConsentState) => void): ConsentState {
-    // Re-read from disk, not the cache: the other process may have written.
-    this.cache = null;
-    const state = structuredClone(this.read());
-    change(state);
+  /** The lock file that serialises writers across processes. */
+  get lockPath(): string {
+    return `${this.path}.lock`;
+  }
+
+  /**
+   * Take the writers' lock, waiting up to {@link LOCK_WAIT_MS}. A lock older
+   * than {@link LOCK_STALE_MS} is left from a writer that died and is taken
+   * over. Throws ConsentError when another writer holds it the whole time.
+   */
+  private lock(): void {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const tmp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    if (process.platform !== "win32") chmodSync(tmp, 0o600);
-    renameSync(tmp, this.path);
-    this.cache = null;
-    return state;
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        closeSync(openSync(this.lockPath, "wx", 0o600));
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+      let age: number;
+      try {
+        age = Date.now() - statSync(this.lockPath).mtimeMs;
+      } catch {
+        // Released between the open and the stat: try again at once.
+        continue;
+      }
+      if (age > LOCK_STALE_MS) {
+        rmSync(this.lockPath, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new ConsentError(
+          "another process is changing the desk consent file; try again",
+          "busy",
+        );
+      }
+      pause(10);
+    }
+  }
+
+  private update(change: (state: ConsentState) => void): ConsentState {
+    this.lock();
+    try {
+      // Re-read from disk, not the cache: the other process may have written.
+      this.cache = null;
+      const state = structuredClone(this.read());
+      change(state);
+      const tmp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      renameSync(tmp, this.path);
+      return state;
+    } finally {
+      this.cache = null;
+      rmSync(this.lockPath, { force: true });
+    }
   }
 
   /** Is this Steward approved for its current grant? */
   check(
     steward: Pick<StewardRef, "id" | "grantId" | "grantVersion">,
   ): ConsentVerdict {
-    const approval = this.read().stewards[steward.id];
+    const approval = own(this.read().stewards, steward.id);
     if (!approval) return { ok: false, reason: "NOT_APPROVED" };
     if (
       approval.grantId !== steward.grantId ||
@@ -314,7 +451,7 @@ export class ConsentStore {
    * Returns true when the request is new.
    */
   recordPending(steward: StewardRef): boolean {
-    const current = this.read().pending[steward.id];
+    const current = own(this.read().pending, steward.id);
     const apps = normalizeApps(steward.apps);
     if (
       current &&
@@ -350,32 +487,60 @@ export class ConsentStore {
   /**
    * The person approves the Steward's pending request (its grant as it was
    * requested), for `apps` (default: the apps it asked for).
+   *
+   * `request` is the digest the person saw ({@link requestDigest}); when
+   * given, the approval is refused if the request changed since. The check
+   * and the write happen under the writers' lock, so a request recorded in
+   * between cannot slip in. `allowShell` also lets the Steward run shell
+   * commands in the workspace folder.
    */
-  approve(stewardId: string, apps?: readonly string[]): Approval {
-    const pending = this.read().pending[stewardId];
-    if (!pending) {
-      throw new ConsentError(
-        `no pending request from Steward '${stewardId}'; it must ask first`,
-      );
-    }
-    const approval: Approval = {
-      name: pending.name,
-      grantId: pending.grantId,
-      grantVersion: pending.grantVersion,
-      apps: normalizeApps(apps ?? pending.apps),
-      approvedAt: this.now().toISOString(),
-    };
+  approve(
+    stewardId: string,
+    apps?: readonly string[],
+    options: { request?: string; allowShell?: boolean } = {},
+  ): Approval {
+    const approvals: Approval[] = [];
     this.update((state) => {
+      const pending = own(state.pending, stewardId);
+      if (!pending) {
+        throw new ConsentError(
+          `no pending request from Steward '${stewardId}'; it must ask first`,
+        );
+      }
+      if (
+        options.request !== undefined &&
+        options.request.trim().toLowerCase() !==
+          requestDigest(stewardId, pending)
+      ) {
+        throw new ConsentError(
+          `the request from Steward '${stewardId}' changed after you looked at it; run 'vibe desk status' and check it again`,
+          "changed",
+        );
+      }
+      const approval: Approval = {
+        name: pending.name,
+        grantId: pending.grantId,
+        grantVersion: pending.grantVersion,
+        apps: normalizeApps(apps ?? pending.apps),
+        approvedAt: this.now().toISOString(),
+        ...(options.allowShell ? { shell: true as const } : {}),
+      };
+      approvals.push(approval);
       state.stewards[stewardId] = approval;
       delete state.pending[stewardId];
     });
-    return approval;
+    return approvals[0]!;
   }
 
   /** Withdraw a Steward's consent (and drop its pending request). */
   revoke(stewardId: string): boolean {
     const state = this.read();
-    if (!state.stewards[stewardId] && !state.pending[stewardId]) return false;
+    if (
+      own(state.stewards, stewardId) === undefined &&
+      own(state.pending, stewardId) === undefined
+    ) {
+      return false;
+    }
     this.update((s) => {
       delete s.stewards[stewardId];
       delete s.pending[stewardId];
@@ -419,8 +584,16 @@ export class ConsentStore {
   }
 }
 
+/**
+ * A consent operation the person asked for could not be done: `missing` (no
+ * such request), `changed` (the request changed after they looked) or `busy`
+ * (another process holds the writers' lock).
+ */
 export class ConsentError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly kind: "missing" | "changed" | "busy" = "missing",
+  ) {
     super(message);
     this.name = "ConsentError";
   }

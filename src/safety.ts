@@ -129,6 +129,13 @@ export function frontAppOnly(action: DeskAction): boolean {
   }
 }
 
+/** What a Steward is told when the app in front is not approved. */
+const FRONT_APP_REFUSED =
+  "the app in front is not on this Steward's allow list; focus an approved app first";
+/** What a Steward is told when its target lies in an app it may not use. */
+const TARGET_APP_REFUSED =
+  "the target is in an app that is not on this Steward's allow list";
+
 /** `app '<name>' is not on the allow list`, as a provider refuses it. */
 const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
 /** Longest app name an audit event carries. */
@@ -217,8 +224,12 @@ interface ActiveSession extends DeskIndicatorState {
   holderKind: HolderKind;
   /** By desk id. */
   leases: Map<string, SessionLease>;
-  /** Aborts the session's own actions in flight when the person takes control. */
-  preempt: AbortController;
+  /**
+   * Aborts the session's own actions in flight when the session ends: the
+   * person took control, withdrew consent, pressed the kill switch, or the
+   * plugin stopped. The abort reason is the {@link SessionEndReason}.
+   */
+  stop: AbortController;
 }
 
 /** Preempted lease tokens remembered per Steward (oldest dropped first). */
@@ -244,6 +255,8 @@ export class DeskSafety {
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
+  // A kill switch pressed in this process whose file write failed (source).
+  private unpersistedKill: string | null = null;
   private stopInputWatch: (() => void) | null = null;
   // Lease tokens of sessions the person took over, by Steward (S-16567).
   private readonly preempted = new Map<string, Set<string>>();
@@ -302,6 +315,7 @@ export class DeskSafety {
     if (this.polling) return;
     this.polling = true;
     try {
+      this.persistKill();
       const state = this.options.store.read();
       this.applyFileState(state);
       // `vibe config --set desk.kill-switch=on` is the older switch; it must
@@ -330,11 +344,15 @@ export class DeskSafety {
     } else if (
       !state.killSwitch &&
       manager.killSwitchEngaged &&
-      !this.configKill
+      !this.configKill &&
+      this.unpersistedKill === null
     ) {
       manager.releaseKillSwitch();
     }
-    if (this.session && !state.stewards[this.session.stewardId]) {
+    if (
+      this.session &&
+      !Object.hasOwn(state.stewards, this.session.stewardId)
+    ) {
       this.endSession(state.killSwitch ? "kill_switch" : "consent_revoked");
     }
   }
@@ -347,15 +365,36 @@ export class DeskSafety {
     this.endSession("kill_switch");
   }
 
-  /** Press the kill switch from this process (HTTP route). */
+  /**
+   * Press the kill switch from this process (HTTP route, a provider's stop
+   * hotkey). Everything stops in memory first; the consent file is written
+   * after, and if that write fails (a full disk) the switch still holds and
+   * the write is retried on every tick (BOFF-18646).
+   */
   kill(source: string): void {
-    this.options.store.engageKillSwitch(source);
+    this.unpersistedKill = source;
     this.trip(source);
+    this.persistKill();
+  }
+
+  /** Write a kill switch pressed in memory to the consent file. */
+  private persistKill(): void {
+    const source = this.unpersistedKill;
+    if (source === null) return;
+    try {
+      this.options.store.engageKillSwitch(source);
+      this.unpersistedKill = null;
+    } catch (err) {
+      this.options.logger?.warn(
+        `the kill switch holds, but could not be written to the consent file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   /** Release the kill switch. Stewards need a fresh approval afterwards. */
   resume(): void {
     this.options.store.releaseKillSwitch();
+    this.unpersistedKill = null;
     this.configKill = false;
     this.options.manager.releaseKillSwitch();
     this.host?.audit?.emit("desk.kill_switch.released", {});
@@ -435,7 +474,7 @@ export class DeskSafety {
       return;
     }
     const manager = this.options.manager;
-    session.preempt.abort();
+    session.stop.abort("preempted");
     const tokens = this.preempted.get(session.stewardId) ?? new Set<string>();
     for (const lease of session.leases.values()) {
       tokens.add(String(lease.fencingToken));
@@ -467,13 +506,18 @@ export class DeskSafety {
     this.endSession("preempted");
   }
 
-  approve(stewardId: string, apps?: readonly string[]): Approval {
-    const approval = this.options.store.approve(stewardId, apps);
+  approve(
+    stewardId: string,
+    apps?: readonly string[],
+    options: { request?: string; allowShell?: boolean } = {},
+  ): Approval {
+    const approval = this.options.store.approve(stewardId, apps, options);
     this.host?.audit?.emit("desk.consent.granted", {
       stewardId,
       grantId: approval.grantId,
       grantVersion: approval.grantVersion,
       apps: approval.apps,
+      shell: approval.shell === true,
     });
     return approval;
   }
@@ -512,7 +556,7 @@ export class DeskSafety {
       lastActionAt: this.now(),
       holderKind: "steward",
       leases: new Map(),
-      preempt: new AbortController(),
+      stop: new AbortController(),
     };
     this.session = session;
     this.recordLease(session, lease);
@@ -554,6 +598,7 @@ export class DeskSafety {
     const session = this.session;
     if (!session) return;
     this.session = null;
+    session.stop.abort(reason);
     this.syncInputWatch();
     this.options.manager.showIndicator(null);
     this.writeSessionFile(null);
@@ -621,7 +666,14 @@ export class DeskSafety {
     action: DeskAction,
     signal: AbortSignal,
   ): Promise<
-    { ok: true; provider: string; appScope?: DeskAppScope } | Refusal
+    | {
+        ok: true;
+        provider: string;
+        /** The name the person approved, shown while this Steward is in control. */
+        approvedName: string;
+        appScope?: DeskAppScope;
+      }
+    | Refusal
   > {
     const manager = this.options.manager;
     const fileState = this.options.store.read();
@@ -630,6 +682,16 @@ export class DeskSafety {
         ok: false,
         code: "KILL_SWITCH",
         message: "the kill switch is engaged",
+      };
+    }
+
+    // The person's master switch comes before anything a remote request may
+    // record, log or show (BOFF-18646).
+    if (!(await manager.remoteControlOn())) {
+      return {
+        ok: false,
+        code: "LOCAL_CONSENT_OFF",
+        message: "remote control is off on this machine",
       };
     }
 
@@ -675,6 +737,24 @@ export class DeskSafety {
       throw err;
     }
 
+    // An approval for apps is not an approval to run commands: shell needs
+    // the person's own yes (`--allow-shell`), BOFF-18646.
+    if (action.type === "shell" && consent.approval.shell !== true) {
+      this.options.logger?.warn(
+        `desk action refused for Steward ${steward.name}: shell commands are not allowed`,
+      );
+      this.host?.audit?.emit("desk.shell.refused", {
+        stewardId: steward.id,
+        provider: name,
+      });
+      return {
+        ok: false,
+        code: "LOCAL_CONSENT_OFF",
+        message:
+          "the person at this machine has not allowed this Steward to run shell commands",
+      };
+    }
+
     const shortcut = this.checkShortcut(name, action);
     if (shortcut) {
       this.options.logger?.warn(
@@ -717,12 +797,19 @@ export class DeskSafety {
         action: action.type,
         app: apps.app,
       });
-      return { ok: false, code: "LOCAL_CONSENT_OFF", message: apps.message };
+      // The name of an app the person has in front stays on this machine
+      // (log and audit); the Steward learns only that it is not approved.
+      return {
+        ok: false,
+        code: "LOCAL_CONSENT_OFF",
+        message: apps.callerMessage ?? apps.message,
+      };
     }
 
     return {
       ok: true,
       provider: name,
+      approvedName: consent.approval.name,
       ...(apps.scope ? { appScope: apps.scope } : {}),
     };
   }
@@ -765,7 +852,14 @@ export class DeskSafety {
     signal: AbortSignal,
   ): Promise<
     | { ok: true; scope?: DeskAppScope }
-    | { ok: false; message: string; app: string; outdated?: true }
+    | {
+        ok: false;
+        message: string;
+        app: string;
+        outdated?: true;
+        /** What the caller is told, when it must not see `message`. */
+        callerMessage?: string;
+      }
   > {
     const kind = this.options.manager.kindOf(provider);
     if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind))
@@ -818,6 +912,7 @@ export class DeskSafety {
         ok: false,
         app: describeApp(active),
         message: notOnAllowList(describeApp(active)),
+        callerMessage: FRONT_APP_REFUSED,
       };
     }
     if (
@@ -875,20 +970,39 @@ export class DeskSafety {
         `fencing token ${request.fencingToken} is below the desk's fence`,
       );
     }
-    const preempt = this.startOrTouch(steward, {
-      deskId: request.deskId,
-      provider: verdict.provider,
-      fencingToken: token,
-    }).preempt.signal;
+    // authorize awaited the provider; look again at what may have changed
+    // meanwhile: the kill switch, this Steward's approval, and who is in
+    // control (BOFF-18646).
+    if (this.options.manager.killSwitchEngaged) {
+      return refusal("KILL_SWITCH", "the kill switch is engaged");
+    }
+    if (!this.options.store.check(steward).ok) {
+      return refusal(
+        "LOCAL_CONSENT_OFF",
+        `the person at this machine withdrew the approval of Steward ${steward.name}`,
+      );
+    }
+    this.expireIdle();
+    if (this.session && this.session.stewardId !== steward.id) {
+      return refusal(
+        "LOCAL_CONSENT_OFF",
+        `another Steward (${this.session.stewardName}) is in control of this machine`,
+      );
+    }
+    const stop = this.startOrTouch(
+      { ...steward, name: verdict.approvedName },
+      {
+        deskId: request.deskId,
+        provider: verdict.provider,
+        fencingToken: token,
+      },
+    ).stop.signal;
     const result = await this.options.manager.act(request, verdict.provider, {
-      signal: AbortSignal.any([signal, preempt]),
+      signal: AbortSignal.any([signal, stop]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
     });
-    if (preempt.aborted && !result.ok) {
-      return refusal(
-        "LEASE_PREEMPTED",
-        "the person at this machine took control",
-      );
+    if (stop.aborted && !result.ok) {
+      return sessionEndedRefusal(stop.reason);
     }
     if (result.error?.code === "KILL_SWITCH") this.endSession("kill_switch");
     const refused =
@@ -910,8 +1024,32 @@ export class DeskSafety {
         app,
         by: "provider",
       });
+      return {
+        ...result,
+        error: { ...result.error, message: TARGET_APP_REFUSED },
+      };
     }
     return result;
+  }
+}
+
+/** The answer to an action stopped because its session ended. */
+function sessionEndedRefusal(reason: unknown): DeskActResult {
+  switch (reason) {
+    case "preempted":
+      return refusal(
+        "LEASE_PREEMPTED",
+        "the person at this machine took control",
+      );
+    case "kill_switch":
+      return refusal("KILL_SWITCH", "the kill switch is engaged");
+    case "stopped":
+      return refusal("DESK_OFFLINE", "the desk plugin is stopping");
+    default:
+      return refusal(
+        "LOCAL_CONSENT_OFF",
+        "the person at this machine ended this Steward's session",
+      );
   }
 }
 

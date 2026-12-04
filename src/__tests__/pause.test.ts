@@ -526,7 +526,10 @@ describe("pause on input", () => {
     const safety = new DeskSafety({ store: t.store, manager: fresh });
     running.push(safety);
     // Registered but never initialised: no workspace folder, so no guard.
-    Object.assign(fresh, { registry: t.host.serviceRegistry });
+    Object.assign(fresh, {
+      registry: t.host.serviceRegistry,
+      host: t.host,
+    });
     const result = await new DeskRemote(fresh, safety).act(
       {
         steward: STEWARD,

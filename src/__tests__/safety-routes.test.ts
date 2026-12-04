@@ -165,8 +165,10 @@ describe("vibe desk", () => {
     c.out.length = 0;
     await c.run("desk consent list");
     expect(c.out.join("\n")).toContain("Waiting for your approval:");
-    expect(c.out.join("\n")).toContain(
-      'vibe desk consent approve stw-1 --apps "safari"',
+    // The suggested command carries no Steward text, only its id and the
+    // digest of the request shown (BOFF-18646).
+    expect(c.out.join("\n")).toMatch(
+      /vibe desk consent approve stw-1 --request [0-9a-f]{16}$/m,
     );
 
     await c.run("desk consent approve", "stw-1", { apps: "Safari, Notes" });
