@@ -413,6 +413,53 @@ describe("app scope (BOFF-18156)", () => {
     expect(t.audit.some((a) => a.event === "desk.app.refused")).toBe(false);
   });
 
+  it("never hands a scope to a provider reloaded without scope support", async () => {
+    const t = await setup();
+    await t.approve(["Safari"]);
+    const before = t.fake.calls.length;
+    // The safety layer saw a scope-aware provider; by the time the action
+    // runs, an older one that ignores the scope has taken its place.
+    const provider = t.providers.get("desk-macos") as Record<string, unknown>;
+    const act = t.manager.act.bind(t.manager);
+    t.manager.act = (...args) => {
+      provider["enforcesAppScope"] = false;
+      return act(...args);
+    };
+    const result = await t.act({
+      type: "click",
+      target: { by: "point", x: 1, y: 1 },
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        code: "DESK_OFFLINE",
+        message: expect.stringContaining("changed"),
+      },
+    });
+    expect(t.fake.calls.length).toBe(before);
+  });
+
+  it("audits long app names from a provider refusal, cut to 256 characters", async () => {
+    const long = "A".repeat(300);
+    const t = await setup({
+      act: async (_action, _signal, appScope) =>
+        appScope
+          ? {
+              ok: false,
+              error: {
+                code: "LOCAL_CONSENT_OFF",
+                message: `app '${long}' is not on the allow list`,
+              },
+            }
+          : { ok: true },
+    });
+    await t.approve(["Safari"]);
+    await t.act({ type: "click", target: { by: "point", x: 1, y: 1 } });
+    expect(
+      t.audit.find((a) => a.event === "desk.app.refused")?.payload?.["app"],
+    ).toBe("A".repeat(256));
+  });
+
   it("runs only front-app actions on a provider that cannot hold a scope", async () => {
     const t = await setup({ legacy: true });
     await t.approve(["Safari"]);
@@ -429,13 +476,18 @@ describe("app scope (BOFF-18156)", () => {
       const result = await t.act(action);
       expect(result).toMatchObject({
         ok: false,
-        error: { code: "LOCAL_CONSENT_OFF" },
+        error: { code: "DESK_OFFLINE" },
       });
       expect(
         (result as { error: { message: string } }).error.message,
       ).toContain("cannot keep");
     }
     expect(t.fake.calls.length).toBe(before);
+    expect(t.audit.some((a) => a.event === "desk.app.refused")).toBe(false);
+    expect(
+      t.audit.filter((a) => a.event === "desk.provider.outdated").at(-1)
+        ?.payload,
+    ).toEqual({ stewardId: "stw-1", provider: "desk-macos", action: "scroll" });
     expect(await t.act({ type: "key", keys: ["Return"] })).toMatchObject({
       ok: true,
     });

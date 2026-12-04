@@ -106,7 +106,9 @@ export function frontAppOnly(action: DeskAction): boolean {
 }
 
 /** `app '<name>' is not on the allow list`, as a provider refuses it. */
-const PROVIDER_REFUSAL = /^app '(.{1,200})' is not on the allow list/;
+const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
+/** Longest app name an audit event carries. */
+const MAX_AUDIT_APP = 256;
 
 export type SessionEndReason =
   "kill_switch" | "consent_revoked" | "idle" | "stopped";
@@ -491,6 +493,19 @@ export class DeskSafety {
     }
 
     const apps = await this.checkApps(consent.approval, name, action, signal);
+    if (!apps.ok && apps.outdated) {
+      // Not a consent or app refusal: the provider plugin needs an update
+      // before it may run this action on a person's own machine.
+      this.options.logger?.warn(
+        `desk action refused for Steward ${steward.name}: ${apps.message}`,
+      );
+      this.host?.audit?.emit("desk.provider.outdated", {
+        stewardId: steward.id,
+        provider: name,
+        action: action.type,
+      });
+      return { ok: false, code: "DESK_OFFLINE", message: apps.message };
+    }
     if (!apps.ok) {
       this.options.logger?.warn(
         `desk action refused for Steward ${steward.name}: ${apps.message}`,
@@ -529,7 +544,7 @@ export class DeskSafety {
     signal: AbortSignal,
   ): Promise<
     | { ok: true; scope?: DeskAppScope }
-    | { ok: false; message: string; app: string }
+    | { ok: false; message: string; app: string; outdated?: true }
   > {
     const kind = this.options.manager.kindOf(provider);
     if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind))
@@ -591,6 +606,7 @@ export class DeskSafety {
       return {
         ok: false,
         app: "unknown",
+        outdated: true,
         message: `the ${kind ?? provider} desk cannot keep ${action.type} to the approved apps; update the provider plugin`,
       };
     }
@@ -624,7 +640,7 @@ export class DeskSafety {
       // The provider refused: the input would have reached an app outside
       // the list. Logged like the meta's own refusals. Other LOCAL_CONSENT_OFF
       // answers (the guard's remote-control switch) are not app refusals.
-      const app = refused[1];
+      const app = refused[1]!.slice(0, MAX_AUDIT_APP);
       this.options.logger?.warn(
         `desk action refused for Steward ${steward.name}: ${result.error.message}`,
       );

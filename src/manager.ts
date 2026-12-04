@@ -412,6 +412,21 @@ export class DeskManager {
     if (epoch.aborted) {
       return Promise.resolve(killed());
     }
+    // The provider may have been reloaded since the safety layer checked
+    // it: a scope must never reach a backend that would ignore it.
+    if (
+      appScope &&
+      (backend as DeskBackend & DeskSafetyHooks).enforcesAppScope !== true
+    ) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "DESK_OFFLINE",
+          message:
+            "the desk provider changed and cannot hold the app allow list; try again",
+        },
+      });
+    }
     let onAbort: (() => void) | undefined;
     const cancelled = new Promise<DeskBackendResult>((resolve) => {
       onAbort = () =>
