@@ -451,14 +451,15 @@ export class DeskManager {
       signal,
       ...(appScope ? { appScope } : {}),
     };
-    return Promise.race([backend.act(action, scoped), cancelled]).finally(
-      () => {
-        if (onAbort) {
-          epoch.removeEventListener("abort", onAbort);
-          caller?.removeEventListener("abort", onAbort);
-        }
-      },
-    );
+    return Promise.race([
+      backend.act(action, scoped).then(version2Result),
+      cancelled,
+    ]).finally(() => {
+      if (onAbort) {
+        epoch.removeEventListener("abort", onAbort);
+        caller?.removeEventListener("abort", onAbort);
+      }
+    });
   }
 
   /** Run one action on a desk. Never throws for desk-level failures. */
@@ -716,4 +717,23 @@ function killed(): DeskBackendResult {
     ok: false,
     error: { code: "KILL_SWITCH", message: "the kill switch was pressed" },
   };
+}
+
+/**
+ * A provider's result as a version 2 caller must see it (desk contract v3
+ * section 11, BOFF-18568): the error is exactly `{ code, message }`.
+ *
+ * Providers built on desk contract v3 add `error.detail` (for example
+ * `{ matches: 0 }` on `TARGET_NOT_FOUND`), which v3 callers need. This meta
+ * still wraps providers in the SDK 2026.1125.1 guard, which passes the error
+ * object through unchanged, and it only serves version 2 requests. So the
+ * detail is dropped here, before the guard stores the result for idempotent
+ * replays. When the meta moves to the v3 guard (P2-04c/P2-04a), that guard's
+ * `deskResultFor` drops it per request instead, and this must go: the
+ * shared contract suite then fails while it stays.
+ */
+export function version2Result(result: DeskBackendResult): DeskBackendResult {
+  if (!result.error) return result;
+  const { code, message } = result.error;
+  return { ...result, error: { code, message } };
 }
