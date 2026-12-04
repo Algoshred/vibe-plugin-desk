@@ -16,6 +16,8 @@ import { ConsentStore } from "../consent.js";
 import {
   DESK_CONFIG,
   type DeskAppInfo,
+  type DeskAppScope,
+  type DeskAppScopedContext,
   type DeskIndicatorState,
   DeskManager,
 } from "../manager.js";
@@ -25,6 +27,7 @@ import {
   DESK_SESSION_TOPIC,
   DeskSafety,
   type DeskSessionEvent,
+  frontAppOnly,
   readSessionState,
   SESSION_FILE,
   targetApps,
@@ -66,7 +69,13 @@ interface Options {
   kind?: string;
   front?: DeskAppInfo | null;
   noActiveApp?: boolean;
-  act?: (action: DeskAction, signal: AbortSignal) => Promise<DeskBackendResult>;
+  /** A provider that does not declare `enforcesAppScope` (before BOFF-18156). */
+  legacy?: boolean;
+  act?: (
+    action: DeskAction,
+    signal: AbortSignal,
+    appScope: DeskAppScope | undefined,
+  ) => Promise<DeskBackendResult>;
   idleMs?: number;
   now?: () => number;
 }
@@ -82,14 +91,20 @@ async function setup(options: Options = {}) {
         ? { name: "Safari", bundleId: "com.apple.Safari" }
         : options.front,
   };
-  const fake = fakeBackend(options.kind ?? "macos", {
-    ...(options.act
-      ? { act: (action, ctx) => options.act!(action, ctx.signal) }
-      : {}),
-  });
+  const scopes: Array<DeskAppScope | undefined> = [];
+  const fake = fakeBackend(options.kind ?? "macos");
+  const record = fake.backend.act.bind(fake.backend);
+  fake.backend.act = (action, ctx) => {
+    const appScope = (ctx as DeskAppScopedContext).appScope;
+    scopes.push(appScope);
+    return options.act
+      ? options.act(action, ctx.signal, appScope)
+      : record(action, ctx);
+  };
   const backend = Object.assign(fake.backend, {
     showIndicator: (s: DeskIndicatorState | null) => void indicator.push(s),
     ...(options.noActiveApp ? {} : { activeApp: async () => front.app }),
+    ...(options.legacy ? {} : { enforcesAppScope: true }),
   });
   h.host.serviceRegistry?.registerProvider?.("desk", backend, "desk-macos");
   const published: Array<{ topic: string; payload: Record<string, unknown> }> =
@@ -139,6 +154,7 @@ async function setup(options: Options = {}) {
     indicator,
     front,
     sessionFile,
+    scopes,
   };
 }
 
@@ -290,6 +306,146 @@ describe("app allow list", () => {
     expect(desktop.audit.some((a) => a.event === "desk.app.refused")).toBe(
       false,
     );
+  });
+});
+
+describe("app scope (BOFF-18156)", () => {
+  it("hands the approved apps to a provider that holds a scope", async () => {
+    const t = await setup();
+    await t.approve(["Safari", "Notes"]);
+    t.scopes.length = 0;
+    expect(
+      await t.act({ type: "click", target: { by: "point", x: 5, y: 5 } }),
+    ).toMatchObject({ ok: true });
+    expect(await t.act({ type: "snapshot" })).toMatchObject({ ok: true });
+    expect(await t.act({ type: "focus_window", app: "Notes" })).toMatchObject({
+      ok: true,
+    });
+    expect(t.scopes).toEqual([
+      { apps: ["notes", "safari"] },
+      { apps: ["notes", "safari"] },
+      { apps: ["notes", "safari"] },
+    ]);
+  });
+
+  it("sends no scope for folder actions or the managed browser desk", async () => {
+    const desktop = await setup();
+    await desktop.approve();
+    desktop.scopes.length = 0;
+    await desktop.act({ type: "read_file", path: "a.txt", maxBytes: 10 });
+    expect(desktop.scopes).toEqual([undefined]);
+
+    const browser = await setup({ kind: "browser", noActiveApp: true });
+    await browser.approve([]);
+    browser.scopes.length = 0;
+    await browser.act({ type: "navigate", url: "https://example.com" });
+    expect(browser.scopes).toEqual([undefined]);
+  });
+
+  it("logs and audits a refusal the provider makes for an app at the target", async () => {
+    const t = await setup({
+      act: async (action, _signal, appScope) =>
+        action.type === "type" && appScope
+          ? {
+              ok: false,
+              error: {
+                code: "LOCAL_CONSENT_OFF",
+                message: "app 'Xterm (xterm)' is not on the allow list",
+              },
+            }
+          : { ok: true },
+    });
+    await t.approve(["Safari"]);
+    const result = await t.act({
+      type: "type",
+      target: { by: "point", x: 900, y: 40 },
+      text: "rm -rf ~\n",
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+    expect(
+      t.audit.find((a) => a.event === "desk.app.refused")?.payload,
+    ).toEqual({
+      stewardId: "stw-1",
+      provider: "desk-macos",
+      action: "type",
+      app: "Xterm (xterm)",
+      by: "provider",
+    });
+  });
+
+  it("does not audit another LOCAL_CONSENT_OFF answer as an app refusal", async () => {
+    const t = await setup({
+      act: async (action, _signal, appScope) =>
+        action.type === "click" && appScope
+          ? {
+              ok: false,
+              error: {
+                code: "LOCAL_CONSENT_OFF",
+                message: "remote control is off on this machine",
+              },
+            }
+          : { ok: true },
+    });
+    await t.approve(["Safari"]);
+    const result = await t.act({
+      type: "click",
+      target: { by: "point", x: 3, y: 4 },
+    });
+    expect(result).toMatchObject({ error: { code: "LOCAL_CONSENT_OFF" } });
+    expect(t.audit.some((a) => a.event === "desk.app.refused")).toBe(false);
+  });
+
+  it("does not audit other provider failures as allow-list refusals", async () => {
+    const t = await setup({
+      act: async (action) =>
+        action.type === "click"
+          ? {
+              ok: false,
+              error: { code: "TARGET_NOT_FOUND", message: "ref e9 is unknown" },
+            }
+          : { ok: true },
+    });
+    await t.approve(["Safari"]);
+    await t.act({ type: "click", target: { by: "ref", ref: "e9" } });
+    expect(t.audit.some((a) => a.event === "desk.app.refused")).toBe(false);
+  });
+
+  it("runs only front-app actions on a provider that cannot hold a scope", async () => {
+    const t = await setup({ legacy: true });
+    await t.approve(["Safari"]);
+    const before = t.fake.calls.length;
+    for (const action of [
+      { type: "screenshot" },
+      { type: "snapshot" },
+      { type: "click", target: { by: "point", x: 1, y: 1 } },
+      { type: "click", target: { by: "ref", ref: "e1" } },
+      { type: "click", target: { by: "window", app: "Safari" } },
+      { type: "type", target: { by: "point", x: 1, y: 1 }, text: "x" },
+      { type: "scroll", dx: 0, dy: 100 },
+    ] satisfies DeskAction[]) {
+      const result = await t.act(action);
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "LOCAL_CONSENT_OFF" },
+      });
+      expect(
+        (result as { error: { message: string } }).error.message,
+      ).toContain("cannot keep");
+    }
+    expect(t.fake.calls.length).toBe(before);
+    expect(await t.act({ type: "key", keys: ["Return"] })).toMatchObject({
+      ok: true,
+    });
+    expect(await t.act({ type: "type", text: "hello" })).toMatchObject({
+      ok: true,
+    });
+    expect(await t.act({ type: "focus_window", app: "Safari" })).toMatchObject({
+      ok: true,
+    });
+    expect(t.scopes.every((scope) => scope === undefined)).toBe(true);
   });
 });
 
@@ -546,6 +702,21 @@ describe("remote payloads", () => {
 });
 
 describe("helpers", () => {
+  it("frontAppOnly names the actions whose input goes to the app in front", () => {
+    expect(frontAppOnly({ type: "key", keys: ["a"] })).toBe(true);
+    expect(frontAppOnly({ type: "focus_window", app: "Notes" })).toBe(true);
+    expect(frontAppOnly({ type: "type", text: "a" })).toBe(true);
+    expect(
+      frontAppOnly({
+        type: "type",
+        text: "a",
+        target: { by: "window", app: "Notes" },
+      }),
+    ).toBe(false);
+    expect(frontAppOnly({ type: "screenshot" })).toBe(false);
+    expect(frontAppOnly({ type: "scroll", dx: 0, dy: 1 })).toBe(false);
+  });
+
   it("finds the apps an action names", () => {
     expect(targetApps({ type: "focus_window", app: "A" })).toEqual(["A"]);
     expect(

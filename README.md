@@ -42,7 +42,7 @@ Set these with `vibe config --set <key>=<value>`, for example `vibe config --set
 When BotManor drives this machine over the agent bridge (`desk.act`, `desk.fence` and `desk.health` commands), every action goes through the `desk` / `remote` service. On top of `desk.remote-control`, that service enforces:
 
 - **Local consent.** A Steward acts only after the person at the machine approved it, for the grant it asked with. A request from a Steward that is not approved, or whose grant id or version changed, is refused with `LOCAL_CONSENT_OFF` and listed as waiting. Nothing that arrives over the bridge can approve anything.
-- **App allow list.** On a desktop desk, the app an action targets and the app in front must both be among the apps the person approved for that Steward. Otherwise the action is refused (`LOCAL_CONSENT_OFF`) and audited as `desk.app.refused`. A provider that cannot report the app in front gets no actions, except file and shell actions confined to the workspace folder. The managed browser desk is exempt: it is the one app.
+- **App allow list.** On a desktop desk, the app an action targets and the app in front must both be among the apps the person approved for that Steward. Otherwise the action is refused (`LOCAL_CONSENT_OFF`) and audited as `desk.app.refused`. The provider then gets the approved apps as the action's app scope and holds the list where the meta cannot see: a point, ref or window target must land in an approved app's window, the app in front is checked again after a click or focus and before every keystroke, a snapshot leaves out every element and window of other apps (covered windows included), and a screenshot blacks out everything other apps draw. Those refusals are audited as `desk.app.refused` with `by: "provider"`. A provider that cannot hold a scope runs only the actions whose input goes to the app in front (`focus_window`, `key` and `type` without a target). A provider that cannot report the app in front gets no actions, except file and shell actions confined to the workspace folder. The managed browser desk is exempt: it is the one app.
 - **Steward in control.** The first accepted action starts a session. Providers that implement `showIndicator` draw it on screen, `vibe desk status` and `GET /api/desk/session` show it, and the server gets a `desk.session` `started` event. Only one Steward is in control at a time. The session ends after 5 minutes without an action, when consent is withdrawn, or when the kill switch is pressed, and the server gets `desk.session` `ended` with the reason.
 - **Kill switch.** `vibe desk kill` (or `POST /api/desk/kill`) aborts every action in flight at once and refuses all new ones. It also withdraws every approval, so after `vibe desk resume` each Steward needs a new approval. The daemon checks for a kill switch pressed from another process every 250 ms. A provider with its own stop control (the macOS menu bar item and hotkey) presses it through the `desk`/`kill` service, which can press the switch but never release it.
 
@@ -144,7 +144,17 @@ export function createPlugin() {
 }
 ```
 
-A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "Steward in control" indicator. A provider should check the app in front again right before it injects input, because focus can change between the meta's check and the action.
+A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "Steward in control" indicator.
+
+It should also set `enforcesAppScope: true` and honour `context.appScope` (`DeskAppScope`, `{ apps }`: the approved names, trimmed and lower-cased) in `act`. An app is in scope when its name or platform id, trimmed and lower-cased, is in `apps`. With a scope, the provider:
+
+- refuses a point, ref or window target whose window belongs to an app outside the scope, judged by the window that receives the input there (the top window at that point), not by the app in front;
+- checks the app in front after it clicked or focused a target and before every keystroke of `type` and `key`, and stops if that app is outside the scope or changed;
+- refuses an untargeted `scroll` when the window under the pointer belongs to an app outside the scope;
+- leaves out of a `snapshot` every element and window whose app is outside the scope, or whose spot on screen another app's window covers;
+- blacks out of a `screenshot` every pixel drawn by an app outside the scope, and the desktop behind all windows.
+
+Every such refusal uses `LOCAL_CONSENT_OFF` and the message `app '<name>' is not on the allow list` (`notOnAllowList`, with `none` when no app's window is at the target), so the meta can audit the app. A provider without the flag gets only `focus_window`, `key` and untargeted `type` on a person's own machine (BOFF-18156).
 
 ## Development
 
