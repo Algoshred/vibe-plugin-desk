@@ -127,11 +127,11 @@ async function setup(
   safety.onSessionEvent((e) => void events.push(e));
   const remote = new DeskRemote(manager, safety);
   const signal = new AbortController().signal;
-  const act = (action: DeskAction, token = "5") =>
+  const act = (action: DeskAction, token = "5", deskId = "desk-1") =>
     remote.act(
       {
         steward: STEWARD,
-        deskId: "desk-1",
+        deskId,
         fencingToken: token,
         idempotencyKey: `k${++n}`,
         timeoutMs: 5000,
@@ -306,6 +306,16 @@ describe("pause on input", () => {
     const shown = t.indicator.length;
     expect(await t.act({ type: "screenshot" }, "5")).toMatchObject({
       ok: false,
+      error: { code: "LEASE_PREEMPTED" },
+    });
+    // Not on another desk either (the same lease token).
+    expect(await t.act({ type: "screenshot" }, "5", "desk-2")).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_PREEMPTED" },
+    });
+    // An older token on the fenced desk is stale, as before.
+    expect(await t.act({ type: "screenshot" }, "4")).toMatchObject({
+      ok: false,
       error: { code: "STALE_FENCING_TOKEN" },
     });
     expect(t.indicator.length).toBe(shown);
@@ -317,6 +327,84 @@ describe("pause on input", () => {
       ok: true,
     });
     expect(t.safety.current()).toMatchObject({ stewardId: "stw-1" });
+  });
+
+  it("does not touch the live-view stream or other callers' actions", async () => {
+    let release: (() => void) | undefined;
+    const t = await setup({
+      act: (action) => {
+        if (action.type !== "screenshot" || !release) {
+          return Promise.resolve({ ok: true });
+        }
+        // The stream's frame: slow, and it must survive the preempt.
+        return new Promise<DeskBackendResult>((resolve) => {
+          release = undefined;
+          setTimeout(
+            () => resolve({ ok: true, screenshotPng: new Uint8Array([1]) }),
+            50,
+          );
+        });
+      },
+    });
+    t.safety.setPauseOnInput("steward", true);
+    await t.act({ type: "screenshot" });
+    release = () => undefined;
+    // A viewer holding a newer token (a takeover) than the Steward's lease.
+    const frame = t.manager.capture("desk-1", "9", { timeoutMs: 2_000 });
+    await Bun.sleep(5);
+    t.hook.fire();
+    const result = await frame;
+    expect(result.error).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(t.events.at(-1)).toMatchObject({ reason: "preempted" });
+  });
+
+  it("forgets the oldest preempted tokens beyond 32 per Steward", async () => {
+    const t = await setup();
+    t.safety.setPauseOnInput("steward", true);
+    for (let i = 10; i < 43; i++) {
+      expect(
+        await t.act({ type: "screenshot" }, String(i), `desk-${i}`),
+      ).toMatchObject({ ok: true });
+      t.hook.fire();
+    }
+    // Token 10 was dropped from the memory; its desk's fence still holds.
+    expect(
+      await t.act({ type: "screenshot" }, "10", "desk-other"),
+    ).toMatchObject({
+      ok: true,
+    });
+    expect(
+      await t.act({ type: "screenshot" }, "42", "desk-other2"),
+    ).toMatchObject({
+      error: { code: "LEASE_PREEMPTED" },
+    });
+  });
+
+  it("audits a change the CLI made from another process on the next tick", async () => {
+    const t = await setup();
+    await t.safety.poll(); // the first look records the settings
+    new ConsentStore(t.dataDir).setPauseOnInput("steward", true);
+    await t.safety.poll();
+    expect(t.audit).toContainEqual({
+      event: "desk.settings.changed",
+      payload: {
+        setting: "pause-on-input",
+        holderKind: "steward",
+        on: true,
+        source: "cli",
+      },
+    });
+    t.safety.setPauseOnInput("workflow", false);
+    expect(t.audit).toContainEqual({
+      event: "desk.settings.changed",
+      payload: {
+        setting: "pause-on-input",
+        holderKind: "workflow",
+        on: false,
+        source: "api",
+      },
+    });
   });
 
   it("ignores input when no session is active", async () => {

@@ -35,6 +35,9 @@
  * `x-real-ip`, `forwarded`, `true-client-ip`, `origin`, `sec-fetch-site`):
  * the agent's quick tunnel reaches it from loopback too, but with
  * Cloudflare's headers. The app shows the settings read-only (`/health`).
+ * Under a non-default profile mount the agent dispatches to this router
+ * without a listening server, so the peer is unknown and the route answers
+ * 403: the CLI is the way to change the setting there.
  *
  * JSON has no bytes or bigints: `fencingToken` is a decimal string, and a
  * screenshot comes back as `screenshotPngBase64`.

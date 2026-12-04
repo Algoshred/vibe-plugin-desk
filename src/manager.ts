@@ -153,9 +153,6 @@ export interface DeskSafetyHooks {
   readonly enforcesAppScope?: boolean;
 }
 
-/** Why the actions in flight were stopped: the kill switch, or the person's input. */
-type StopCode = "KILL_SWITCH" | "LEASE_PREEMPTED";
-
 export interface DeskProviderInfo {
   pluginName: string;
   isDefault: boolean;
@@ -203,8 +200,7 @@ export class DeskManager {
   private stopped = false;
   // Kill switch pressed through the own-machine safety layer (CLI, HTTP).
   private localKill = false;
-  // Aborted by the kill switch, or by the person's own input (S-16567):
-  // every action in flight stops at once. The abort reason is the StopCode.
+  // Aborted by the kill switch: every action in flight stops at once.
   private epoch = new AbortController();
   // Who wants to hear about the person's input, and the provider
   // subscriptions that feed them (S-16567).
@@ -315,23 +311,9 @@ export class DeskManager {
    */
   engageKillSwitch(): void {
     this.localKill = true;
-    this.stopInFlight("KILL_SWITCH");
-  }
-
-  /**
-   * The person at the machine took control with their own input (S-16567):
-   * abort every action in flight now, answered `LEASE_PREEMPTED`. Unlike the
-   * kill switch, new actions are not refused here; the caller raises the
-   * desk's fence so the preempted lease cannot act again.
-   */
-  preemptInFlight(): void {
-    this.stopInFlight("LEASE_PREEMPTED");
-  }
-
-  private stopInFlight(code: StopCode): void {
     const previous = this.epoch;
     this.epoch = new AbortController();
-    previous.abort(code);
+    previous.abort();
   }
 
   /**
@@ -519,7 +501,7 @@ export class DeskManager {
     const signals = [context.signal, epoch, ...(caller ? [caller] : [])];
     const signal = AbortSignal.any(signals);
     if (epoch.aborted) {
-      return Promise.resolve(stoppedBy(epoch.reason));
+      return Promise.resolve(killed());
     }
     // The provider may have been reloaded since the safety layer checked
     // it: a scope must never reach a backend that would ignore it.
@@ -541,7 +523,7 @@ export class DeskManager {
       onAbort = () =>
         resolve(
           epoch.aborted
-            ? stoppedBy(epoch.reason)
+            ? killed()
             : {
                 ok: false,
                 error: {
@@ -800,6 +782,15 @@ export class DeskManager {
   }
 
   /**
+   * The desk's fence on a provider already resolved, read at once (no
+   * await), so nothing can move it between this read and what the caller
+   * does next. Null before the desk's first action.
+   */
+  fenceNow(pluginName: string, deskId: string): bigint | null {
+    return this.guardFor(pluginName).fenceOf(deskId);
+  }
+
+  /**
    * Raise a desk's fence on a provider already resolved, at once (no await),
    * so no action of the fenced-out lease can slip in between. Used when the
    * person at the machine takes control (S-16567).
@@ -836,17 +827,7 @@ export class DeskManager {
   }
 }
 
-/** The answer for an action the kill switch or the person's input stopped. */
-function stoppedBy(reason: unknown): DeskBackendResult {
-  if (reason === "LEASE_PREEMPTED") {
-    return {
-      ok: false,
-      error: {
-        code: "LEASE_PREEMPTED",
-        message: "the person at this machine took control",
-      },
-    };
-  }
+function killed(): DeskBackendResult {
   return {
     ok: false,
     error: { code: "KILL_SWITCH", message: "the kill switch was pressed" },
