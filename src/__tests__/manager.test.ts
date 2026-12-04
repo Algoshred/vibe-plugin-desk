@@ -9,6 +9,7 @@ import {
   DeskManager,
   DeskManagerError,
   isDeskBackend,
+  version2Result,
 } from "../manager.js";
 import { fakeBackend, fakeHost, tempDir } from "./helpers.js";
 
@@ -358,5 +359,89 @@ describe("isDeskBackend", () => {
     ]) {
       expect(isDeskBackend(value)).toBe(false);
     }
+  });
+});
+
+describe("version 2 results (BOFF-18568)", () => {
+  // A desk contract v3 provider adds error.detail; a version 2 caller of
+  // this meta must never see it (desk contract v3 section 11).
+  const detailed = () => {
+    const error = {
+      code: "TARGET_NOT_FOUND" as const,
+      message: "ref e99999 is unknown; take a snapshot first",
+      detail: { matches: 0 },
+    };
+    return { ok: false, error };
+  };
+
+  it("drops error.detail and keeps code and message", () => {
+    expect(version2Result(detailed())).toEqual({
+      ok: false,
+      error: {
+        code: "TARGET_NOT_FOUND",
+        message: "ref e99999 is unknown; take a snapshot first",
+      },
+    });
+  });
+
+  it("leaves a result without an error, or without detail, as it is", () => {
+    const ok = { ok: true, text: "done" };
+    expect(version2Result(ok)).toBe(ok);
+    const plain = {
+      ok: false,
+      error: { code: "TIMEOUT" as const, message: "too slow" },
+    };
+    expect(JSON.stringify(version2Result(plain))).toBe(JSON.stringify(plain));
+  });
+
+  it("act answers a provider's detailed error without detail, also on a replay", async () => {
+    const dataDir = tempDir();
+    dirs.push(dataDir);
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const fake = fakeBackend("x11", { act: async () => detailed() });
+    h.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      fake.backend,
+      "desk-x11",
+    );
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const request = req({
+      type: "click",
+      target: { by: "ref", ref: "e99999" },
+    });
+    const first = await manager.act(request);
+    const replay = await manager.act(request);
+    for (const result of [first, replay]) {
+      expect(JSON.stringify(result)).toBe(
+        JSON.stringify({
+          ok: false,
+          error: {
+            code: "TARGET_NOT_FOUND",
+            message: "ref e99999 is unknown; take a snapshot first",
+          },
+          provenance: "UNTRUSTED",
+        }),
+      );
+    }
+  });
+
+  it("capture answers a provider's detailed error without detail", async () => {
+    const dataDir = tempDir();
+    dirs.push(dataDir);
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const fake = fakeBackend("x11", { act: async () => detailed() });
+    h.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      fake.backend,
+      "desk-x11",
+    );
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const frame = await manager.capture("desk-1", "1", { timeoutMs: 1000 });
+    expect(frame.error).toEqual({
+      code: "TARGET_NOT_FOUND",
+      message: "ref e99999 is unknown; take a snapshot first",
+    });
   });
 });
