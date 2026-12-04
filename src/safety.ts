@@ -11,7 +11,11 @@
  *                       otherwise the request is recorded as pending for the
  *                       person to approve, and refused LOCAL_CONSENT_OFF
  *   3. one Steward      while one Steward is in control, another is refused
- *   4. app allow list   on a desktop desk, the action's target app and the
+ *   4. system shortcuts on a desktop desk, a `key` action whose combination
+ *                       the OS or window manager handles (Super/Win chords,
+ *                       Ctrl+Alt, Alt+Tab, Cmd+Space …) is refused and
+ *                       audited (BOFF-18641, see shortcuts.ts)
+ *   5. app allow list   on a desktop desk, the action's target app and the
  *                       app in front must be approved for this Steward;
  *                       otherwise refused LOCAL_CONSENT_OFF and audited.
  *                       The provider then receives the approved apps as the
@@ -77,6 +81,11 @@ import {
   type DeskUserInput,
   notOnAllowList,
 } from "./manager.js";
+import {
+  firstSystemShortcut,
+  printableCombo,
+  shortcutPlatform,
+} from "./shortcuts.js";
 
 export const SAFETY_LIMITS = {
   /** How often the daemon re-reads the kill switch and consent file. */
@@ -124,6 +133,8 @@ export function frontAppOnly(action: DeskAction): boolean {
 const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
 /** Longest app name an audit event carries. */
 const MAX_AUDIT_APP = 256;
+/** Longest key combination an audit event or refusal carries. */
+const MAX_AUDIT_COMBO = 64;
 
 export type SessionEndReason =
   "kill_switch" | "consent_revoked" | "idle" | "stopped" | "preempted";
@@ -601,7 +612,7 @@ export class DeskSafety {
   }
 
   /**
-   * Checks 1 to 4 above. {@link run} starts or keeps the session once the
+   * Checks 1 to 5 above. {@link run} starts or keeps the session once the
    * request's token also passes the desk's fence.
    */
   async authorize(
@@ -664,6 +675,24 @@ export class DeskSafety {
       throw err;
     }
 
+    const shortcut = this.checkShortcut(name, action);
+    if (shortcut) {
+      this.options.logger?.warn(
+        `desk action refused for Steward ${steward.name}: ${shortcut.message}`,
+      );
+      this.host?.audit?.emit("desk.key.refused", {
+        stewardId: steward.id,
+        provider: name,
+        action: action.type,
+        combo: shortcut.combo,
+      });
+      return {
+        ok: false,
+        code: "LOCAL_CONSENT_OFF",
+        message: shortcut.message,
+      };
+    }
+
     const apps = await this.checkApps(consent.approval, name, action, signal);
     if (!apps.ok && apps.outdated) {
       // Not a consent or app refusal: the provider plugin needs an update
@@ -706,6 +735,27 @@ export class DeskSafety {
     return this.options.manager.enforcesAppScope(provider)
       ? { ok: true, scope: { apps: [...approval.apps] } }
       : { ok: true };
+  }
+
+  /**
+   * A `key` action whose combination the operating system or window manager
+   * handles before the app in front (BOFF-18641): it could open or switch to
+   * an app outside the allow list, so it is refused on every desktop desk.
+   */
+  private checkShortcut(
+    provider: string,
+    action: DeskAction,
+  ): { combo: string; message: string } | null {
+    if (action.type !== "key") return null;
+    const kind = this.options.manager.kindOf(provider);
+    if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind)) return null;
+    const hit = firstSystemShortcut(action.keys, shortcutPlatform(kind));
+    if (!hit) return null;
+    const combo = printableCombo(hit.combo).slice(0, MAX_AUDIT_COMBO);
+    return {
+      combo,
+      message: `key combination '${combo}' is ${hit.reason} that the system handles, not the app in front; a Steward may not press it`,
+    };
   }
 
   private async checkApps(

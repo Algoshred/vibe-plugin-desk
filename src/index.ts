@@ -249,6 +249,15 @@ export {
   SAFETY_LIMITS,
 } from "./safety.js";
 export {
+  firstSystemShortcut,
+  type ParsedCombo,
+  parseCombo,
+  printableCombo,
+  type ShortcutPlatform,
+  shortcutPlatform,
+  systemShortcut,
+} from "./shortcuts.js";
+export {
   createDeskStreamService,
   DESK_STREAM_CLOSE,
   type DeskLeaseHolder,
