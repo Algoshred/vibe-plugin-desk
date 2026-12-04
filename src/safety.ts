@@ -66,6 +66,7 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import {
   type Approval,
+  approvalRevision,
   ConsentError,
   type ConsentState,
   ConsentStore,
@@ -224,7 +225,7 @@ interface SessionLease {
 interface ActiveSession extends DeskIndicatorState {
   lastActionAt: number;
   /** The approval the session runs under; a new approval ends the session. */
-  approvedAt: string;
+  revision: string;
   holderKind: HolderKind;
   /** By desk id. */
   leases: Map<string, SessionLease>;
@@ -355,8 +356,9 @@ export class DeskSafety {
     }
     if (
       this.session &&
-      state.stewards[this.session.stewardId]?.approvedAt !==
-        this.session.approvedAt
+      (Object.hasOwn(state.stewards, this.session.stewardId)
+        ? approvalRevision(state.stewards[this.session.stewardId]!)
+        : null) !== this.session.revision
     ) {
       this.endSession(state.killSwitch ? "kill_switch" : "consent_revoked");
     }
@@ -387,17 +389,11 @@ export class DeskSafety {
     const kill = this.unpersistedKill;
     if (kill === null) return;
     try {
-      const resumedAt = this.options.store.read().resumedAt;
-      if (resumedAt !== undefined && resumedAt >= kill.at) {
-        // The person released the switch (the CLI) after this kill: it is
-        // over, but the approvals it would have withdrawn are withdrawn now.
-        this.options.store.releaseKillSwitch(true);
-        this.unpersistedKill = null;
-        this.options.manager.releaseKillSwitch();
-        return;
-      }
-      this.options.store.engageKillSwitch(kill.source);
+      const outcome = this.options.store.settleKill(kill.source, kill.at);
       this.unpersistedKill = null;
+      // The person released the switch (the CLI) after this kill: it is
+      // over; the approvals it would have withdrawn are withdrawn.
+      if (outcome === "released") this.options.manager.releaseKillSwitch();
     } catch (err) {
       this.options.logger?.warn(
         `the kill switch holds, but could not be written to the consent file: ${err instanceof Error ? err.message : String(err)}`,
@@ -556,10 +552,15 @@ export class DeskSafety {
   }
 
   private startOrTouch(
-    steward: StewardRef & { approvedAt: string },
+    steward: StewardRef & { revision: string },
     lease: { deskId: string; provider: string; fencingToken: bigint },
   ): ActiveSession {
     this.expireIdle();
+    // A new approval (revoked and approved again between polls) starts a
+    // new session, with the name and permissions the person approved now.
+    if (this.session && this.session.revision !== steward.revision) {
+      this.endSession("consent_revoked");
+    }
     if (this.session) {
       this.session.lastActionAt = this.now();
       this.recordLease(this.session, lease);
@@ -570,7 +571,7 @@ export class DeskSafety {
       stewardName: steward.name,
       since: new Date(this.now()).toISOString(),
       lastActionAt: this.now(),
-      approvedAt: steward.approvedAt,
+      revision: steward.revision,
       holderKind: "steward",
       leases: new Map(),
       stop: new AbortController(),
@@ -688,8 +689,8 @@ export class DeskSafety {
         provider: string;
         /** The name the person approved, shown while this Steward is in control. */
         approvedName: string;
-        /** When the approval that allowed it was given; a replaced approval differs. */
-        approvedAt: string;
+        /** The approval that allowed it; a replaced approval differs. */
+        revision: string;
         appScope?: DeskAppScope;
       }
     | Refusal
@@ -829,7 +830,7 @@ export class DeskSafety {
       ok: true,
       provider: name,
       approvedName: printable(consent.approval.name),
-      approvedAt: consent.approval.approvedAt,
+      revision: approvalRevision(consent.approval),
       ...(apps.scope ? { appScope: apps.scope } : {}),
     };
   }
@@ -1013,7 +1014,7 @@ export class DeskSafety {
       return refusal("KILL_SWITCH", "the kill switch is engaged");
     }
     const still = this.options.store.check(steward);
-    if (!still.ok || still.approval.approvedAt !== verdict.approvedAt) {
+    if (!still.ok || approvalRevision(still.approval) !== verdict.revision) {
       return refusal(
         "LOCAL_CONSENT_OFF",
         `the person at this machine changed or withdrew the approval of Steward ${steward.name}; try again`,
@@ -1030,7 +1031,7 @@ export class DeskSafety {
       {
         ...steward,
         name: verdict.approvedName,
-        approvedAt: verdict.approvedAt,
+        revision: verdict.revision,
       },
       {
         deskId: request.deskId,
@@ -1045,7 +1046,7 @@ export class DeskSafety {
       // the provider runs, the approval must still be the one that allowed it.
       admit: () => {
         const now = this.options.store.check(steward);
-        return now.ok && now.approval.approvedAt === verdict.approvedAt
+        return now.ok && approvalRevision(now.approval) === verdict.revision
           ? null
           : `the person at this machine changed or withdrew the approval of Steward ${verdict.approvedName}; try again`;
       },

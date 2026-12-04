@@ -479,11 +479,11 @@ describe("shell needs its own approval (F3)", () => {
 describe("the kill switch without a writable consent file (F9)", () => {
   it("holds in memory, survives the poll, and is written once the disk allows", async () => {
     const t = await approved();
-    const engage = t.store.engageKillSwitch.bind(t.store);
+    const settle = t.store.settleKill.bind(t.store);
     let fail = true;
-    t.store.engageKillSwitch = (source: string) => {
+    t.store.settleKill = (source: string, at: string) => {
       if (fail) throw new Error("ENOSPC: no space left on device");
-      engage(source);
+      return settle(source, at);
     };
     t.safety.kill("api");
     expect(t.manager.killSwitchEngaged).toBe(true);
@@ -675,13 +675,13 @@ describe("checks repeated after the awaits (F13, F14)", () => {
 describe("review follow-ups", () => {
   it("withdraws the approvals on resume after a kill held only in memory", async () => {
     const t = await approved();
-    const engage = t.store.engageKillSwitch.bind(t.store);
-    t.store.engageKillSwitch = () => {
+    const settle = t.store.settleKill.bind(t.store);
+    t.store.settleKill = () => {
       throw new Error("ENOSPC");
     };
     t.safety.kill("api");
     expect(t.store.read().stewards["stw-1"]).toBeDefined();
-    t.store.engageKillSwitch = engage;
+    t.store.settleKill = settle;
     t.safety.resume();
     expect(t.manager.killSwitchEngaged).toBe(false);
     expect(t.store.read().stewards).toEqual({});
@@ -843,32 +843,81 @@ describe("review follow-ups, second round", () => {
 
   it("ends a kill held in memory when the person resumed from the CLI", async () => {
     const t = await approved();
-    const engage = t.store.engageKillSwitch.bind(t.store);
-    t.store.engageKillSwitch = () => {
+    const settle = t.store.settleKill.bind(t.store);
+    t.store.settleKill = () => {
       throw new Error("busy");
     };
     t.safety.kill("hotkey");
     await Bun.sleep(5);
     // The CLI is another process with its own store.
     new ConsentStore(t.dataDir).releaseKillSwitch();
-    t.store.engageKillSwitch = engage;
+    t.store.settleKill = settle;
     await t.safety.poll();
     expect(t.manager.killSwitchEngaged).toBe(false);
     expect(t.store.read().killSwitch).toBeUndefined();
     expect(t.store.read().stewards).toEqual({});
   });
 
+  it("keeps a newer kill from the CLI when it settles its own", async () => {
+    const t = await approved();
+    const settle = t.store.settleKill.bind(t.store);
+    t.store.settleKill = () => {
+      throw new Error("busy");
+    };
+    t.safety.kill("hotkey");
+    await Bun.sleep(5);
+    const cli = new ConsentStore(t.dataDir);
+    cli.releaseKillSwitch();
+    cli.engageKillSwitch("cli");
+    t.store.settleKill = settle;
+    await t.safety.poll();
+    expect(t.store.read().killSwitch?.source).toBe("cli");
+    expect(t.manager.killSwitchEngaged).toBe(true);
+  });
+
   it("refuses at dispatch when the approval changed after the checks", async () => {
     const t = await approved({}, true);
     const before = t.fake.calls.length;
+    // Hold the guard's own config read (after every safety check) while
+    // the person approves the Steward again, without shell.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    // authorize resolves the provider first; manager.act resolves it again
+    // after every safety check, just before the guard.
+    let resolves = 0;
+    const resolve = t.manager.resolveProviderName.bind(t.manager);
+    t.manager.resolveProviderName = async (name?: string) => {
+      if (++resolves === 2) await gate;
+      return resolve(name);
+    };
     const pending = t.act({ type: "shell", command: "id", timeoutMs: 1000 });
-    // Re-approved without shell while the guard still works on the call.
+    await Bun.sleep(20);
+    expect(resolves).toBe(2);
     t.store.revoke(STEWARD.id);
     t.store.recordPending(STEWARD);
     t.store.approve(STEWARD.id);
-    const result = await pending;
-    expect(result).toMatchObject({ ok: false });
+    release();
+    expect(await pending).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
     expect(t.fake.calls.length).toBe(before);
+  });
+
+  it("starts a new session for a new approval", async () => {
+    const t = await approved();
+    await t.act({ type: "type", text: "x" });
+    const first = t.safety.current()?.since;
+    t.store.revoke(STEWARD.id);
+    t.store.recordPending({ ...STEWARD, name: "Ada II" });
+    t.store.approve(STEWARD.id);
+    // Before the poll notices: the next action starts the new session.
+    expect(await t.act({ type: "type", text: "y" })).toMatchObject({
+      ok: true,
+    });
+    expect(t.safety.current()?.stewardName).toBe("Ada II");
+    expect(t.indicator.at(-1)).toMatchObject({ stewardName: "Ada II" });
+    expect(first).toBeDefined();
   });
 
   it("ends the session when the person approves the Steward again", async () => {

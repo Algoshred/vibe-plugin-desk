@@ -74,6 +74,8 @@ export interface Approval {
   /** Lower-cased app names or platform ids the Steward may act in. */
   apps: string[];
   approvedAt: string;
+  /** Unique per approval: a new approval of the same grant differs. */
+  revision?: string;
   /** The person also allowed shell commands (off unless approved). */
   shell?: true;
 }
@@ -251,6 +253,11 @@ export function requestDigest(
     .slice(0, 16);
 }
 
+/** What tells one approval from the next (older files have no revision). */
+export function approvalRevision(approval: Approval): string {
+  return approval.revision ?? `at:${approval.approvedAt}`;
+}
+
 /** Lower-cased, trimmed, deduplicated, bounded. */
 export function normalizeApps(apps: readonly string[]): string[] {
   const out = new Set<string>();
@@ -285,6 +292,7 @@ function parseApproval(v: unknown): Approval | null {
     grantVersion: v["grantVersion"],
     apps,
     approvedAt: v["approvedAt"],
+    ...(isText(v["revision"]) ? { revision: v["revision"] } : {}),
     ...(v["shell"] === true ? { shell: true as const } : {}),
   };
 }
@@ -594,6 +602,7 @@ export class ConsentStore {
         grantVersion: pending.grantVersion,
         apps: normalizeApps(apps ?? pending.apps),
         approvedAt: this.now().toISOString(),
+        revision: randomUUID(),
         ...(options.allowShell ? { shell: true as const } : {}),
       };
       approvals.push(approval);
@@ -639,6 +648,28 @@ export class ConsentStore {
    * only in memory, its file write having failed), every approval is
    * withdrawn in the same write, as the kill itself would have done.
    */
+  /**
+   * Settle a kill switch the daemon held only in memory since `at`, in one
+   * locked write: already on disk, nothing to do; released by the person
+   * after `at`, withdraw the approvals the kill would have withdrawn; else
+   * write the kill now.
+   */
+  settleKill(source: string, at: string): "on-disk" | "released" | "engaged" {
+    let outcome: "on-disk" | "released" | "engaged" = "engaged";
+    this.update((state) => {
+      if (state.killSwitch) {
+        outcome = "on-disk";
+      } else if (state.resumedAt !== undefined && state.resumedAt >= at) {
+        outcome = "released";
+        state.stewards = {};
+      } else {
+        state.killSwitch = { engaged: true, at, source };
+        state.stewards = {};
+      }
+    });
+    return outcome;
+  }
+
   releaseKillSwitch(withdrawApprovals = false): void {
     this.update((state) => {
       delete state.killSwitch;
