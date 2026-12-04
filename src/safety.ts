@@ -81,7 +81,11 @@ import {
   type DeskUserInput,
   notOnAllowList,
 } from "./manager.js";
-import { firstSystemShortcut, shortcutPlatform } from "./shortcuts.js";
+import {
+  firstSystemShortcut,
+  printableCombo,
+  shortcutPlatform,
+} from "./shortcuts.js";
 
 export const SAFETY_LIMITS = {
   /** How often the daemon re-reads the kill switch and consent file. */
@@ -747,7 +751,7 @@ export class DeskSafety {
     if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind)) return null;
     const hit = firstSystemShortcut(action.keys, shortcutPlatform(kind));
     if (!hit) return null;
-    const combo = hit.combo.slice(0, MAX_AUDIT_COMBO);
+    const combo = printableCombo(hit.combo).slice(0, MAX_AUDIT_COMBO);
     return {
       combo,
       message: `key combination '${combo}' is ${hit.reason} that the system handles, not the app in front; a Steward may not press it`,

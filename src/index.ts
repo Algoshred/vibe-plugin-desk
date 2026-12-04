@@ -252,6 +252,7 @@ export {
   firstSystemShortcut,
   type ParsedCombo,
   parseCombo,
+  printableCombo,
   type ShortcutPlatform,
   shortcutPlatform,
   systemShortcut,

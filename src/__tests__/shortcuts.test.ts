@@ -16,6 +16,7 @@ import { DeskSafety, SESSION_FILE } from "../safety.js";
 import {
   firstSystemShortcut,
   parseCombo,
+  printableCombo,
   shortcutPlatform,
   systemShortcut,
 } from "../shortcuts.js";
@@ -71,6 +72,8 @@ describe("Linux (X11) shortcuts", () => {
     "Control+Shift+Escape",
     "Control+Escape+a",
     "Alt+Tab+x",
+    "Alt+ISO_Left_Tab",
+    "Alt+\t",
     "Alt+F1",
     "Alt+F2",
     "Alt+F3",
@@ -194,6 +197,8 @@ describe("macOS shortcuts", () => {
     "Alt+Tab",
     "Control+Tab",
     "Control+F9",
+    "Shift+F3",
+    "Alt+F11",
     "Space",
     "Enter",
     "Cmd",
@@ -233,6 +238,13 @@ describe("shortcutPlatform and firstSystemShortcut", () => {
     expect(firstSystemShortcut(["cmd", "shift", "t"], "macos")).toBeNull();
     // Elsewhere each entry is its own combination.
     expect(firstSystemShortcut(["Alt", "Tab"], "windows")).toBeNull();
+  });
+
+  it("shows control characters of a combination as ?", () => {
+    expect(printableCombo("Super+\n[ok]\u001b[2K\u202e")).toBe(
+      "Super+?[ok]?[2K?",
+    );
+    expect(printableCombo("Control+é")).toBe("Control+é");
   });
 
   it("finds the first system combination in a sequence", () => {
@@ -346,6 +358,14 @@ describe("the desk meta refuses system shortcuts on own-machine desks", () => {
     expect(await mac.act({ type: "key", keys: ["Cmd+s"] })).toMatchObject({
       ok: true,
     });
+  });
+
+  it("logs and audits a refused combination without control characters", async () => {
+    const t = await setup("x11");
+    await t.act({ type: "key", keys: ["Super+\nforged"] });
+    const payload = t.audit.find((a) => a.event === "desk.key.refused")
+      ?.payload as { combo: string };
+    expect(payload.combo).toBe("Super+?forged");
   });
 
   it("leaves the managed browser desk alone: its URL policy applies there", async () => {

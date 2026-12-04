@@ -125,7 +125,42 @@ function splitCombo(combo: string): string[] {
   return combo.split("+");
 }
 
-const norm = (part: string) => part.trim().toLowerCase();
+/**
+ * Spellings the providers accept for the same key, mapped to one name. A
+ * literal tab character is Tab, so it is kept before trimming.
+ */
+const KEY_SPELLINGS: Readonly<Record<string, string>> = {
+  "\t": "tab",
+  iso_left_tab: "tab",
+  kp_tab: "tab",
+  kp_space: "space",
+};
+
+const norm = (part: string) => {
+  const lower = part.toLowerCase();
+  const key = KEY_SPELLINGS[lower] ?? lower.trim();
+  return KEY_SPELLINGS[key] ?? key;
+};
+
+/**
+ * `value` with control and invisible formatting characters shown as `?`, so
+ * a refused combination cannot forge a log line or a terminal screen.
+ */
+export function printableCombo(value: string): string {
+  return [...value]
+    .map((ch) => {
+      const c = ch.codePointAt(0) ?? 0;
+      const unsafe =
+        c < 0x20 ||
+        (c >= 0x7f && c <= 0x9f) ||
+        (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x2069) ||
+        c === 0xfeff;
+      return unsafe ? "?" : ch;
+    })
+    .join("");
+}
 
 /** The chord made by holding `held` and pressing `main`. */
 function chord(held: readonly string[], main: string): ParsedCombo {
@@ -204,7 +239,10 @@ function macosShortcut(c: ParsedCombo): boolean {
   if (fn && ctrl && Number(fn[1]) <= 8) return true;
   // Mission Control, Launchpad and Show Desktop on the function keys, and
   // VoiceOver and the accessibility panel (Cmd+F5, Cmd+Option+F5).
-  if (main === "f3" || main === "f4" || main === "f11") return true;
+  // Shift+F3 and the like stay with the app.
+  if (["f3", "f4", "f11"].includes(main) && !shift && !alt && !ctrl) {
+    return true;
+  }
   if (cmd && main === "f5") return true;
   return false;
 }
