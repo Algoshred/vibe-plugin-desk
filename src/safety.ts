@@ -317,12 +317,21 @@ export class DeskSafety {
 
   /** One tick of the watcher. Exposed for tests. */
   async poll(): Promise<void> {
+    // The kill switch and consent file are read on every tick, even while
+    // the previous tick still waits for the agent config below: a slow
+    // config read must not delay a `vibe desk kill` (BOFF-16567).
+    try {
+      this.persistKill();
+      this.applyFileState(this.options.store.read());
+    } catch (err) {
+      this.options.logger?.warn(
+        `desk safety check failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (this.polling) return;
     this.polling = true;
     try {
-      this.persistKill();
       const state = this.options.store.read();
-      this.applyFileState(state);
       // `vibe config --set desk.kill-switch=on` is the older switch; it must
       // stop actions in flight too, not only refuse new ones.
       await this.options.manager.health();

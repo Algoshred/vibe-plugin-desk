@@ -933,3 +933,22 @@ describe("review follow-ups, second round", () => {
     expect(t.safety.current()).toBeNull();
   });
 });
+
+describe("kill switch polling (BOFF-16567)", () => {
+  it("applies a CLI kill even while the previous tick waits for the config", async () => {
+    const t = await approved();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const health = t.manager.health.bind(t.manager);
+    t.manager.health = async () => {
+      await gate;
+      return health();
+    };
+    const slow = t.safety.poll();
+    new ConsentStore(t.dataDir).engageKillSwitch("cli");
+    await t.safety.poll();
+    expect(t.manager.killSwitchEngaged).toBe(true);
+    release();
+    await slow;
+  });
+});
