@@ -217,6 +217,9 @@ export class DeskManager {
   private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
   // The own-machine app scope of a call (BOFF-18156), keyed the same way.
   private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
+  // A last check right before the provider runs a call (the safety layer's
+  // "is this Steward's approval still the one that allowed it").
+  private readonly admissions = new WeakMap<DeskAction, () => string | null>();
   // The kill switch epoch a call started under, keyed the same way: a kill
   // pressed while the guard was still checking the call aborts it too
   // (BOFF-18646).
@@ -517,6 +520,13 @@ export class DeskManager {
     if (epoch.aborted || this.killSwitchEngaged) {
       return Promise.resolve(killed());
     }
+    const refusedBy = this.admissions.get(action)?.();
+    if (refusedBy) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+      });
+    }
     // Cancelled before it got here (its session ended while the guard
     // checked it): the provider never sees it.
     if (caller?.aborted) {
@@ -579,7 +589,12 @@ export class DeskManager {
   async act(
     request: DeskActRequest,
     provider?: string,
-    options: { signal?: AbortSignal; appScope?: DeskAppScope } = {},
+    options: {
+      signal?: AbortSignal;
+      appScope?: DeskAppScope;
+      /** Called right before the provider runs; a message refuses the call. */
+      admit?: () => string | null;
+    } = {},
   ): Promise<DeskActResult> {
     if (this.stopped) {
       return {
@@ -594,6 +609,7 @@ export class DeskManager {
     await this.refreshSafety();
     if (options.signal) this.callerSignals.set(request.action, options.signal);
     if (options.appScope) this.appScopes.set(request.action, options.appScope);
+    if (options.admit) this.admissions.set(request.action, options.admit);
     const result = await this.guardFor(pluginName).act(request);
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.

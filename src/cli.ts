@@ -55,8 +55,11 @@ const consoleIo: DeskCliIo = {
   },
 };
 
+/** Each app quoted, so a Steward's app name cannot pass for other text. */
 const appsList = (apps: readonly string[]) =>
-  apps.length ? printable(apps.join(", ")) : "(none)";
+  apps.length
+    ? apps.map((a) => JSON.stringify(printable(a))).join(", ")
+    : "(none)";
 
 /** A Steward id from the consent file, safe to print and to paste. */
 const shownId = (id: string) => printable(id);
@@ -95,7 +98,7 @@ export function deskStatusLines(
   );
   for (const [id, a] of approved) {
     lines.push(
-      `  ${printable(a.name)} (${shownId(id)}) grant ${printable(`${a.grantId}@${a.grantVersion}`)}, apps: ${appsList(a.apps)}${a.shell ? ", shell commands allowed" : ""}`,
+      `  ${printable(a.name)} (${shownId(id)}) grant ${printable(`${a.grantId}@${a.grantVersion}`)}, apps: ${appsList(a.apps)}; shell commands: ${a.shell ? "ALLOWED" : "not allowed"}`,
     );
   }
   const pending = Object.entries(state.pending);

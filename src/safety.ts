@@ -223,6 +223,8 @@ interface SessionLease {
 
 interface ActiveSession extends DeskIndicatorState {
   lastActionAt: number;
+  /** The approval the session runs under; a new approval ends the session. */
+  approvedAt: string;
   holderKind: HolderKind;
   /** By desk id. */
   leases: Map<string, SessionLease>;
@@ -257,8 +259,8 @@ export class DeskSafety {
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
-  // A kill switch pressed in this process whose file write failed (source).
-  private unpersistedKill: string | null = null;
+  // A kill switch pressed in this process whose file write failed.
+  private unpersistedKill: { source: string; at: string } | null = null;
   private stopInputWatch: (() => void) | null = null;
   // Lease tokens of sessions the person took over, by Steward (S-16567).
   private readonly preempted = new Map<string, Set<string>>();
@@ -353,7 +355,8 @@ export class DeskSafety {
     }
     if (
       this.session &&
-      !Object.hasOwn(state.stewards, this.session.stewardId)
+      state.stewards[this.session.stewardId]?.approvedAt !==
+        this.session.approvedAt
     ) {
       this.endSession(state.killSwitch ? "kill_switch" : "consent_revoked");
     }
@@ -374,17 +377,26 @@ export class DeskSafety {
    * the write is retried on every tick (BOFF-18646).
    */
   kill(source: string): void {
-    this.unpersistedKill = source;
+    this.unpersistedKill = { source, at: new Date(this.now()).toISOString() };
     this.trip(source);
     this.persistKill();
   }
 
   /** Write a kill switch pressed in memory to the consent file. */
   private persistKill(): void {
-    const source = this.unpersistedKill;
-    if (source === null) return;
+    const kill = this.unpersistedKill;
+    if (kill === null) return;
     try {
-      this.options.store.engageKillSwitch(source);
+      const resumedAt = this.options.store.read().resumedAt;
+      if (resumedAt !== undefined && resumedAt >= kill.at) {
+        // The person released the switch (the CLI) after this kill: it is
+        // over, but the approvals it would have withdrawn are withdrawn now.
+        this.options.store.releaseKillSwitch(true);
+        this.unpersistedKill = null;
+        this.options.manager.releaseKillSwitch();
+        return;
+      }
+      this.options.store.engageKillSwitch(kill.source);
       this.unpersistedKill = null;
     } catch (err) {
       this.options.logger?.warn(
@@ -544,7 +556,7 @@ export class DeskSafety {
   }
 
   private startOrTouch(
-    steward: StewardRef,
+    steward: StewardRef & { approvedAt: string },
     lease: { deskId: string; provider: string; fencingToken: bigint },
   ): ActiveSession {
     this.expireIdle();
@@ -558,6 +570,7 @@ export class DeskSafety {
       stewardName: steward.name,
       since: new Date(this.now()).toISOString(),
       lastActionAt: this.now(),
+      approvedAt: steward.approvedAt,
       holderKind: "steward",
       leases: new Map(),
       stop: new AbortController(),
@@ -1014,7 +1027,11 @@ export class DeskSafety {
       );
     }
     const stop = this.startOrTouch(
-      { ...steward, name: verdict.approvedName },
+      {
+        ...steward,
+        name: verdict.approvedName,
+        approvedAt: verdict.approvedAt,
+      },
       {
         deskId: request.deskId,
         provider: verdict.provider,
@@ -1024,6 +1041,14 @@ export class DeskSafety {
     const result = await this.options.manager.act(request, verdict.provider, {
       signal: AbortSignal.any([signal, stop]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
+      // The guard still awaits config and the workspace folder: right before
+      // the provider runs, the approval must still be the one that allowed it.
+      admit: () => {
+        const now = this.options.store.check(steward);
+        return now.ok && now.approval.approvedAt === verdict.approvedAt
+          ? null
+          : `the person at this machine changed or withdrew the approval of Steward ${verdict.approvedName}; try again`;
+      },
     });
     if (stop.aborted && !result.ok) {
       return sessionEndedRefusal(stop.reason);

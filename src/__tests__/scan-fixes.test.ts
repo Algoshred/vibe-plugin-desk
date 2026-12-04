@@ -7,7 +7,13 @@
  * the person's apps, and checks repeated after the awaits.
  */
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
-import { readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import type {
@@ -215,7 +221,7 @@ describe("what the person reads (F1, F2)", () => {
     const text = deskStatusLines(store, join(dataDir, SESSION_FILE)).join("\n");
     expect(text).not.toContain("\u001b");
     expect(text).toContain("Bo?b (stw-2)");
-    expect(text).toContain("shell commands allowed");
+    expect(text).toContain('apps: "x?[2ky"; shell commands: ALLOWED');
     expect(text).toContain("Ada?[8m (stw-1)");
     const digest = requestDigest("stw-1", store.read().pending["stw-1"]!);
     expect(text).toContain(
@@ -810,5 +816,71 @@ describe("review follow-ups", () => {
     );
     expect(res.status).toBe(503);
     rmSync(busy.lockPath);
+  });
+});
+
+describe("review follow-ups, second round", () => {
+  it("does not let a writer that lost the lock write or release it", () => {
+    const dataDir = dir();
+    const store = new ConsentStore(dataDir);
+    store.recordPending(STEWARD);
+    const stalled = new ConsentStore(dataDir);
+    expect(() =>
+      stalled.approve(STEWARD.id, undefined, {
+        // Another writer takes the lock over while this one decides.
+        get request() {
+          writeFileSync(stalled.lockPath, "someone-else");
+          return undefined;
+        },
+      }),
+    ).toThrow("took over");
+    expect(store.read().stewards["stw-1"]).toBeUndefined();
+    // The other writer's lock is left alone, and no temp file is left over.
+    expect(readFileSync(store.lockPath, "utf8")).toBe("someone-else");
+    rmSync(store.lockPath);
+    expect(readdirSync(dataDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("ends a kill held in memory when the person resumed from the CLI", async () => {
+    const t = await approved();
+    const engage = t.store.engageKillSwitch.bind(t.store);
+    t.store.engageKillSwitch = () => {
+      throw new Error("busy");
+    };
+    t.safety.kill("hotkey");
+    await Bun.sleep(5);
+    // The CLI is another process with its own store.
+    new ConsentStore(t.dataDir).releaseKillSwitch();
+    t.store.engageKillSwitch = engage;
+    await t.safety.poll();
+    expect(t.manager.killSwitchEngaged).toBe(false);
+    expect(t.store.read().killSwitch).toBeUndefined();
+    expect(t.store.read().stewards).toEqual({});
+  });
+
+  it("refuses at dispatch when the approval changed after the checks", async () => {
+    const t = await approved({}, true);
+    const before = t.fake.calls.length;
+    const pending = t.act({ type: "shell", command: "id", timeoutMs: 1000 });
+    // Re-approved without shell while the guard still works on the call.
+    t.store.revoke(STEWARD.id);
+    t.store.recordPending(STEWARD);
+    t.store.approve(STEWARD.id);
+    const result = await pending;
+    expect(result).toMatchObject({ ok: false });
+    expect(t.fake.calls.length).toBe(before);
+  });
+
+  it("ends the session when the person approves the Steward again", async () => {
+    let now = 5_000;
+    const t = await approved();
+    await t.act({ type: "type", text: "x" });
+    expect(t.safety.current()).not.toBeNull();
+    const store = new ConsentStore(t.dataDir, () => new Date(++now));
+    store.revoke(STEWARD.id);
+    store.recordPending(STEWARD);
+    store.approve(STEWARD.id);
+    await t.safety.poll();
+    expect(t.safety.current()).toBeNull();
   });
 });

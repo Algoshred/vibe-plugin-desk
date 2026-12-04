@@ -176,7 +176,9 @@ describe("vibe desk", () => {
     c.out.length = 0;
     await c.run("desk status");
     expect(c.out[0]).toContain("Steward in control: Ada (stw-1)");
-    expect(c.out.join("\n")).toContain("apps: notes, safari");
+    expect(c.out.join("\n")).toContain(
+      'apps: "notes", "safari"; shell commands: not allowed',
+    );
 
     await c.run("desk consent revoke", "stw-1");
     await c.run("desk consent revoke", "stw-1");

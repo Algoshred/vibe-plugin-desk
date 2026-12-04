@@ -41,7 +41,7 @@
  * (`--allow-shell`): an approval for apps does not let a Steward run
  * commands on the machine.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -120,6 +120,8 @@ export interface ConsentState {
   stewards: Record<string, Approval>;
   pending: Record<string, PendingRequest>;
   killSwitch?: KillSwitchState;
+  /** When the person last released the kill switch (ISO time). */
+  resumedAt?: string;
   /** Only the kinds the person set; see {@link PAUSE_ON_INPUT_DEFAULTS}. */
   pauseOnInput?: Partial<Record<HolderKind, boolean>>;
 }
@@ -189,10 +191,15 @@ function own<T>(map: Record<string, T>, id: string): T | undefined {
   return Object.hasOwn(map, id) ? map[id] : undefined;
 }
 
-/** Create `path` if it does not exist yet; false when it does. */
-function tryCreate(path: string): boolean {
+/** Create `path` with `content` if it does not exist yet; false when it does. */
+function tryCreate(path: string, content = ""): boolean {
   try {
-    closeSync(openSync(path, "wx", 0o600));
+    const fd = openSync(path, "wx", 0o600);
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -350,6 +357,7 @@ export function parseConsentState(text: string): ConsentState {
       source: isText(kill["source"]) ? kill["source"] : "unknown",
     };
   }
+  if (isText(raw["resumedAt"])) state.resumedAt = raw["resumedAt"];
   const pause = raw["pauseOnInput"];
   if (isRecord(pause)) {
     const chosen: Partial<Record<HolderKind, boolean>> = {};
@@ -416,11 +424,12 @@ export class ConsentStore {
    * taken over (see {@link breakStaleLock}). Throws ConsentError when
    * another writer holds it the whole time.
    */
-  private lock(): void {
+  private lock(): string {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockWaitMs;
+    const token = randomUUID();
     for (;;) {
-      if (tryCreate(this.lockPath)) return;
+      if (tryCreate(this.lockPath, token)) return token;
       if (this.breakStaleLock()) continue;
       if (Date.now() >= deadline) {
         throw new ConsentError(
@@ -454,23 +463,41 @@ export class ConsentStore {
     return true;
   }
 
+  /** Whether the writers' lock still holds `token` (no one took it over). */
+  private holds(token: string): boolean {
+    try {
+      return readFileSync(this.lockPath, "utf8") === token;
+    } catch {
+      return false;
+    }
+  }
+
   private update(change: (state: ConsentState) => void): ConsentState {
-    this.lock();
+    const token = this.lock();
+    const tmp = `${this.path}.${process.pid}.${randomUUID()}.tmp`;
     try {
       // Re-read from disk, not the cache: the other process may have written.
       this.cache = null;
       const state = structuredClone(this.read());
       change(state);
-      const tmp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, {
         mode: 0o600,
       });
       if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      // A writer stalled past the stale limit lost the lock to another one:
+      // it must not write over what that writer decided.
+      if (!this.holds(token)) {
+        throw new ConsentError(
+          "another process took over the desk consent file; try again",
+          "busy",
+        );
+      }
       renameSync(tmp, this.path);
       return state;
     } finally {
       this.cache = null;
-      rmSync(this.lockPath, { force: true });
+      rmSync(tmp, { force: true });
+      if (this.holds(token)) rmSync(this.lockPath, { force: true });
     }
   }
 
@@ -615,6 +642,7 @@ export class ConsentStore {
   releaseKillSwitch(withdrawApprovals = false): void {
     this.update((state) => {
       delete state.killSwitch;
+      state.resumedAt = this.now().toISOString();
       if (withdrawApprovals) state.stewards = {};
     });
   }
