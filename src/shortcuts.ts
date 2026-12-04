@@ -125,25 +125,32 @@ function splitCombo(combo: string): string[] {
   return combo.split("+");
 }
 
-/** Parse a Playwright-style combination such as `Control+Alt+t`. */
-export function parseCombo(combo: string): ParsedCombo {
-  const parts = splitCombo(combo).map((p) => p.trim().toLowerCase());
+const norm = (part: string) => part.trim().toLowerCase();
+
+/** The chord made by holding `held` and pressing `main`. */
+function chord(held: readonly string[], main: string): ParsedCombo {
   const parsed: ParsedCombo = {
     ctrl: false,
     alt: false,
     shift: false,
     super: false,
-    main: parts.at(-1) ?? "",
+    main,
   };
-  // Every part counts, the last one too: tapping Super on its own opens the
+  // The pressed key counts too: tapping Super on its own opens the
   // launcher, and `Alt+Control` is the same chord as `Control+Alt`.
-  for (const part of parts) {
+  for (const part of [...held, main]) {
     if (CTRL.has(part)) parsed.ctrl = true;
     else if (ALT.has(part)) parsed.alt = true;
     else if (SHIFT.has(part)) parsed.shift = true;
     else if (SUPER.has(part)) parsed.super = true;
   }
   return parsed;
+}
+
+/** Parse a Playwright-style combination such as `Control+Alt+t`. */
+export function parseCombo(combo: string): ParsedCombo {
+  const parts = splitCombo(combo).map(norm);
+  return chord(parts.slice(0, -1), parts.at(-1) ?? "");
 }
 
 const isModifier = (name: string) =>
@@ -155,9 +162,22 @@ const LAUNCHER_KEY =
 
 const PRINT_KEYS = new Set(["print", "printscreen", "sys_req", "sysreq"]);
 
-const SWITCH_KEYS = new Set(["tab", "escape", "esc", "`", "backquote"]);
+const ESCAPE_KEYS = new Set(["escape", "esc"]);
+/** The key above Tab, in the spellings the desks accept. */
+const GRAVE_KEYS = new Set(["`", "grave", "backquote", "dead_grave"]);
 
 const FUNCTION_KEY = /^f([1-9]|1[0-9]|2[0-4])$/;
+
+const ARROW_KEYS = new Set([
+  "up",
+  "down",
+  "left",
+  "right",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+]);
 
 /** macOS chords the system handles before the app in front. */
 function macosShortcut(c: ParsedCombo): boolean {
@@ -168,7 +188,7 @@ function macosShortcut(c: ParsedCombo): boolean {
   // The app switcher. Cmd+` cycles the front app's own windows and stays.
   if (cmd && main === "tab") return true;
   // Force Quit.
-  if (cmd && alt && (main === "escape" || main === "esc")) return true;
+  if (cmd && alt && ESCAPE_KEYS.has(main)) return true;
   // Screenshot tools (Cmd+Shift+5 opens the Screenshot app).
   if (cmd && shift && ["3", "4", "5", "6"].includes(main)) return true;
   // Lock the screen, log out.
@@ -177,21 +197,7 @@ function macosShortcut(c: ParsedCombo): boolean {
   // Show or hide the Dock.
   if (cmd && alt && main === "d") return true;
   // Mission Control, App Exposé and Spaces.
-  if (
-    ctrl &&
-    [
-      "up",
-      "down",
-      "left",
-      "right",
-      "arrowup",
-      "arrowdown",
-      "arrowleft",
-      "arrowright",
-    ].includes(main)
-  ) {
-    return true;
-  }
+  if (ctrl && ARROW_KEYS.has(main)) return true;
   // Keyboard access to the menu bar, Dock, windows, toolbar and status
   // menus (Ctrl+F1 to Ctrl+F8), from where Return opens any app.
   const fn = FUNCTION_KEY.exec(main);
@@ -203,15 +209,11 @@ function macosShortcut(c: ParsedCombo): boolean {
   return false;
 }
 
-/**
- * If the operating system or window manager handles `combo` on `platform`
- * instead of the app in front, a short reason; otherwise null.
- */
-export function systemShortcut(
-  combo: string,
+/** The reason the system handles chord `c` on `platform`, or null. */
+function chordReason(
+  c: ParsedCombo,
   platform: ShortcutPlatform,
 ): string | null {
-  const c = parseCombo(combo);
   const main = c.main;
   if (LAUNCHER_KEY.test(main)) return "a launcher or system key";
   if (PRINT_KEYS.has(main)) return "the screenshot key";
@@ -226,15 +228,40 @@ export function systemShortcut(
   if (c.ctrl && c.alt && !isModifier(main)) {
     return "a Ctrl+Alt shortcut";
   }
-  if (c.alt && !c.ctrl && SWITCH_KEYS.has(main)) return "the window switcher";
-  if (c.ctrl && (main === "escape" || main === "esc")) {
+  if (c.alt && !c.ctrl && (main === "tab" || ESCAPE_KEYS.has(main))) {
+    return "the window switcher";
+  }
+  if (c.ctrl && ESCAPE_KEYS.has(main)) {
     return c.shift ? "the task manager shortcut" : "the start menu shortcut";
   }
   if (platform === "linux" && c.alt && !c.ctrl) {
+    // GNOME switches between the front app's windows on Alt+`.
+    if (GRAVE_KEYS.has(main)) return "the window switcher";
     // Xfce and GNOME open the app menu, the run dialog and the app finder.
     if (main === "f1" || main === "f2" || main === "f3") {
       return "a launcher shortcut";
     }
+  }
+  return null;
+}
+
+/**
+ * If the operating system or window manager handles `combo` on `platform`
+ * instead of the app in front, a short reason; otherwise null.
+ *
+ * The X11 and Windows desks hold every key of a combination but the last
+ * down, in order, and then press the last. A shortcut fires on the key-down
+ * that completes it, so every prefix is a chord of its own: `Control+Escape+a`
+ * opens the start menu before `a` is pressed.
+ */
+export function systemShortcut(
+  combo: string,
+  platform: ShortcutPlatform,
+): string | null {
+  const parts = splitCombo(combo).map(norm);
+  for (let i = 0; i < parts.length; i++) {
+    const reason = chordReason(chord(parts.slice(0, i), parts[i]!), platform);
+    if (reason) return reason;
   }
   return null;
 }
@@ -264,6 +291,11 @@ export function shortcutPlatform(
 /**
  * The first combination of a `key` action that the system handles, with
  * its reason, or null when every combination stays with the app in front.
+ *
+ * The macOS desk reads the whole `keys` array as one chord: it holds every
+ * modifier in the array and presses every other key with all of them
+ * (`["cmd", "space"]` is Cmd+Space). So on macOS each key is also checked
+ * with every modifier the array names.
  */
 export function firstSystemShortcut(
   keys: readonly string[],
@@ -272,6 +304,14 @@ export function firstSystemShortcut(
   for (const combo of keys) {
     const reason = systemShortcut(combo, platform);
     if (reason) return { combo, reason };
+  }
+  if (platform === "macos" && keys.length > 1) {
+    const parts = keys.flatMap((k) => splitCombo(k).map(norm));
+    const held = parts.filter(isModifier);
+    for (const main of parts) {
+      const reason = chordReason(chord(held, main), platform);
+      if (reason) return { combo: keys.join(" "), reason };
+    }
   }
   return null;
 }

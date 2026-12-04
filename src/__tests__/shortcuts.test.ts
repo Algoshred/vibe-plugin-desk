@@ -66,8 +66,11 @@ describe("Linux (X11) shortcuts", () => {
     "Alt+Shift+Tab",
     "Alt+Escape",
     "Alt+`",
+    "Alt+grave",
     "Control+Escape",
     "Control+Shift+Escape",
+    "Control+Escape+a",
+    "Alt+Tab+x",
     "Alt+F1",
     "Alt+F2",
     "Alt+F3",
@@ -118,6 +121,7 @@ describe("Windows shortcuts", () => {
     "Control+Alt+Tab",
     "Control+Escape",
     "Control+Shift+Escape",
+    "Control+Escape+a",
     "Control+Alt+Delete",
     "Control+Alt+n",
     "PrintScreen",
@@ -127,6 +131,7 @@ describe("Windows shortcuts", () => {
     "Control+c",
     "Alt+F4",
     "Alt+Space",
+    "Alt+`",
     "Control+Shift+n",
     "Alt+F2",
     "F11",
@@ -214,6 +219,20 @@ describe("shortcutPlatform and firstSystemShortcut", () => {
     expect(shortcutPlatform(undefined, "win32")).toBe("windows");
     expect(shortcutPlatform("other", "darwin")).toBe("macos");
     expect(shortcutPlatform(undefined, "linux")).toBe("linux");
+  });
+
+  it("reads the macOS key array as one chord, as the macOS helper does", () => {
+    expect(firstSystemShortcut(["cmd", "space"], "macos")).toEqual({
+      combo: "cmd space",
+      reason: "a macOS system shortcut",
+    });
+    expect(firstSystemShortcut(["Meta", "Tab"], "macos")).not.toBeNull();
+    expect(firstSystemShortcut(["ctrl", "up"], "macos")).not.toBeNull();
+    expect(firstSystemShortcut(["cmd", "shift", "5"], "macos")).not.toBeNull();
+    expect(firstSystemShortcut(["cmd", "c"], "macos")).toBeNull();
+    expect(firstSystemShortcut(["cmd", "shift", "t"], "macos")).toBeNull();
+    // Elsewhere each entry is its own combination.
+    expect(firstSystemShortcut(["Alt", "Tab"], "windows")).toBeNull();
   });
 
   it("finds the first system combination in a sequence", () => {
@@ -319,6 +338,10 @@ describe("the desk meta refuses system shortcuts on own-machine desks", () => {
       ok: false,
       error: { code: "LOCAL_CONSENT_OFF" },
     });
+    // The macOS helper's own format: the array is one chord.
+    expect(
+      await mac.act({ type: "key", keys: ["cmd", "space"] }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
     // Cmd is the ordinary app modifier on macOS.
     expect(await mac.act({ type: "key", keys: ["Cmd+s"] })).toMatchObject({
       ok: true,
