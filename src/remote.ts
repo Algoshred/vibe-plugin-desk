@@ -17,7 +17,7 @@
  * with code `BAD_REQUEST`.
  */
 import { DESK_LIMITS } from "./actions.js";
-import { hasUnsafeText, type StewardRef } from "./consent.js";
+import { hasUnsafeText, isStewardId, type StewardRef } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import { parseActBody, toWire } from "./routes.js";
 import type { DeskSafety } from "./safety.js";
@@ -53,7 +53,7 @@ export function parseSteward(value: unknown): StewardRef {
   const id = value["id"];
   const grantId = value["grantId"];
   const grantVersion = value["grantVersion"];
-  if (typeof id !== "string" || !ID.test(id)) {
+  if (typeof id !== "string" || !isStewardId(id)) {
     throw new DeskRemoteError("BAD_REQUEST", "steward.id is invalid");
   }
   if (typeof grantId !== "string" || !ID.test(grantId)) {

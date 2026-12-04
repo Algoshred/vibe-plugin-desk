@@ -665,3 +665,150 @@ describe("checks repeated after the awaits (F13, F14)", () => {
     });
   });
 });
+
+describe("review follow-ups", () => {
+  it("withdraws the approvals on resume after a kill held only in memory", async () => {
+    const t = await approved();
+    const engage = t.store.engageKillSwitch.bind(t.store);
+    t.store.engageKillSwitch = () => {
+      throw new Error("ENOSPC");
+    };
+    t.safety.kill("api");
+    expect(t.store.read().stewards["stw-1"]).toBeDefined();
+    t.store.engageKillSwitch = engage;
+    t.safety.resume();
+    expect(t.manager.killSwitchEngaged).toBe(false);
+    expect(t.store.read().stewards).toEqual({});
+  });
+
+  it("never hands the provider a call cancelled before it got there", async () => {
+    const t = await approved();
+    const before = t.fake.calls.length;
+    const cancelled = new AbortController();
+    cancelled.abort();
+    expect(
+      await t.manager.act(
+        {
+          deskId: "desk-1",
+          fencingToken: 1n,
+          idempotencyKey: "gone",
+          timeoutMs: 1000,
+          action: { type: "screenshot" },
+        },
+        "desk-x11",
+        { signal: cancelled.signal },
+      ),
+    ).toMatchObject({ ok: false, error: { code: "TIMEOUT" } });
+    expect(t.fake.calls.length).toBe(before);
+  });
+
+  it("breaks a stale lock only once, and never a fresh one", () => {
+    const store = new ConsentStore(dir());
+    const old = new Date(Date.now() - 60_000);
+    // A stale breaker left by a writer that died is removed too.
+    writeFileSync(store.lockPath, "");
+    writeFileSync(`${store.lockPath}.break`, "");
+    utimesSync(store.lockPath, old, old);
+    utimesSync(`${store.lockPath}.break`, old, old);
+    store.engageKillSwitch("cli");
+    expect(store.read().killSwitch?.source).toBe("cli");
+    // A fresh breaker means another writer is breaking the lock: wait.
+    const fast = new ConsentStore(dirs.at(-1)!, undefined, 50);
+    writeFileSync(store.lockPath, "");
+    utimesSync(store.lockPath, old, old);
+    writeFileSync(`${store.lockPath}.break`, "");
+    expect(() => fast.releaseKillSwitch()).toThrow("another process");
+    rmSync(`${store.lockPath}.break`);
+    fast.releaseKillSwitch();
+    expect(fast.read().killSwitch).toBeUndefined();
+  });
+
+  it("fails fast in the daemon, and still refuses the request it could not record", async () => {
+    const t = await setup();
+    const fast = new ConsentStore(t.dataDir, undefined, 50);
+    writeFileSync(fast.lockPath, "");
+    const started = Date.now();
+    expect(() => fast.recordPending(STEWARD)).toThrow("another process");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(await t.act({ type: "screenshot" })).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+    rmSync(fast.lockPath);
+  });
+
+  it("refuses an action whose approval was replaced while it was checked", async () => {
+    let release!: () => void;
+    let gate: Promise<void> | null = null;
+    let now = 1_000;
+    const t = await approved({
+      front: async () => {
+        if (gate) await gate;
+        return { name: "Notes" };
+      },
+    });
+    gate = new Promise<void>((r) => (release = r));
+    const pending = t.act({ type: "type", text: "x" });
+    await Bun.sleep(10);
+    // The person approves again, with fewer apps: a new approval.
+    const store = new ConsentStore(t.dataDir, () => new Date(++now));
+    store.revoke(STEWARD.id);
+    store.recordPending(STEWARD);
+    store.approve(STEWARD.id, ["calculator"]);
+    release();
+    expect(await pending).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+  });
+
+  it("shows a legacy approved name safely in the indicator", async () => {
+    const t = await setup();
+    writeFileSync(
+      join(t.dataDir, CONSENT_FILE),
+      JSON.stringify({
+        version: 1,
+        stewards: {
+          "stw-1": {
+            name: "Ada\u001b[2K",
+            grantId: "grant-1",
+            grantVersion: "1",
+            apps: ["notes"],
+            approvedAt: "t",
+          },
+        },
+        pending: {},
+      }),
+    );
+    expect(await t.act({ type: "type", text: "x" })).toMatchObject({
+      ok: true,
+    });
+    expect(t.indicator.at(-1)).toMatchObject({ stewardName: "Ada?[2K" });
+  });
+
+  it("prints the digest command for ids with underscores, and refuses __proto__", () => {
+    const dataDir = dir();
+    const store = new ConsentStore(dataDir);
+    store.recordPending({ ...STEWARD, id: "stw_1" });
+    expect(
+      deskStatusLines(store, join(dataDir, SESSION_FILE)).join("\n"),
+    ).toMatch(/approve stw_1 --request [0-9a-f]{16}/);
+    expect(() => parseSteward({ ...STEWARD, id: "__proto__" })).toThrow(
+      "steward.id is invalid",
+    );
+  });
+
+  it("answers 503 when a revoke finds the consent file busy", async () => {
+    const t = await setup();
+    const busy = new ConsentStore(t.dataDir, undefined, 50);
+    const safety = new DeskSafety({ store: busy, manager: t.manager });
+    const app = createDeskRoutes(t.manager, safety);
+    t.store.recordPending(STEWARD);
+    writeFileSync(busy.lockPath, "");
+    const res = await app.handle(
+      new Request("http://localhost/consent/stw-1/revoke", { method: "POST" }),
+    );
+    expect(res.status).toBe(503);
+    rmSync(busy.lockPath);
+  });
+});

@@ -26,6 +26,7 @@ import {
   HOLDER_KINDS,
   type HolderKind,
   isHolderKind,
+  isStewardId,
   printable,
   requestDigest,
 } from "./consent.js";
@@ -73,9 +74,6 @@ function pauseLine(store: ConsentStore): string {
   return `Pause on your input: ${parts.join(", ")}. Change with 'vibe desk pause-on-input on|off --for steward|workflow'.`;
 }
 
-/** The Steward id pattern the bridge accepts (remote.ts). */
-const SAFE_ID = /^[A-Za-z0-9.:-]{1,256}$/;
-
 export function deskStatusLines(
   store: ConsentStore,
   sessionFile: string,
@@ -108,7 +106,7 @@ export function deskStatusLines(
     );
     // Only ids that are safe to paste get a ready command; the request
     // digest ties the approval to what is shown here.
-    if (SAFE_ID.test(id)) {
+    if (isStewardId(id)) {
       lines.push(
         `    approve: vibe desk consent approve ${id} --request ${requestDigest(id, p)}`,
       );

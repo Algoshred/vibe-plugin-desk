@@ -132,8 +132,14 @@ const MAX_PENDING = 32;
 const MAX_APPS = 64;
 const MAX_FIELD = 256;
 
-/** How long a writer waits for the lock before it gives up. */
-const LOCK_WAIT_MS = 2_000;
+/** How long a CLI writer waits for the lock before it gives up. */
+export const LOCK_WAIT_MS = 2_000;
+/**
+ * How long the daemon waits: it must not block its event loop (stop
+ * requests, action timeouts), so it fails fast and the caller retries or
+ * answers busy.
+ */
+export const DAEMON_LOCK_WAIT_MS = 50;
 /** A lock older than this was left by a process that died mid-write. */
 const LOCK_STALE_MS = 10_000;
 
@@ -170,9 +176,37 @@ export function printable(value: string): string {
     .join("");
 }
 
+/**
+ * The Steward id pattern the bridge accepts, also the ids the CLI prints in
+ * a ready-to-paste command. `__proto__` is never an id.
+ */
+export function isStewardId(id: string): boolean {
+  return /^[A-Za-z0-9._:-]{1,256}$/.test(id) && id !== "__proto__";
+}
+
 /** An own entry only: a Steward id such as `constructor` is never inherited. */
 function own<T>(map: Record<string, T>, id: string): T | undefined {
   return Object.hasOwn(map, id) ? map[id] : undefined;
+}
+
+/** Create `path` if it does not exist yet; false when it does. */
+function tryCreate(path: string): boolean {
+  try {
+    closeSync(openSync(path, "wx", 0o600));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+/** Whether a lock file exists and is older than {@link LOCK_STALE_MS}. */
+function isStale(path: string): boolean {
+  try {
+    return Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** Block this thread for `ms` (the CLI and the daemon write synchronously). */
@@ -346,6 +380,8 @@ export class ConsentStore {
   constructor(
     dataDir: string,
     private readonly now: () => Date = () => new Date(),
+    /** {@link LOCK_WAIT_MS} for the CLI, {@link DAEMON_LOCK_WAIT_MS} in the daemon. */
+    private readonly lockWaitMs: number = LOCK_WAIT_MS,
   ) {
     this.path = join(dataDir, CONSENT_FILE);
   }
@@ -375,31 +411,17 @@ export class ConsentStore {
   }
 
   /**
-   * Take the writers' lock, waiting up to {@link LOCK_WAIT_MS}. A lock older
-   * than {@link LOCK_STALE_MS} is left from a writer that died and is taken
-   * over. Throws ConsentError when another writer holds it the whole time.
+   * Take the writers' lock, waiting up to the store's lock wait. A lock
+   * older than {@link LOCK_STALE_MS} is left from a writer that died and is
+   * taken over (see {@link breakStaleLock}). Throws ConsentError when
+   * another writer holds it the whole time.
    */
   private lock(): void {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const deadline = Date.now() + this.lockWaitMs;
     for (;;) {
-      try {
-        closeSync(openSync(this.lockPath, "wx", 0o600));
-        return;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      }
-      let age: number;
-      try {
-        age = Date.now() - statSync(this.lockPath).mtimeMs;
-      } catch {
-        // Released between the open and the stat: try again at once.
-        continue;
-      }
-      if (age > LOCK_STALE_MS) {
-        rmSync(this.lockPath, { force: true });
-        continue;
-      }
+      if (tryCreate(this.lockPath)) return;
+      if (this.breakStaleLock()) continue;
       if (Date.now() >= deadline) {
         throw new ConsentError(
           "another process is changing the desk consent file; try again",
@@ -408,6 +430,28 @@ export class ConsentStore {
       }
       pause(10);
     }
+  }
+
+  /**
+   * Remove the writers' lock if it is stale. Two writers may see the same
+   * stale lock; only the one holding the breaker lock looks again and
+   * removes it, so a lock another writer just took is never removed. A
+   * breaker left by a writer that died is stale after the same time.
+   * Returns true when the caller should try to take the lock again at once.
+   */
+  private breakStaleLock(): boolean {
+    const breaker = `${this.lockPath}.break`;
+    if (!isStale(this.lockPath)) return !existsSync(this.lockPath);
+    if (!tryCreate(breaker)) {
+      if (isStale(breaker)) rmSync(breaker, { force: true });
+      return false;
+    }
+    try {
+      if (isStale(this.lockPath)) rmSync(this.lockPath, { force: true });
+    } finally {
+      rmSync(breaker, { force: true });
+    }
+    return true;
   }
 
   private update(change: (state: ConsentState) => void): ConsentState {
@@ -563,9 +607,15 @@ export class ConsentStore {
     });
   }
 
-  releaseKillSwitch(): void {
+  /**
+   * Release the kill switch. With `withdrawApprovals` (a kill that was held
+   * only in memory, its file write having failed), every approval is
+   * withdrawn in the same write, as the kill itself would have done.
+   */
+  releaseKillSwitch(withdrawApprovals = false): void {
     this.update((state) => {
       delete state.killSwitch;
+      if (withdrawApprovals) state.stewards = {};
     });
   }
 

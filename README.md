@@ -61,7 +61,7 @@ vibe desk pause-on-input                           # show the setting
 vibe desk pause-on-input on --for steward          # on or off; --for steward, workflow or all (default all)
 ```
 
-Decisions, and the pause-on-input choices, are kept in `desk-consent.json` (mode 0600) in the profile data directory. A damaged file reads as "kill switch engaged, nothing approved". The daemon and the CLI serialise their writes with a lock file next to it (`desk-consent.json.lock`), so a request recorded by the daemon never writes over a kill switch or a revoke from the CLI. A lock older than 10 seconds is from a writer that died and is taken over; a writer that cannot get the lock within 2 seconds says so and changes nothing.
+Decisions, and the pause-on-input choices, are kept in `desk-consent.json` (mode 0600) in the profile data directory. A damaged file reads as "kill switch engaged, nothing approved". The daemon and the CLI serialise their writes with a lock file next to it (`desk-consent.json.lock`), so a request recorded by the daemon never writes over a kill switch or a revoke from the CLI. A lock older than 10 seconds is from a writer that died and is taken over (only one writer breaks it, under a second lock file). The CLI waits up to 2 seconds for the lock; the daemon waits at most 50 ms so its event loop keeps running, and records a waiting request on its next try. A writer that cannot get the lock says so and changes nothing.
 
 `desk.act` payload over the bridge: the `POST /act` body below plus `"steward": { "id", "name", "grantId", "grantVersion", "apps": [...] }`.
 

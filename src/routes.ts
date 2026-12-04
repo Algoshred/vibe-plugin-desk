@@ -284,11 +284,15 @@ export function createDeskRoutes(
       }
     })
 
-    .post("/consent/:stewardId/revoke", ({ params, set }) =>
-      safety
-        ? { revoked: safety.revoke(params.stewardId) }
-        : fail(set, 503, "desk safety is not ready"),
-    )
+    .post("/consent/:stewardId/revoke", ({ params, set }) => {
+      if (!safety) return fail(set, 503, "desk safety is not ready");
+      try {
+        return { revoked: safety.revoke(params.stewardId) };
+      } catch (err) {
+        if (err instanceof ConsentError) return fail(set, 503, err.message);
+        throw err;
+      }
+    })
 
     .post("/kill", ({ set }) => {
       if (!safety) return fail(set, 503, "desk safety is not ready");

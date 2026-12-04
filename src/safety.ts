@@ -66,11 +66,13 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import {
   type Approval,
+  ConsentError,
   type ConsentState,
   ConsentStore,
   HOLDER_KINDS,
   type HolderKind,
   type StewardRef,
+  printable,
 } from "./consent.js";
 import {
   type DeskAppInfo,
@@ -393,7 +395,9 @@ export class DeskSafety {
 
   /** Release the kill switch. Stewards need a fresh approval afterwards. */
   resume(): void {
-    this.options.store.releaseKillSwitch();
+    // A kill held only in memory never withdrew the approvals on disk; the
+    // release withdraws them in the same write.
+    this.options.store.releaseKillSwitch(this.unpersistedKill !== null);
     this.unpersistedKill = null;
     this.configKill = false;
     this.options.manager.releaseKillSwitch();
@@ -671,6 +675,8 @@ export class DeskSafety {
         provider: string;
         /** The name the person approved, shown while this Steward is in control. */
         approvedName: string;
+        /** When the approval that allowed it was given; a replaced approval differs. */
+        approvedAt: string;
         appScope?: DeskAppScope;
       }
     | Refusal
@@ -697,9 +703,9 @@ export class DeskSafety {
 
     const consent = this.options.store.check(steward);
     if (!consent.ok) {
-      if (this.options.store.recordPending(steward)) {
+      if (this.recordPending(steward)) {
         this.options.logger?.warn(
-          `Steward ${steward.name} asks to use this machine; approve with: vibe desk consent approve ${steward.id}`,
+          `Steward ${printable(steward.name)} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
         );
         this.host?.audit?.emit("desk.consent.requested", {
           stewardId: steward.id,
@@ -809,7 +815,8 @@ export class DeskSafety {
     return {
       ok: true,
       provider: name,
-      approvedName: consent.approval.name,
+      approvedName: printable(consent.approval.name),
+      approvedAt: consent.approval.approvedAt,
       ...(apps.scope ? { appScope: apps.scope } : {}),
     };
   }
@@ -829,6 +836,22 @@ export class DeskSafety {
    * handles before the app in front (BOFF-18641): it could open or switch to
    * an app outside the allow list, so it is refused on every desktop desk.
    */
+  /**
+   * Record a request for the person to see. The daemon fails fast on a
+   * held consent-file lock; the request is then recorded on its next try.
+   */
+  private recordPending(steward: StewardRef): boolean {
+    try {
+      return this.options.store.recordPending(steward);
+    } catch (err) {
+      if (!(err instanceof ConsentError)) throw err;
+      this.options.logger?.warn(
+        `could not record the request of Steward ${printable(steward.name)}: ${err.message}`,
+      );
+      return false;
+    }
+  }
+
   private checkShortcut(
     provider: string,
     action: DeskAction,
@@ -976,10 +999,11 @@ export class DeskSafety {
     if (this.options.manager.killSwitchEngaged) {
       return refusal("KILL_SWITCH", "the kill switch is engaged");
     }
-    if (!this.options.store.check(steward).ok) {
+    const still = this.options.store.check(steward);
+    if (!still.ok || still.approval.approvedAt !== verdict.approvedAt) {
       return refusal(
         "LOCAL_CONSENT_OFF",
-        `the person at this machine withdrew the approval of Steward ${steward.name}`,
+        `the person at this machine changed or withdrew the approval of Steward ${steward.name}; try again`,
       );
     }
     this.expireIdle();

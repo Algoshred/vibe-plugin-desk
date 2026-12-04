@@ -517,6 +517,14 @@ export class DeskManager {
     if (epoch.aborted || this.killSwitchEngaged) {
       return Promise.resolve(killed());
     }
+    // Cancelled before it got here (its session ended while the guard
+    // checked it): the provider never sees it.
+    if (caller?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: "TIMEOUT", message: "the request was cancelled" },
+      });
+    }
     // The provider may have been reloaded since the safety layer checked
     // it: a scope must never reach a backend that would ignore it.
     if (
