@@ -45,7 +45,7 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { provisionMetaProviders } from "@vibecontrols/plugin-sdk/providers";
 
 import { type CliCommand, registerDeskCommands } from "./cli.js";
-import { ConsentStore } from "./consent.js";
+import { ConsentStore, DAEMON_LOCK_WAIT_MS } from "./consent.js";
 import { DeskManager } from "./manager.js";
 import { DeskRemote } from "./remote.js";
 import { createDeskRoutes } from "./routes.js";
@@ -154,7 +154,10 @@ export const createPlugin: VibePluginFactory = (
 ): VibePlugin => {
   const log = new BoundLogger(ctx.logger, PLUGIN_NAME);
   const manager = new DeskManager({ dataDir: ctx.dataDir, logger: log });
-  const store = new ConsentStore(ctx.dataDir);
+  // The daemon fails fast on a held consent-file lock (its event loop must
+  // keep running); the CLI, a separate process, waits for it.
+  const store = new ConsentStore(ctx.dataDir, undefined, DAEMON_LOCK_WAIT_MS);
+  const cliStore = new ConsentStore(ctx.dataDir);
   const sessionFile = joinPath(ctx.dataDir, SESSION_FILE);
   const safety = new DeskSafety({ store, manager, logger: log, sessionFile });
   const remote = new DeskRemote(manager, safety);
@@ -220,7 +223,7 @@ export const createPlugin: VibePluginFactory = (
     onCliSetup: (program: unknown) => {
       // The agent passes its commander program; only the methods in
       // CliCommand are used.
-      registerDeskCommands(program as CliCommand, store, sessionFile);
+      registerDeskCommands(program as CliCommand, cliStore, sessionFile);
     },
     onServerStart: lifecycle.onServerStart,
     onServerStop: lifecycle.onServerStop,

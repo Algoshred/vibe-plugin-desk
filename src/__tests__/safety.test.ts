@@ -237,8 +237,10 @@ describe("app allow list", () => {
       ok: false,
       error: { code: "LOCAL_CONSENT_OFF" },
     });
-    expect((result as { error: { message: string } }).error.message).toContain(
-      "Safari (com.apple.Safari)",
+    // The Steward is not told which app the person has in front; the log
+    // and the audit event name it (BOFF-18646).
+    expect((result as { error: { message: string } }).error.message).toBe(
+      "the app in front is not on this Steward's allow list; focus an approved app first",
     );
     expect(t.fake.calls.length).toBe(before);
     expect(
