@@ -541,7 +541,7 @@ export class DeskSafety {
         return {
           ok: false,
           app,
-          message: `app '${app}' is not on the allow list`,
+          message: notOnAllowList(app),
         };
       }
     }
