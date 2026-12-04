@@ -45,6 +45,7 @@ When BotManor drives this machine over the agent bridge (`desk.act`, `desk.fence
 - **App allow list.** On a desktop desk, the app an action targets and the app in front must both be among the apps the person approved for that Steward. Otherwise the action is refused (`LOCAL_CONSENT_OFF`) and audited as `desk.app.refused`. The provider then gets the approved apps as the action's app scope and holds the list where the meta cannot see: a point, ref or window target must land in an approved app's window, the app in front is checked again after a click or focus and before every keystroke, a snapshot leaves out every element and window of other apps (covered windows included), and a screenshot blacks out everything other apps draw. Those refusals are audited as `desk.app.refused` with `by: "provider"`. A provider that cannot hold a scope runs only the actions whose input goes to the app in front (`focus_window`, `key` and `type` without a target); anything else is refused with `DESK_OFFLINE` and audited as `desk.provider.outdated`, because the provider plugin needs an update. The app scope covers the Steward's actions over the bridge. The live view stream is for the people watching in BotManor and is not filtered by it. A provider that cannot report the app in front gets no actions, except file and shell actions confined to the workspace folder. The managed browser desk is exempt: it is the one app.
 - **Steward in control.** The first accepted action starts a session. Providers that implement `showIndicator` draw it on screen, `vibe desk status` and `GET /api/desk/session` show it, and the server gets a `desk.session` `started` event. Only one Steward is in control at a time. The session ends after 5 minutes without an action, when consent is withdrawn, or when the kill switch is pressed, and the server gets `desk.session` `ended` with the reason.
 - **Kill switch.** `vibe desk kill` (or `POST /api/desk/kill`) aborts every action in flight at once and refuses all new ones. It also withdraws every approval, so after `vibe desk resume` each Steward needs a new approval. The daemon checks for a kill switch pressed from another process every 250 ms. A provider with its own stop control (the macOS menu bar item and hotkey) presses it through the `desk`/`kill` service, which can press the switch but never release it.
+- **Pause on your input** (S-16567). While a session is active and the person's setting for its holder kind is on, the meta listens to the providers' `onUserInput` hook. The person's own mouse or keyboard input (never injected input) then aborts every action in flight (answered `LEASE_PREEMPTED`), raises the fence of every desk the session acted on above its lease token, so that lease can never act again, and ends the session with `desk.session` `ended`, reason `preempted`, which BotManor reads as "the person took control" (it pauses the run until the owner hands it back, with a new lease). Consent and the kill switch are not touched. Defaults: on for FluidGrids (workflow) sessions, off for Steward sessions until a Stewards owner agrees to change that (plan gate HG-7b). Only Steward sessions exist until the FluidGrids desk run lands. The setting is changed only on the machine: `vibe desk pause-on-input`, or `POST /api/desk/settings` from a loopback peer without proxy, tunnel or browser headers. The bridge cannot change it; `GET /api/desk/health` and `desk.health` report it read-only.
 
 The person manages this from the machine:
 
@@ -54,9 +55,11 @@ vibe desk consent approve <stewardId> --apps "Safari,Notes"
 vibe desk consent revoke <stewardId>
 vibe desk kill
 vibe desk resume
+vibe desk pause-on-input                           # show the setting
+vibe desk pause-on-input on --for steward          # on or off; --for steward, workflow or all (default all)
 ```
 
-Decisions are kept in `desk-consent.json` (mode 0600) in the profile data directory. A damaged file reads as "kill switch engaged, nothing approved".
+Decisions, and the pause-on-input choices, are kept in `desk-consent.json` (mode 0600) in the profile data directory. A damaged file reads as "kill switch engaged, nothing approved".
 
 `desk.act` payload over the bridge: the `POST /act` body below plus `"steward": { "id", "name", "grantId", "grantVersion", "apps": [...] }`.
 
@@ -67,7 +70,7 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 | Route                              | Purpose                                                         |
 | ---------------------------------- | --------------------------------------------------------------- |
 | `GET /providers`                   | Registered providers, their kind, and the actions each supports |
-| `GET /health`                      | Readiness, remote control and kill switch state                 |
+| `GET /health`                      | Readiness, remote control, kill switch and pause-on-input state |
 | `POST /act`                        | Run one action                                                  |
 | `POST /fence`                      | Raise a desk's fence after a takeover                           |
 | `GET /session`                     | The Steward in control, or `null`                               |
@@ -75,6 +78,8 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 | `POST /consent/:stewardId/approve` | Approve a pending request (`{ "apps"?: [...] }`)                |
 | `POST /consent/:stewardId/revoke`  | Withdraw an approval                                            |
 | `POST /kill` / `POST /resume`      | Press or release the kill switch                                |
+| `GET /settings`                    | The person's local settings (`pauseOnInput`)                    |
+| `POST /settings`                   | Change them, from this machine only (below)                     |
 | `GET /stream` (WebSocket)          | Live view and takeover of a desk, served by the agent (below)   |
 
 `POST /act` body:
@@ -89,6 +94,8 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
   "action": { "type": "click", "target": { "by": "ref", "ref": "e12" } }
 }
 ```
+
+`POST /settings` takes `{ "pauseOnInput": { "steward"?: boolean, "workflow"?: boolean } }`. It answers `403` unless the request comes from a loopback peer and carries none of `cf-connecting-ip`, `cf-ray`, `cf-ipcountry`, `cdn-loop`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-real-ip`, `forwarded`, `true-client-ip`, `origin` or `sec-fetch-site`. The agent's quick tunnel reaches the agent from loopback, but with Cloudflare's headers, so a request through the tunnel is refused even with the agent's key (threat review DR17).
 
 `fencingToken` is a decimal string, because JSON has no big integers. A screenshot comes back as `screenshotPngBase64`. A request that is not valid gets `400`. A desk-level refusal (stale token, kill switch, outside the folder) gets `200` with `ok: false` and an `error.code`.
 
@@ -144,7 +151,7 @@ export function createPlugin() {
 }
 ```
 
-A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "Steward in control" indicator.
+A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "Steward in control" indicator. `onUserInput(listener)` returns an unsubscribe function and calls the listener with `{ kind: "pointer" | "keyboard" }` for the person's own input only: never for injected input (its own actions, the live-view takeover, any other program's synthetic input). It may coalesce bursts, starts watching on the first subscription and stops after the last unsubscribe.
 
 It should also set `enforcesAppScope: true` and honour `context.appScope` (`DeskAppScope`, `{ apps }`: the approved names, trimmed and lower-cased) in `act`. An app is in scope when its name or platform id, trimmed and lower-cased, is in `apps`. With a scope, the provider:
 

@@ -9,7 +9,8 @@
  *     "version": 1,
  *     "stewards": { "<stewardId>": { name, grantId, grantVersion, apps[], approvedAt } },
  *     "pending":  { "<stewardId>": { name, grantId, grantVersion, apps[], requestedAt } },
- *     "killSwitch": { "engaged": true, "at": "<iso>", "source": "cli" }
+ *     "killSwitch": { "engaged": true, "at": "<iso>", "source": "cli" },
+ *     "pauseOnInput": { "steward": false, "workflow": true }
  *   }
  *
  * Consent is tied to the grant: a Steward whose grant id or version changed
@@ -18,6 +19,14 @@
  * HTTP API. Nothing that arrives over the BotManor command channel can write
  * an approval; a request from an unapproved Steward only records itself as
  * pending, so the person can see who asked.
+ *
+ * `pauseOnInput` holds the person's own choice, per holder kind, of whether
+ * their own mouse or keyboard input pauses an automation session
+ * (S-16567). A kind the person never set takes its default
+ * ({@link PAUSE_ON_INPUT_DEFAULTS}). Like approvals, it is written only on
+ * the machine: by `vibe desk pause-on-input`, or by the agent's HTTP API
+ * from a loopback peer with no proxy or tunnel headers. The bridge cannot
+ * change it.
  *
  * The daemon and the CLI are separate processes. Every write re-reads the
  * file first and replaces it atomically (write to a temp file, then rename),
@@ -68,11 +77,36 @@ export interface KillSwitchState {
   source: string;
 }
 
+/**
+ * Who holds an automation session on this machine: a BotManor Steward, or a
+ * FluidGrids workflow run (robot). Only Steward sessions exist until the
+ * FluidGrids desk run lands (P2-04a).
+ */
+export type HolderKind = "steward" | "workflow";
+
+export const HOLDER_KINDS: readonly HolderKind[] = ["steward", "workflow"];
+
+/**
+ * Whether the person's own input pauses a session, when they never chose
+ * (plan decision OD-8). FluidGrids sessions pause. Steward sessions keep
+ * their behaviour until a Stewards owner agrees to change it (gate HG-7b).
+ */
+export const PAUSE_ON_INPUT_DEFAULTS: Readonly<Record<HolderKind, boolean>> = {
+  steward: false,
+  workflow: true,
+};
+
+export function isHolderKind(value: unknown): value is HolderKind {
+  return value === "steward" || value === "workflow";
+}
+
 export interface ConsentState {
   version: 1;
   stewards: Record<string, Approval>;
   pending: Record<string, PendingRequest>;
   killSwitch?: KillSwitchState;
+  /** Only the kinds the person set; see {@link PAUSE_ON_INPUT_DEFAULTS}. */
+  pauseOnInput?: Partial<Record<HolderKind, boolean>>;
 }
 
 export type ConsentVerdict =
@@ -192,7 +226,26 @@ export function parseConsentState(text: string): ConsentState {
       source: isText(kill["source"]) ? kill["source"] : "unknown",
     };
   }
+  const pause = raw["pauseOnInput"];
+  if (isRecord(pause)) {
+    const chosen: Partial<Record<HolderKind, boolean>> = {};
+    for (const kind of HOLDER_KINDS) {
+      const value = pause[kind];
+      if (typeof value === "boolean") chosen[kind] = value;
+    }
+    if (Object.keys(chosen).length > 0) state.pauseOnInput = chosen;
+  }
   return state;
+}
+
+/** The setting in force for each holder kind: the person's choice, else the default. */
+export function pauseOnInputOf(
+  state: Pick<ConsentState, "pauseOnInput">,
+): Record<HolderKind, boolean> {
+  return {
+    steward: state.pauseOnInput?.steward ?? PAUSE_ON_INPUT_DEFAULTS.steward,
+    workflow: state.pauseOnInput?.workflow ?? PAUSE_ON_INPUT_DEFAULTS.workflow,
+  };
 }
 
 export class ConsentStore {
@@ -349,6 +402,20 @@ export class ConsentStore {
     this.update((state) => {
       delete state.killSwitch;
     });
+  }
+
+  /** Whether the person's input pauses a session, per holder kind. */
+  pauseOnInput(): Record<HolderKind, boolean> {
+    return pauseOnInputOf(this.read());
+  }
+
+  /** Record the person's choice for one holder kind. */
+  setPauseOnInput(kind: HolderKind, on: boolean): Record<HolderKind, boolean> {
+    return pauseOnInputOf(
+      this.update((state) => {
+        state.pauseOnInput = { ...state.pauseOnInput, [kind]: on };
+      }),
+    );
   }
 }
 

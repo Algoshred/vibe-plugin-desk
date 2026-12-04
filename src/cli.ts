@@ -11,8 +11,17 @@
  *   vibe desk consent revoke <steward>
  *   vibe desk kill                           stop every Steward now
  *   vibe desk resume                         release the kill switch
+ *   vibe desk pause-on-input [on|off] [--for steward|workflow|all]
+ *                                            whether your own mouse or keyboard
+ *                                            input pauses a session (S-16567)
  */
-import { ConsentError, type ConsentStore } from "./consent.js";
+import {
+  ConsentError,
+  type ConsentStore,
+  HOLDER_KINDS,
+  type HolderKind,
+  isHolderKind,
+} from "./consent.js";
 import { readSessionState, SAFETY_LIMITS } from "./safety.js";
 
 /** The part of commander's `Command` these commands use. */
@@ -41,6 +50,19 @@ const consoleIo: DeskCliIo = {
 const appsList = (apps: readonly string[]) =>
   apps.length ? apps.join(", ") : "(none)";
 
+const KIND_LABEL: Record<HolderKind, string> = {
+  steward: "Steward sessions",
+  workflow: "FluidGrids sessions",
+};
+
+function pauseLine(store: ConsentStore): string {
+  const settings = store.pauseOnInput();
+  const parts = HOLDER_KINDS.map(
+    (kind) => `${KIND_LABEL[kind]} ${settings[kind] ? "on" : "off"}`,
+  );
+  return `Pause on your input: ${parts.join(", ")}. Change with 'vibe desk pause-on-input on|off --for steward|workflow'.`;
+}
+
 export function deskStatusLines(
   store: ConsentStore,
   sessionFile: string,
@@ -54,6 +76,7 @@ export function deskStatusLines(
     state.killSwitch
       ? `Kill switch: ENGAGED (${state.killSwitch.source}, ${state.killSwitch.at}). Run 'vibe desk resume' to release it.`
       : "Kill switch: off. Run 'vibe desk kill' to stop every Steward at once.",
+    pauseLine(store),
   ];
   const approved = Object.entries(state.stewards);
   lines.push(
@@ -123,6 +146,40 @@ export function registerDeskCommands(
       }),
     );
 
+  desk
+    .command("pause-on-input [state]")
+    .description(
+      "Whether your own mouse or keyboard input pauses a session (on or off; no state shows it)",
+    )
+    .option(
+      "--for <kind>",
+      "steward, workflow (FluidGrids) or all (default: all)",
+    )
+    .action((...args: unknown[]) =>
+      run(() => {
+        const [state, opts] = args;
+        if (state === undefined) {
+          io.out(pauseLine(store));
+          return;
+        }
+        const value = String(state).trim().toLowerCase();
+        if (value !== "on" && value !== "off") {
+          throw new ConsentError("pause-on-input takes on or off");
+        }
+        const raw =
+          typeof opts === "object" && opts !== null && "for" in opts
+            ? String(opts.for).trim().toLowerCase()
+            : "all";
+        if (raw !== "all" && !isHolderKind(raw)) {
+          throw new ConsentError("--for takes steward, workflow or all");
+        }
+        const kinds: readonly HolderKind[] =
+          raw === "all" ? HOLDER_KINDS : [raw];
+        for (const kind of kinds) store.setPauseOnInput(kind, value === "on");
+        io.out(pauseLine(store));
+      })(),
+    );
+
   const consent = desk
     .command("consent")
     .description("Approve or withdraw Stewards on this machine");
@@ -131,7 +188,7 @@ export function registerDeskCommands(
     .command("list")
     .description("Approved Stewards and pending requests")
     .action(
-      run(() => deskStatusLines(store, sessionFile).slice(2).forEach(io.out)),
+      run(() => deskStatusLines(store, sessionFile).slice(3).forEach(io.out)),
     );
 
   consent

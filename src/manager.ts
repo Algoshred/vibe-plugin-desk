@@ -70,6 +70,15 @@ export interface DeskAppInfo {
   bundleId?: string;
 }
 
+/**
+ * Input the person at the machine made with their own mouse or keyboard
+ * (S-16567). Providers report only real input: never what they, or any other
+ * program, injected (`SendInput`, XTEST, a takeover on the live-view stream).
+ */
+export interface DeskUserInput {
+  kind: "pointer" | "keyboard";
+}
+
 /** What the "Steward in control" indicator shows; null hides it. */
 export interface DeskIndicatorState {
   stewardId: string;
@@ -128,12 +137,24 @@ export function notOnAllowList(app: string): string {
  * `screenshot` every pixel that an app outside the scope draws. Without the
  * flag, the meta runs only the actions whose input goes to the app in front
  * (`focus_window`, `key`, an untargeted `type`) on a person's own machine.
+ *
+ * `onUserInput` (S-16567): subscribe to the person's own input. The provider
+ * calls the listener for real mouse and keyboard input only, never for
+ * injected input (its own actions included), and may coalesce bursts (one
+ * call per 100 ms is plenty). It starts watching on the first subscription
+ * and stops when the returned function has been called for every
+ * subscription. The meta subscribes only while a session whose holder kind
+ * pauses on input is active.
  */
 export interface DeskSafetyHooks {
   activeApp?(signal: AbortSignal): Promise<DeskAppInfo | null>;
   showIndicator?(state: DeskIndicatorState | null): void;
+  onUserInput?(listener: (input: DeskUserInput) => void): () => void;
   readonly enforcesAppScope?: boolean;
 }
+
+/** Why the actions in flight were stopped: the kill switch, or the person's input. */
+type StopCode = "KILL_SWITCH" | "LEASE_PREEMPTED";
 
 export interface DeskProviderInfo {
   pluginName: string;
@@ -182,8 +203,18 @@ export class DeskManager {
   private stopped = false;
   // Kill switch pressed through the own-machine safety layer (CLI, HTTP).
   private localKill = false;
-  // Aborted by the kill switch: every action in flight stops at once.
+  // Aborted by the kill switch, or by the person's own input (S-16567):
+  // every action in flight stops at once. The abort reason is the StopCode.
   private epoch = new AbortController();
+  // Who wants to hear about the person's input, and the provider
+  // subscriptions that feed them (S-16567).
+  private readonly inputListeners = new Set<
+    (provider: string, input: DeskUserInput) => void
+  >();
+  private readonly inputSubscriptions = new Map<
+    string,
+    { backend: DeskBackend; stop: () => void }
+  >();
   // Per-call cancellation from the caller (the bridge request). The guard
   // passes the request's action object through to the backend unchanged, so
   // the action identifies the call.
@@ -216,6 +247,8 @@ export class DeskManager {
   stop(): void {
     this.stopped = true;
     this.guards.clear();
+    this.inputListeners.clear();
+    this.syncInputSubscriptions();
   }
 
   get workspaceFolder(): string | undefined {
@@ -282,9 +315,85 @@ export class DeskManager {
    */
   engageKillSwitch(): void {
     this.localKill = true;
+    this.stopInFlight("KILL_SWITCH");
+  }
+
+  /**
+   * The person at the machine took control with their own input (S-16567):
+   * abort every action in flight now, answered `LEASE_PREEMPTED`. Unlike the
+   * kill switch, new actions are not refused here; the caller raises the
+   * desk's fence so the preempted lease cannot act again.
+   */
+  preemptInFlight(): void {
+    this.stopInFlight("LEASE_PREEMPTED");
+  }
+
+  private stopInFlight(code: StopCode): void {
     const previous = this.epoch;
     this.epoch = new AbortController();
-    previous.abort();
+    previous.abort(code);
+  }
+
+  /**
+   * Listen to the person's own input on every provider that reports it
+   * (S-16567). Returns the function that stops listening.
+   */
+  watchUserInput(
+    listener: (provider: string, input: DeskUserInput) => void,
+  ): () => void {
+    this.inputListeners.add(listener);
+    this.syncInputSubscriptions();
+    return () => {
+      this.inputListeners.delete(listener);
+      this.syncInputSubscriptions();
+    };
+  }
+
+  /**
+   * Subscribe to the providers that report input while anyone listens, and
+   * drop the subscriptions of providers that went away or were reloaded.
+   * Called again on every safety tick, so a provider that registers during
+   * a session is picked up.
+   */
+  syncInputSubscriptions(): void {
+    const wanted = new Map<string, DeskBackend & DeskSafetyHooks>();
+    if (this.inputListeners.size > 0 && !this.stopped) {
+      for (const { pluginName } of this.entries()) {
+        const backend = this.backendOf(pluginName) as
+          (DeskBackend & DeskSafetyHooks) | undefined;
+        if (backend && typeof backend.onUserInput === "function") {
+          wanted.set(pluginName, backend);
+        }
+      }
+    }
+    for (const [name, subscription] of this.inputSubscriptions) {
+      if (wanted.get(name) === subscription.backend) continue;
+      this.inputSubscriptions.delete(name);
+      try {
+        subscription.stop();
+      } catch {
+        // The provider is gone; nothing left to stop.
+      }
+    }
+    for (const [name, backend] of wanted) {
+      if (this.inputSubscriptions.has(name)) continue;
+      try {
+        const stop = backend.onUserInput!((input) => {
+          for (const listener of this.inputListeners) {
+            try {
+              listener(name, input);
+            } catch {
+              // One listener's failure must not hide the input from another.
+            }
+          }
+        });
+        this.inputSubscriptions.set(name, { backend, stop });
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk provider ${name} could not watch for the person's input: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   releaseKillSwitch(): void {
@@ -410,7 +519,7 @@ export class DeskManager {
     const signals = [context.signal, epoch, ...(caller ? [caller] : [])];
     const signal = AbortSignal.any(signals);
     if (epoch.aborted) {
-      return Promise.resolve(killed());
+      return Promise.resolve(stoppedBy(epoch.reason));
     }
     // The provider may have been reloaded since the safety layer checked
     // it: a scope must never reach a backend that would ignore it.
@@ -432,7 +541,7 @@ export class DeskManager {
       onAbort = () =>
         resolve(
           epoch.aborted
-            ? killed()
+            ? stoppedBy(epoch.reason)
             : {
                 ok: false,
                 error: {
@@ -690,6 +799,21 @@ export class DeskManager {
     });
   }
 
+  /**
+   * Raise a desk's fence on a provider already resolved, at once (no await),
+   * so no action of the fenced-out lease can slip in between. Used when the
+   * person at the machine takes control (S-16567).
+   */
+  fenceOut(pluginName: string, deskId: string, token: bigint): void {
+    this.guardFor(pluginName).raiseFence(deskId, token);
+    this.host?.audit?.emit("desk.fence", {
+      provider: pluginName,
+      deskId,
+      token: String(token),
+      reason: "preempted",
+    });
+  }
+
   /** Record an audit event. Callers pass ids, types and counts, never payloads. */
   audit(event: string, payload: Record<string, unknown>): void {
     this.host?.audit?.emit(event, payload);
@@ -712,7 +836,17 @@ export class DeskManager {
   }
 }
 
-function killed(): DeskBackendResult {
+/** The answer for an action the kill switch or the person's input stopped. */
+function stoppedBy(reason: unknown): DeskBackendResult {
+  if (reason === "LEASE_PREEMPTED") {
+    return {
+      ok: false,
+      error: {
+        code: "LEASE_PREEMPTED",
+        message: "the person at this machine took control",
+      },
+    };
+  }
   return {
     ok: false,
     error: { code: "KILL_SWITCH", message: "the kill switch was pressed" },
