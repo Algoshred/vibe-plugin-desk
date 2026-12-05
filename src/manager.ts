@@ -108,7 +108,8 @@ function dispatch(
   try {
     return backend.act(action, context);
   } catch (err) {
-    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    // The original value: a non-Error throw keeps the generic message below.
+    return Promise.reject(err);
   }
 }
 
@@ -128,16 +129,18 @@ function scopeSignature(
   ]);
 }
 
-/** The answer for a stored result made for another action or app scope. */
-const SCOPE_CHANGED: DeskActResult = {
-  ok: false,
-  provenance: "UNTRUSTED",
-  error: {
-    code: "LOCAL_CONSENT_OFF",
-    message:
-      "the stored result of this request was made for another action or app scope, so it cannot be returned; the original action may already have run, so check before sending it again",
-  },
-};
+/** The answer for a stored result made for another action or app scope; a fresh object each time. */
+function scopeChanged(): DeskActResult {
+  return {
+    ok: false,
+    provenance: "UNTRUSTED",
+    error: {
+      code: "LOCAL_CONSENT_OFF",
+      message:
+        "the stored result of this request was made for another action or app scope, so it cannot be returned; the original action may already have run, so check before sending it again",
+    },
+  };
+}
 
 export interface DeskAppScope {
   /**
@@ -676,7 +679,7 @@ export class DeskManager {
     if (options.admit) this.admissions.set(call.action, options.admit);
     const guarded = await this.guardFor(pluginName).act(call);
     const inScope = this.withinScope(guarded, call.action, options.appScope);
-    const result = inScope ?? SCOPE_CHANGED;
+    const result = inScope ?? scopeChanged();
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.
     this.host?.audit?.emit("desk.act", {
