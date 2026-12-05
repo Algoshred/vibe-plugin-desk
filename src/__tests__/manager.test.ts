@@ -303,7 +303,8 @@ describe("DeskManager safety", () => {
       ),
     ).toBe(true);
 
-    // A refused key under a newer lease still raises the fence, so the older lease is stale.
+    // The guard checks the lease first: a refused key under a newer lease still raises the fence,
+    // so the older lease is stale; a stale request never reaches the scope check.
     expect(ctx.manager.fenceNow("desk-x11", "desk-1")).toBe(1n);
     expect(
       await ctx.manager.act({ ...snap, fencingToken: "9" }, undefined, {
@@ -311,9 +312,21 @@ describe("DeskManager safety", () => {
       }),
     ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
     expect(ctx.manager.fenceNow("desk-x11", "desk-1")).toBe(9n);
+    const stale = req({ type: "screenshot" }, { fencingToken: "1" });
     expect(
-      await ctx.manager.act(req({ type: "screenshot" }, { fencingToken: "1" })),
-    ).toMatchObject({ ok: false, error: { code: "STALE_FENCING_TOKEN" } });
+      await ctx.manager.act(stale, undefined, { appScope: wide }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "STALE_FENCING_TOKEN" },
+    });
+    // That stale request bound nothing: the key runs under a valid lease and another scope.
+    expect(
+      (
+        await ctx.manager.act({ ...stale, fencingToken: "9" }, undefined, {
+          appScope: narrow,
+        })
+      ).ok,
+    ).toBe(true);
 
     // App names that hold the old delimiter never make two lists alike.
     const joined = req({ type: "screenshot" }, { fencingToken: "9" });

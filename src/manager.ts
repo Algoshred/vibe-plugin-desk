@@ -92,12 +92,24 @@ export interface DeskIndicatorState {
  * to a provider that sets {@link DeskSafetyHooks.enforcesAppScope}, as
  * `context.appScope` of `DeskBackend.act`.
  */
-/**
- * How many idempotency keys keep their first app scope: above the guard's
- * own store (1000 per provider), so a key the guard can still replay is
- * always checked.
- */
-const MAX_KEY_SCOPES = 4_000;
+/** Key of the scope tag on a provider's result; a symbol, so it never reaches a caller's JSON. */
+const SCOPE_TAG: unique symbol = Symbol("desk.appScope");
+
+/** A scope as one comparable value: the sorted app list as JSON, or `all` without a scope. */
+function scopeSignature(appScope: DeskAppScope | undefined): string {
+  return appScope ? JSON.stringify([...appScope.apps].sort()) : "all";
+}
+
+/** The answer for a stored result made under another app scope. */
+const SCOPE_CHANGED: DeskActResult = {
+  ok: false,
+  provenance: "UNTRUSTED",
+  error: {
+    code: "LOCAL_CONSENT_OFF",
+    message:
+      "this request was first made under a different app scope; send it again with a new idempotency key",
+  },
+};
 
 export interface DeskAppScope {
   /**
@@ -224,14 +236,6 @@ export class DeskManager {
   private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
   // The own-machine app scope of a call (BOFF-18156), keyed the same way.
   private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
-  /**
-   * The app scope each idempotency key first ran under, per provider and
-   * desk (BOFF-18393). The guard replays a stored result for a repeated key
-   * without calling the provider, so the provider never sees a later scope:
-   * a repeated key under a different scope is refused instead of replayed.
-   * Bounded like the guard's own idempotency store.
-   */
-  private readonly keyScopes = new Map<string, string>();
   // A last check right before the provider runs a call (the safety layer's
   // "is this Steward's approval still the one that allowed it").
   private readonly admissions = new WeakMap<DeskAction, () => string | null>();
@@ -589,8 +593,13 @@ export class DeskManager {
       signal,
       ...(appScope ? { appScope } : {}),
     };
+    // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
+    const signature = scopeSignature(appScope);
     return Promise.race([
-      backend.act(action, scoped).then(version2Result),
+      backend
+        .act(action, scoped)
+        .then(version2Result)
+        .then((result) => ({ ...result, [SCOPE_TAG]: signature })),
       cancelled,
     ]).finally(() => {
       if (onAbort) {
@@ -622,26 +631,12 @@ export class DeskManager {
     this.callEpochs.set(request.action, this.epoch.signal);
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
-    const scopeRefusal = this.checkKeyScope(
-      pluginName,
-      request,
-      options.appScope,
-    );
-    if (scopeRefusal) {
-      this.host?.audit?.emit("desk.act", {
-        provider: pluginName,
-        deskId: request.deskId,
-        action: request.action.type,
-        ok: false,
-        error: scopeRefusal.error?.code,
-        reason: "app-scope-changed",
-      });
-      return scopeRefusal;
-    }
     if (options.signal) this.callerSignals.set(request.action, options.signal);
     if (options.appScope) this.appScopes.set(request.action, options.appScope);
     if (options.admit) this.admissions.set(request.action, options.admit);
-    const result = await this.guardFor(pluginName).act(request);
+    const guarded = await this.guardFor(pluginName).act(request);
+    const inScope = this.withinScope(guarded, options.appScope);
+    const result = inScope ?? SCOPE_CHANGED;
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.
     this.host?.audit?.emit("desk.act", {
@@ -650,58 +645,32 @@ export class DeskManager {
       action: request.action.type,
       ok: result.ok,
       ...(result.error ? { error: result.error.code } : {}),
+      ...(inScope ? {} : { reason: "app-scope-changed" }),
     });
     return result;
   }
 
   /**
-   * Refuse a repeated idempotency key whose app scope differs from the one
-   * it first ran under; remember the scope of a new key. A stored result can
-   * hold content (a screenshot, a snapshot) from apps the current scope no
-   * longer allows, and the guard would replay it without asking the provider.
+   * The guard's answer for a request under `appScope`, without the scope tag
+   * (BOFF-18393). The guard replays a stored result for a repeated
+   * idempotency key, after its fencing checks and without asking the
+   * provider; that result can hold content (a screenshot, a snapshot) from
+   * apps the current scope does not allow. A result the provider made under
+   * another scope is refused instead of replayed. The tag lives on the stored
+   * result itself, so the two are checked and evicted together. Null when
+   * the result was made under another scope.
    */
-  private checkKeyScope(
-    pluginName: string,
-    request: DeskActRequest,
+  private withinScope(
+    result: DeskActResult,
     appScope: DeskAppScope | undefined,
   ): DeskActResult | null {
-    if (!request.idempotencyKey) return null;
-    const key = `${pluginName}\u0000${request.deskId}\u0000${request.idempotencyKey}`;
-    // Structural, so no app name can make two lists look alike; no scope is its own value.
-    const scope = appScope ? JSON.stringify([...appScope.apps].sort()) : "all";
-    const first = this.keyScopes.get(key);
-    if (first !== undefined) {
-      if (first === scope) return null;
-      // Fenced as the guard would: a newer lease's token still raises the fence, and an older
-      // one is refused as stale, so the refusal never lets an older lease keep acting.
-      const guard = this.guardFor(pluginName);
-      let token: bigint;
-      try {
-        token = BigInt(request.fencingToken);
-      } catch {
-        return null; // Not a token: the guard refuses the request itself.
-      }
-      const fence = guard.fenceOf(request.deskId);
-      if (fence !== null && token < fence) return null; // The guard answers STALE_FENCING_TOKEN.
-      if (fence === null || token > fence)
-        guard.raiseFence(request.deskId, token);
-      return {
-        ok: false,
-        provenance: "UNTRUSTED",
-        error: {
-          code: "LOCAL_CONSENT_OFF",
-          message:
-            "this request was first made under a different app scope; send it again with a new idempotency key",
-        },
-      };
-    }
-    this.keyScopes.set(key, scope);
-    while (this.keyScopes.size > MAX_KEY_SCOPES) {
-      const oldest = this.keyScopes.keys().next().value;
-      if (oldest === undefined) break;
-      this.keyScopes.delete(oldest);
-    }
-    return null;
+    const tagged = result as DeskActResult & { [SCOPE_TAG]?: string };
+    const made = tagged[SCOPE_TAG];
+    if (made === undefined) return result;
+    if (made !== scopeSignature(appScope)) return null;
+    const plain: DeskActResult & { [SCOPE_TAG]?: string } = { ...tagged };
+    delete plain[SCOPE_TAG];
+    return plain;
   }
 
   /**
