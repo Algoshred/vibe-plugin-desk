@@ -313,6 +313,11 @@ describe("pause on input", () => {
       ok: false,
       error: { code: "LEASE_PREEMPTED" },
     });
+    // Nor with the same token written with leading zeroes (BOFF-18393).
+    expect(await t.act({ type: "screenshot" }, "005", "desk-2")).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_PREEMPTED" },
+    });
     // An older token on the fenced desk is stale, as before.
     expect(await t.act({ type: "screenshot" }, "4")).toMatchObject({
       ok: false,

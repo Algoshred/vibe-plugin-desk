@@ -2,12 +2,17 @@ import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import type { DeskAction, DeskActRequest } from "@vibecontrols/plugin-sdk/desk";
+import type {
+  DeskAction,
+  DeskActRequest,
+  DeskBackend,
+} from "@vibecontrols/plugin-sdk/desk";
 
 import {
   DESK_CONFIG,
   DeskManager,
   DeskManagerError,
+  type DeskSafetyHooks,
   isDeskBackend,
   version2Result,
 } from "../manager.js";
@@ -238,6 +243,57 @@ describe("DeskManager safety", () => {
         .ok,
     ).toBe(true);
     expect(reloaded.calls).toHaveLength(1);
+  });
+
+  it("refuses to replay a stored result under a different app scope (BOFF-18393)", async () => {
+    const dataDir = tempDir();
+    dirs.push(dataDir);
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const fake = fakeBackend("x11");
+    // A provider that holds the app scope, so scoped calls reach it.
+    const scoped: DeskBackend & DeskSafetyHooks = {
+      ...fake.backend,
+      enforcesAppScope: true,
+    };
+    h.host.serviceRegistry?.registerProvider?.("desk", scoped, "desk-x11");
+    const ctx = { manager: new DeskManager({ dataDir }), fake };
+    await ctx.manager.init(h.host);
+    const shot = req({ type: "screenshot" });
+    const wide = { apps: ["firefox", "terminal"] };
+    const narrow = { apps: ["firefox"] };
+    // First run without a scope (the local route), then the same key under a scope.
+    expect((await ctx.manager.act(shot)).ok).toBe(true);
+    const replayed = await ctx.manager.act(shot, undefined, {
+      appScope: narrow,
+    });
+    expect(replayed).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+    expect(ctx.fake.calls).toHaveLength(1);
+
+    // Under one scope, the same key replays; under another scope it is refused,
+    // whatever order the apps came in.
+    const snap = req({ type: "snapshot" });
+    expect(
+      (await ctx.manager.act(snap, undefined, { appScope: wide })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await ctx.manager.act(snap, undefined, {
+          appScope: { apps: ["terminal", "firefox"] },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(ctx.fake.calls).toHaveLength(2);
+    expect(
+      await ctx.manager.act(snap, undefined, { appScope: narrow }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
+    expect(await ctx.manager.act(snap)).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+    expect(ctx.fake.calls).toHaveLength(2);
   });
 
   it("answers DESK_OFFLINE when the provider's object stops being a backend", async () => {

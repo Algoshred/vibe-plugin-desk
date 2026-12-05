@@ -92,6 +92,13 @@ export interface DeskIndicatorState {
  * to a provider that sets {@link DeskSafetyHooks.enforcesAppScope}, as
  * `context.appScope` of `DeskBackend.act`.
  */
+/**
+ * How many idempotency keys keep their first app scope: above the guard's
+ * own store (1000 per provider), so a key the guard can still replay is
+ * always checked.
+ */
+const MAX_KEY_SCOPES = 4_000;
+
 export interface DeskAppScope {
   /**
    * The approved apps, trimmed and lower-cased. An app is in scope when its
@@ -217,6 +224,14 @@ export class DeskManager {
   private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
   // The own-machine app scope of a call (BOFF-18156), keyed the same way.
   private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
+  /**
+   * The app scope each idempotency key first ran under, per provider and
+   * desk (BOFF-18393). The guard replays a stored result for a repeated key
+   * without calling the provider, so the provider never sees a later scope:
+   * a repeated key under a different scope is refused instead of replayed.
+   * Bounded like the guard's own idempotency store.
+   */
+  private readonly keyScopes = new Map<string, string>();
   // A last check right before the provider runs a call (the safety layer's
   // "is this Steward's approval still the one that allowed it").
   private readonly admissions = new WeakMap<DeskAction, () => string | null>();
@@ -607,6 +622,12 @@ export class DeskManager {
     this.callEpochs.set(request.action, this.epoch.signal);
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
+    const scopeRefusal = this.checkKeyScope(
+      pluginName,
+      request,
+      options.appScope,
+    );
+    if (scopeRefusal) return scopeRefusal;
     if (options.signal) this.callerSignals.set(request.action, options.signal);
     if (options.appScope) this.appScopes.set(request.action, options.appScope);
     if (options.admit) this.admissions.set(request.action, options.admit);
@@ -621,6 +642,42 @@ export class DeskManager {
       ...(result.error ? { error: result.error.code } : {}),
     });
     return result;
+  }
+
+  /**
+   * Refuse a repeated idempotency key whose app scope differs from the one
+   * it first ran under; remember the scope of a new key. A stored result can
+   * hold content (a screenshot, a snapshot) from apps the current scope no
+   * longer allows, and the guard would replay it without asking the provider.
+   */
+  private checkKeyScope(
+    pluginName: string,
+    request: DeskActRequest,
+    appScope: DeskAppScope | undefined,
+  ): DeskActResult | null {
+    if (!request.idempotencyKey) return null;
+    const key = `${pluginName}\u0000${request.deskId}\u0000${request.idempotencyKey}`;
+    const scope = appScope ? [...appScope.apps].sort().join("\n") : "\u0000all";
+    const first = this.keyScopes.get(key);
+    if (first !== undefined) {
+      if (first === scope) return null;
+      return {
+        ok: false,
+        provenance: "UNTRUSTED",
+        error: {
+          code: "LOCAL_CONSENT_OFF",
+          message:
+            "this request was first made under a different app scope; send it again with a new idempotency key",
+        },
+      };
+    }
+    this.keyScopes.set(key, scope);
+    while (this.keyScopes.size > MAX_KEY_SCOPES) {
+      const oldest = this.keyScopes.keys().next().value;
+      if (oldest === undefined) break;
+      this.keyScopes.delete(oldest);
+    }
+    return null;
   }
 
   /**
