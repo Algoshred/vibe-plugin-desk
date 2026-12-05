@@ -995,7 +995,7 @@ export class DeskSafety {
     // The checks below and startOrTouch run without an await in between, so
     // the person's input cannot land between the check and the session.
     const token = BigInt(request.fencingToken);
-    if (this.preempted.get(steward.id)?.has(String(request.fencingToken))) {
+    if (this.preempted.get(steward.id)?.has(String(token))) {
       return refusal(
         "LEASE_PREEMPTED",
         "the person at this machine took control from this lease; it needs a new lease",
