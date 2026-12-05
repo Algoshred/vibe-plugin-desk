@@ -610,6 +610,15 @@ export class DeskManager {
       backend
         .act(action, scoped)
         .then(version2Result)
+        // A provider that throws is answered here, as the guard would answer it,
+        // so the stored failure (and its diagnostic text) carries the tag too.
+        .catch((err: unknown): DeskBackendResult => ({
+          ok: false,
+          error: {
+            code: "DESK_OFFLINE",
+            message: err instanceof Error ? err.message : "desk backend failed",
+          },
+        }))
         .then((result) => ({ ...result, [SCOPE_TAG]: signature })),
       cancelled,
     ]).finally(() => {

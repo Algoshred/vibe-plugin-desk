@@ -338,6 +338,35 @@ describe("DeskManager safety", () => {
       }),
     ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
 
+    // A provider that throws leaves a stored failure bound to its scope as well.
+    const thrower = fakeBackend("x11", {
+      act: () => Promise.reject(new Error("window list for firefox failed")),
+    });
+    const tdir = tempDir();
+    dirs.push(tdir);
+    const th = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    th.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      { ...thrower.backend, enforcesAppScope: true } as DeskBackend &
+        DeskSafetyHooks,
+      "desk-x11",
+    );
+    const throwing = new DeskManager({ dataDir: tdir });
+    await throwing.init(th.host);
+    const failing = req({ type: "screenshot" });
+    expect(
+      await throwing.act(failing, undefined, { appScope: wide }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "DESK_OFFLINE",
+        message: "window list for firefox failed",
+      },
+    });
+    expect(
+      await throwing.act(failing, undefined, { appScope: narrow }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
+
     // A reused action object never carries one call's scope into another.
     const reused: DeskAction = { type: "screenshot" };
     expect(
