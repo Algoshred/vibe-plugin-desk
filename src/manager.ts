@@ -96,6 +96,23 @@ export interface DeskIndicatorState {
 const SCOPE_TAG: unique symbol = Symbol("desk.appScope");
 
 /**
+ * Call the provider at once, right after the safety checks (no microtask gap in
+ * which a stop could land before the call), turning a synchronous throw into a
+ * rejection so it takes the same tagged path as an asynchronous one.
+ */
+function dispatch(
+  backend: DeskBackend,
+  action: DeskAction,
+  context: Parameters<DeskBackend["act"]>[1],
+): Promise<DeskBackendResult> {
+  try {
+    return backend.act(action, context);
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+/**
  * What a stored result was made for, as one comparable value: the action
  * type and the sorted app list (null without a scope). The action type keeps
  * a result of one kind (a desktop snapshot) from answering a request of
@@ -607,9 +624,7 @@ export class DeskManager {
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
     const signature = scopeSignature(action, appScope);
     return Promise.race([
-      // Through a promise, so a provider that throws synchronously is caught too.
-      Promise.resolve()
-        .then(() => backend.act(action, scoped))
+      dispatch(backend, action, scoped)
         .then(version2Result)
         // A provider that throws is answered here, as the guard would answer it,
         // so the stored failure (and its diagnostic text) carries the tag too.
