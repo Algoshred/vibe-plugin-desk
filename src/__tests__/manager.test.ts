@@ -294,6 +294,41 @@ describe("DeskManager safety", () => {
       error: { code: "LOCAL_CONSENT_OFF" },
     });
     expect(ctx.fake.calls).toHaveLength(2);
+    expect(
+      h.audit.some(
+        (entry) =>
+          entry.event === "desk.act" &&
+          entry.payload?.reason === "app-scope-changed" &&
+          entry.payload.error === "LOCAL_CONSENT_OFF",
+      ),
+    ).toBe(true);
+
+    // A refused key under a newer lease still raises the fence, so the older lease is stale.
+    expect(ctx.manager.fenceNow("desk-x11", "desk-1")).toBe(1n);
+    expect(
+      await ctx.manager.act({ ...snap, fencingToken: "9" }, undefined, {
+        appScope: narrow,
+      }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
+    expect(ctx.manager.fenceNow("desk-x11", "desk-1")).toBe(9n);
+    expect(
+      await ctx.manager.act(req({ type: "screenshot" }, { fencingToken: "1" })),
+    ).toMatchObject({ ok: false, error: { code: "STALE_FENCING_TOKEN" } });
+
+    // App names that hold the old delimiter never make two lists alike.
+    const joined = req({ type: "screenshot" }, { fencingToken: "9" });
+    expect(
+      (
+        await ctx.manager.act(joined, undefined, {
+          appScope: { apps: ["a\nb"] },
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      await ctx.manager.act(joined, undefined, {
+        appScope: { apps: ["a", "b"] },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
   });
 
   it("answers DESK_OFFLINE when the provider's object stops being a backend", async () => {

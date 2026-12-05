@@ -627,7 +627,17 @@ export class DeskManager {
       request,
       options.appScope,
     );
-    if (scopeRefusal) return scopeRefusal;
+    if (scopeRefusal) {
+      this.host?.audit?.emit("desk.act", {
+        provider: pluginName,
+        deskId: request.deskId,
+        action: request.action.type,
+        ok: false,
+        error: scopeRefusal.error?.code,
+        reason: "app-scope-changed",
+      });
+      return scopeRefusal;
+    }
     if (options.signal) this.callerSignals.set(request.action, options.signal);
     if (options.appScope) this.appScopes.set(request.action, options.appScope);
     if (options.admit) this.admissions.set(request.action, options.admit);
@@ -657,10 +667,24 @@ export class DeskManager {
   ): DeskActResult | null {
     if (!request.idempotencyKey) return null;
     const key = `${pluginName}\u0000${request.deskId}\u0000${request.idempotencyKey}`;
-    const scope = appScope ? [...appScope.apps].sort().join("\n") : "\u0000all";
+    // Structural, so no app name can make two lists look alike; no scope is its own value.
+    const scope = appScope ? JSON.stringify([...appScope.apps].sort()) : "all";
     const first = this.keyScopes.get(key);
     if (first !== undefined) {
       if (first === scope) return null;
+      // Fenced as the guard would: a newer lease's token still raises the fence, and an older
+      // one is refused as stale, so the refusal never lets an older lease keep acting.
+      const guard = this.guardFor(pluginName);
+      let token: bigint;
+      try {
+        token = BigInt(request.fencingToken);
+      } catch {
+        return null; // Not a token: the guard refuses the request itself.
+      }
+      const fence = guard.fenceOf(request.deskId);
+      if (fence !== null && token < fence) return null; // The guard answers STALE_FENCING_TOKEN.
+      if (fence === null || token > fence)
+        guard.raiseFence(request.deskId, token);
       return {
         ok: false,
         provenance: "UNTRUSTED",
