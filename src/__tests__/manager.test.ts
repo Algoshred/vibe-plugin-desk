@@ -328,6 +328,29 @@ describe("DeskManager safety", () => {
       ).ok,
     ).toBe(true);
 
+    // A stored result answers only the action type it was made for.
+    const sharedKey = req({ type: "screenshot" }, { fencingToken: "9" });
+    expect((await ctx.manager.act(sharedKey)).ok).toBe(true);
+    expect(
+      await ctx.manager.act({
+        ...sharedKey,
+        action: { type: "snapshot" },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "LOCAL_CONSENT_OFF" } });
+
+    // A reused action object never carries one call's scope into another.
+    const reused: DeskAction = { type: "screenshot" };
+    expect(
+      (
+        await ctx.manager.act(req(reused, { fencingToken: "9" }), undefined, {
+          appScope: narrow,
+        })
+      ).ok,
+    ).toBe(true);
+    expect((await ctx.manager.act(req(reused, { fencingToken: "9" }))).ok).toBe(
+      true,
+    );
+
     // App names that hold the old delimiter never make two lists alike.
     const joined = req({ type: "screenshot" }, { fencingToken: "9" });
     expect(

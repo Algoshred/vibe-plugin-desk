@@ -95,19 +95,30 @@ export interface DeskIndicatorState {
 /** Key of the scope tag on a provider's result; a symbol, so it never reaches a caller's JSON. */
 const SCOPE_TAG: unique symbol = Symbol("desk.appScope");
 
-/** A scope as one comparable value: the sorted app list as JSON, or `all` without a scope. */
-function scopeSignature(appScope: DeskAppScope | undefined): string {
-  return appScope ? JSON.stringify([...appScope.apps].sort()) : "all";
+/**
+ * What a stored result was made for, as one comparable value: the action
+ * type and the sorted app list (null without a scope). The action type keeps
+ * a result of one kind (a desktop snapshot) from answering a request of
+ * another (a workspace-file action, which carries no app scope).
+ */
+function scopeSignature(
+  action: DeskAction,
+  appScope: DeskAppScope | undefined,
+): string {
+  return JSON.stringify([
+    action.type,
+    appScope ? [...appScope.apps].sort() : null,
+  ]);
 }
 
-/** The answer for a stored result made under another app scope. */
+/** The answer for a stored result made for another action or app scope. */
 const SCOPE_CHANGED: DeskActResult = {
   ok: false,
   provenance: "UNTRUSTED",
   error: {
     code: "LOCAL_CONSENT_OFF",
     message:
-      "this request was first made under a different app scope; send it again with a new idempotency key",
+      "the stored result of this request was made for another action or app scope, so it cannot be returned; the original action may already have run, so check before sending it again",
   },
 };
 
@@ -594,7 +605,7 @@ export class DeskManager {
       ...(appScope ? { appScope } : {}),
     };
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
-    const signature = scopeSignature(appScope);
+    const signature = scopeSignature(action, appScope);
     return Promise.race([
       backend
         .act(action, scoped)
@@ -627,15 +638,19 @@ export class DeskManager {
         error: { code: "DESK_OFFLINE", message: "the desk plugin is stopping" },
       };
     }
+    // One action object per call: the per-call state below is keyed by it, so
+    // a caller that reuses an action object never hands one call's scope,
+    // signal or admission to another (BOFF-18393).
+    const call: DeskActRequest = { ...request, action: { ...request.action } };
     // Taken before any await, so a kill pressed from here on aborts the call.
-    this.callEpochs.set(request.action, this.epoch.signal);
+    this.callEpochs.set(call.action, this.epoch.signal);
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
-    if (options.signal) this.callerSignals.set(request.action, options.signal);
-    if (options.appScope) this.appScopes.set(request.action, options.appScope);
-    if (options.admit) this.admissions.set(request.action, options.admit);
-    const guarded = await this.guardFor(pluginName).act(request);
-    const inScope = this.withinScope(guarded, options.appScope);
+    if (options.signal) this.callerSignals.set(call.action, options.signal);
+    if (options.appScope) this.appScopes.set(call.action, options.appScope);
+    if (options.admit) this.admissions.set(call.action, options.admit);
+    const guarded = await this.guardFor(pluginName).act(call);
+    const inScope = this.withinScope(guarded, call.action, options.appScope);
     const result = inScope ?? SCOPE_CHANGED;
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.
@@ -662,12 +677,13 @@ export class DeskManager {
    */
   private withinScope(
     result: DeskActResult,
+    action: DeskAction,
     appScope: DeskAppScope | undefined,
   ): DeskActResult | null {
     const tagged = result as DeskActResult & { [SCOPE_TAG]?: string };
     const made = tagged[SCOPE_TAG];
     if (made === undefined) return result;
-    if (made !== scopeSignature(appScope)) return null;
+    if (made !== scopeSignature(action, appScope)) return null;
     const plain: DeskActResult & { [SCOPE_TAG]?: string } = { ...tagged };
     delete plain[SCOPE_TAG];
     return plain;
