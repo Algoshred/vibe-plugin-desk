@@ -607,8 +607,9 @@ export class DeskManager {
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
     const signature = scopeSignature(action, appScope);
     return Promise.race([
-      backend
-        .act(action, scoped)
+      // Through a promise, so a provider that throws synchronously is caught too.
+      Promise.resolve()
+        .then(() => backend.act(action, scoped))
         .then(version2Result)
         // A provider that throws is answered here, as the guard would answer it,
         // so the stored failure (and its diagnostic text) carries the tag too.

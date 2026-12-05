@@ -340,7 +340,10 @@ describe("DeskManager safety", () => {
 
     // A provider that throws leaves a stored failure bound to its scope as well.
     const thrower = fakeBackend("x11", {
-      act: () => Promise.reject(new Error("window list for firefox failed")),
+      // Throws before returning a promise, the harder case.
+      act: () => {
+        throw new Error("window list for firefox failed");
+      },
     });
     const tdir = tempDir();
     dirs.push(tdir);
