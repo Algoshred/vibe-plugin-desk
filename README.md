@@ -61,9 +61,10 @@ A FluidGrids workflow passes the same checks as a Steward (P2-04c, desk contract
 
 - **Approving.** `vibe desk status` lists waiting requests with a ready command. `--request <digest>` is required, so the approval is for the version that was shown. A request without apps needs `--apps`, or the workflow can act in no desktop app.
 - **Only on the machine.** Approving and withdrawing work through the CLI, or through `POST /consent/subject/:kind/:ref/approve` and `/revoke` under the same local-only rule as `POST /settings`. Enrolling a robot works through the CLI only. The bridge can do none of these (threat review DR17).
+- **Robot apps.** On a robot enrolled with `--apps`, a workflow may use the apps that are on both lists, compared as written. Enrol with the same names the workflows use (`Microsoft Excel`, not its platform id). Enrolling and leaving are audited as `desk.robot.changed`.
 - **Shell and files.** `shell` and `write_file` are refused with `SHELL_NOT_ALLOWED` unless the person said `--allow-shell` (DR5b).
-- **In control.** One holder is in control at a time, Steward or FluidGrids. A workflow that finds someone else in control gets `DESK_UNAVAILABLE`. Its session pauses on the person's input by default. The indicator state and `desk.session` events carry `holderKind: "workflow"`, with `stewardId` set to the subject (`workflow:<key>`) and `stewardName` to the whole label (`FluidGrids workflow <name>`). Steward events and state have no new fields.
-- **Kill switch.** It withdraws FluidGrids approvals too. A robot enrolment stays: nothing runs until the person releases the switch on the machine, and `vibe desk resume` then says that the machine is still a robot.
+- **In control.** One holder is in control at a time, Steward or FluidGrids. A workflow that finds someone else in control gets `DESK_UNAVAILABLE`. A FluidGrids session gives way to another workflow, or another version, that comes with a newer lease (a higher fencing token) on the same desk; it then ends with reason `superseded`. It never gives way to a Steward, nor a Steward to it. Its session pauses on the person's input by default. The indicator state and `desk.session` events carry `holderKind: "workflow"`, with `stewardId` set to the subject (`workflow:<key>`) and `stewardName` to the whole label (`FluidGrids workflow <name>`). Steward events and state have no new fields.
+- **Kill switch.** It withdraws FluidGrids approvals too. A robot enrolment stays: nothing runs until the person releases the switch on the machine, and `vibe desk resume` then says that the machine is still a robot. On a robot, `POST /resume` is refused from anywhere but the machine.
 
 ```bash
 vibe desk consent approve-subject workflow:<key> --request <digest> [--apps "Excel,SAP"] [--allow-shell]
@@ -108,7 +109,7 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 | `POST /consent/:stewardId/revoke`          | Withdraw an approval                                                                                   |
 | `POST /consent/subject/:kind/:ref/approve` | Approve a waiting FluidGrids subject, from this machine only (`{ "request", "apps"?, "allowShell"? }`) |
 | `POST /consent/subject/:kind/:ref/revoke`  | Withdraw it, from this machine only                                                                    |
-| `POST /kill` / `POST /resume`              | Press or release the kill switch                                                                       |
+| `POST /kill` / `POST /resume`              | Press or release the kill switch (release: from this machine only on a workspace robot)                |
 | `GET /settings`                            | The person's local settings (`pauseOnInput`)                                                           |
 | `POST /settings`                           | Change them, from this machine only (below)                                                            |
 | `GET /stream` (WebSocket)                  | Live view and takeover of a desk, served by the agent (below)                                          |

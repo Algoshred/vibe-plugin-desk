@@ -29,6 +29,9 @@
  *   POST /consent/subject/:kind/:ref/approve   { request, apps?, allowShell? }
  *   POST /consent/subject/:kind/:ref/revoke
  *
+ * On a workspace robot (`vibe desk robot on`), `POST /resume` is local-only
+ * too.
+ *
  * The command channel never reaches these routes: it calls the
  * `desk` / `remote` service, which cannot approve anything or change a
  * setting.
@@ -379,8 +382,20 @@ export function createDeskRoutes(
       return { ok: true };
     })
 
-    .post("/resume", ({ set }) => {
+    .post("/resume", ({ set, request, server }) => {
       if (!safety) return fail(set, 503, "desk safety is not ready");
+      // Stewards need a new approval after a kill, but a workspace robot's
+      // workflows would run again at once: only the person here may say so.
+      if (
+        safety.store.read().robot &&
+        !isLocalRequest(request.headers, peerOf(request, server))
+      ) {
+        return fail(
+          set,
+          403,
+          "this machine is a workspace robot: run 'vibe desk resume' on it",
+        );
+      }
       safety.resume();
       return { ok: true };
     })

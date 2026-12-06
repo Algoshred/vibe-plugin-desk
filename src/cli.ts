@@ -434,6 +434,11 @@ export function registerDeskCommands(
             ? `Withdrew the approval of ${kind}:${ref}.`
             : `${kind}:${ref} was neither approved nor waiting.`,
         );
+        if (kind === "workflow" && store.read().robot) {
+          io.out(
+            "This machine is a workspace robot, so the workflow may still run here without an approval. Stop that with 'vibe desk robot off', or stop everything with 'vibe desk kill'.",
+          );
+        }
       })(),
     );
 }

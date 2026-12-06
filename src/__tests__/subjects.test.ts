@@ -259,6 +259,7 @@ describe("the consent file", () => {
           "workflow:no-version": { ...entry, subjectVersion: undefined },
           "workflow:half-grant": { ...entry, grantId: "g" },
           "workflow:bad-grant": { ...entry, grantId: 1, grantVersion: 2 },
+          "workflow:null-grant": { ...entry, grantId: null },
           "workflow:no-revision": { ...entry, revision: "" },
           "workflow:no-apps": { ...entry, apps: "all" },
           "workflow:not-an-object": 1,
@@ -484,9 +485,10 @@ describe("a workspace robot", () => {
     t.front.app = { name: "SAP" };
     const asked = { ...WORKFLOW, apps: [] };
     expect(await t.asSubject(asked)).toMatchObject({ ok: true });
-    expect(await t.asSubject({ ...asked, subjectVersion: "9" })).toMatchObject({
-      ok: true,
-    });
+    expect(
+      await t.asSubject({ ...asked, subjectVersion: "9" }, SHOT, "2"),
+    ).toMatchObject({ ok: true });
+    asked.subjectVersion = "9";
     expect(t.scopes).toEqual([undefined, undefined]);
     expect(code(await t.asSubject(asked, SHELL))).toBe("SHELL_NOT_ALLOWED");
     expect(
@@ -518,6 +520,98 @@ describe("a workspace robot", () => {
     expect(code(await t.send({ steward: STEWARD }))).toBe("LOCAL_CONSENT_OFF");
     t.config[DESK_CONFIG.remoteControl] = "off";
     expect(code(await t.asSubject(WORKFLOW))).toBe("LOCAL_CONSENT_OFF");
+  });
+
+  it("hands over to a workflow or version with a newer lease", async () => {
+    const started = Promise.withResolvers<void>();
+    let hang = true;
+    const t = await setup({
+      act: (signal) =>
+        hang
+          ? new Promise((resolve) => {
+              started.resolve();
+              signal.addEventListener("abort", () => resolve({ ok: false }));
+            })
+          : Promise.resolve({ ok: true }),
+    });
+    t.store.enrolRobot("finance", null);
+    const first = t.asSubject(WORKFLOW, SHOT, "5");
+    await started.promise;
+    hang = false;
+    const payroll = { ...WORKFLOW, subjectRef: "payroll" };
+    // The same lease, or an older one, is someone else's.
+    expect(code(await t.asSubject(payroll, SHOT, "5"))).toBe(
+      "DESK_UNAVAILABLE",
+    );
+    expect(t.safety.current()?.stewardId).toBe(KEY);
+    expect(await t.asSubject(payroll, SHOT, "6")).toMatchObject({ ok: true });
+    expect(code(await first)).toBe("LEASE_PREEMPTED");
+    const next = { ...payroll, subjectVersion: "4" };
+    expect(await t.asSubject(next, SHOT, "7")).toMatchObject({ ok: true });
+    expect(
+      t.published.map((p) => [
+        p["event"],
+        p["subjectRef"],
+        p["subjectVersion"],
+        p["reason"],
+      ]),
+    ).toEqual([
+      ["started", "invoices", "3", undefined],
+      ["ended", "invoices", "3", "superseded"],
+      ["started", "payroll", "3", undefined],
+      ["ended", "payroll", "3", "superseded"],
+      ["started", "payroll", "4", undefined],
+    ]);
+    // A newer lease never moves a Steward in or out this way.
+    t.store.recordPending(STEWARD);
+    t.safety.approve("stw-1");
+    expect(code(await t.send({ steward: STEWARD }, SHOT, "9"))).toBe(
+      "LOCAL_CONSENT_OFF",
+    );
+  });
+
+  it("stops the session of a kill and resume the daemon never saw", async () => {
+    const t = await setup();
+    t.store.enrolRobot("finance", null);
+    await t.asSubject(WORKFLOW);
+    t.store.engageKillSwitch("cli");
+    t.store.releaseKillSwitch();
+    await t.safety.poll();
+    expect(t.published.at(-1)).toMatchObject({ event: "ended" });
+    expect(t.store.read().robot?.pool).toBe("finance");
+  });
+
+  it("audits enrolling and leaving", async () => {
+    const t = await setup();
+    const changes = () =>
+      t.audit
+        .filter((a) => a.event === "desk.robot.changed")
+        .map((a) => a.payload);
+    await t.safety.poll();
+    await Bun.sleep(30);
+    t.store.enrolRobot("finance", ["SAP"], true);
+    await Bun.sleep(80);
+    t.store.engageKillSwitch("cli");
+    t.store.releaseKillSwitch();
+    await Bun.sleep(80);
+    t.store.leaveRobot();
+    await Bun.sleep(80);
+    expect(changes()).toEqual([
+      { on: true, pool: "finance", apps: ["sap"], shell: true, source: "cli" },
+      { on: false, source: "cli" },
+    ]);
+  });
+
+  it("answers CONSENT_REQUIRED when consent goes just before the action", async () => {
+    const t = await setup();
+    t.store.enrolRobot("finance", null);
+    const act = t.manager.act.bind(t.manager);
+    t.manager.act = (request, provider, options) => {
+      t.store.leaveRobot();
+      return act(request, provider, options);
+    };
+    expect(code(await t.asSubject(WORKFLOW))).toBe("CONSENT_REQUIRED");
+    expect(t.scopes).toEqual([]);
   });
 
   it("ends the session when the enrolment ends, and survives kill and resume", async () => {
@@ -779,6 +873,18 @@ describe("only the person at the machine decides (DR17)", () => {
     expect(t.store.read().pendingSubjects?.[KEY]).toBeDefined();
   });
 
+  it("lets only the machine itself resume a workspace robot", async () => {
+    const t = await routes();
+    const tunnel = { "cf-ray": "x" };
+    t.safety.kill("test");
+    expect((await t.post("/resume", {}, tunnel)).status).toBe(200);
+    t.store.enrolRobot("finance", null);
+    t.safety.kill("test");
+    expect((await t.post("/resume", {}, tunnel)).status).toBe(403);
+    expect(code(await t.asSubject(WORKFLOW))).toBe("KILL_SWITCH");
+    expect((await t.post("/resume")).status).toBe(200);
+  });
+
   it("offers the bridge nothing that approves, withdraws or enrols", () => {
     const methods = Object.getOwnPropertyNames(DeskRemote.prototype).sort();
     expect(methods).toEqual(["act", "constructor", "fence", "health"]);
@@ -911,6 +1017,9 @@ describe("vibe desk for FluidGrids", () => {
       run("robot", "on", { pool: "p", allApps: true, allowShell: true }).out,
     ).toContain("apps: EVERY APP; shell commands and file writes: ALLOWED");
     expect(run("robot").out).toContain("Workspace robot of pool p");
+    expect(run("consent revoke-subject", KEY).out).toContain(
+      "may still run here",
+    );
     run("kill");
     expect(run("resume").out).toContain("Workspace robot of pool p");
     run("robot", "off");

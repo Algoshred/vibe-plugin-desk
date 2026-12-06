@@ -355,7 +355,7 @@ function parseTerms(kind: SubjectKind, v: Record<string, unknown>) {
       ? { grantId, grantVersion }
       : undefined;
   // A damaged field must not widen an approval to "no grant" or "any version".
-  if (grant === undefined && (grantId ?? grantVersion) !== undefined) {
+  if (!grant && (grantId !== undefined || grantVersion !== undefined)) {
     return null;
   }
   if ((kind === "workflow") !== (version !== undefined)) return null;
@@ -421,10 +421,15 @@ function dropSubject(
   if (Object.keys(entries).length === 0) delete state[map];
 }
 
-/** Withdraw every approval a person gave (the kill switch does this). */
+/**
+ * Withdraw every approval a person gave (the kill switch does this). A robot
+ * enrolment stays, under a new revision: a kill and a release that both land
+ * between two looks of the daemon still end the running session.
+ */
 function withdrawApprovals(state: ConsentState): void {
   state.stewards = {};
   delete state.subjects;
+  if (state.robot) state.robot.revision = randomUUID();
 }
 
 /**

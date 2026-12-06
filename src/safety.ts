@@ -54,13 +54,15 @@
  *
  * FluidGrids subjects (P2-04c, desk contract v3 section 8): a workflow at one
  * version, or FluidGrids automation in general, passes the same checks. It
- * differs from a Steward in four ways:
+ * differs from a Steward in these ways:
  *
  *   - without an approval it is refused CONSENT_REQUIRED; a machine enrolled
  *     as a workspace robot (`vibe desk robot on`) needs none for a workflow;
  *   - `shell` and `write_file` both need the person's `--allow-shell`,
  *     otherwise SHELL_NOT_ALLOWED (threat review DR5b);
- *   - while someone else is in control it is refused DESK_UNAVAILABLE;
+ *   - while someone else is in control it is refused DESK_UNAVAILABLE, but a
+ *     newer lease on the same desk takes over from another FluidGrids session
+ *     (nothing tells the desk that a run finished);
  *   - its session has holder kind `workflow`, so it pauses on the person's
  *     input unless they turned that off.
  *
@@ -168,7 +170,13 @@ const MAX_AUDIT_APP = 256;
 const MAX_AUDIT_COMBO = 64;
 
 export type SessionEndReason =
-  "kill_switch" | "consent_revoked" | "idle" | "stopped" | "preempted";
+  | "kill_switch"
+  | "consent_revoked"
+  | "idle"
+  | "stopped"
+  | "preempted"
+  /** FluidGrids only: another workflow, or version, got a newer lease. */
+  | "superseded";
 
 /**
  * `desk.session` as the server receives it. A Steward session has exactly the
@@ -239,6 +247,14 @@ function holderOf(requester: DeskRequester): DeskHolder {
         : {}),
     },
   };
+}
+
+/** Whether both act for one holder; another workflow version is another one. */
+function sameHolder(a: DeskRequester, b: DeskRequester): boolean {
+  return (
+    holderOf(a).key === holderOf(b).key &&
+    (isSubject(a) ? a.version : null) === (isSubject(b) ? b.version : null)
+  );
 }
 
 /** "Steward Ada", "FluidGrids workflow Invoices" or "FluidGrids automation". */
@@ -382,6 +398,8 @@ export class DeskSafety {
   private readonly preempted = new Map<string, Set<string>>();
   // The pause-on-input settings last seen, to audit changes made by the CLI.
   private lastPause: Record<HolderKind, boolean> | null = null;
+  // The robot enrolment last seen (by its time), to audit `vibe desk robot`.
+  private lastRobot: { enrolledAt: string | null } | null = null;
   private readonly listeners = new Set<(event: DeskSessionEvent) => void>();
   private readonly now: () => number;
 
@@ -473,6 +491,14 @@ export class DeskSafety {
       : null;
   }
 
+  /** Whether the approval a session runs under still holds. */
+  private inForce(session: ActiveSession): boolean {
+    return (
+      this.currentRevision(this.options.store.read(), session) ===
+      session.revision
+    );
+  }
+
   /** One tick of the watcher. Exposed for tests. */
   async poll(): Promise<void> {
     // The kill switch and consent file are read on every tick, even while
@@ -499,6 +525,7 @@ export class DeskSafety {
       this.configKill = configKill;
       this.expireIdle();
       this.auditPauseChanges("cli");
+      this.auditRobotChange();
       this.syncInputWatch();
     } catch (err) {
       this.options.logger?.warn(
@@ -753,8 +780,7 @@ export class DeskSafety {
       const session = this.session;
       if (
         session?.holder.key === subjectKey(kind, ref) &&
-        this.currentRevision(this.options.store.read(), session) !==
-          session.revision
+        !this.inForce(session)
       ) {
         this.endSession("consent_revoked");
       }
@@ -769,12 +795,38 @@ export class DeskSafety {
     }
   }
 
+  /** Audit `vibe desk robot on|off`, which the CLI writes to the file. */
+  private auditRobotChange(): void {
+    const { robot } = this.options.store.read();
+    const enrolledAt = robot?.enrolledAt ?? null;
+    const before = this.lastRobot;
+    this.lastRobot = { enrolledAt };
+    if (!before || before.enrolledAt === enrolledAt) return;
+    this.host?.audit?.emit("desk.robot.changed", {
+      on: robot !== undefined,
+      ...(robot
+        ? {
+            pool: robot.pool,
+            apps: robot.apps ?? "all",
+            shell: robot.shell === true,
+          }
+        : {}),
+      source: "cli",
+    });
+  }
+
   private startOrTouch(
     requester: DeskRequester,
     approved: { name: string; revision: string },
     lease: { deskId: string; provider: string; fencingToken: bigint },
   ): ActiveSession {
     this.expireIdle();
+    // Only a FluidGrids session yields to another holder (busyRefusal).
+    if (this.session && !sameHolder(this.session.requester, requester)) {
+      this.endSession(
+        this.inForce(this.session) ? "superseded" : "consent_revoked",
+      );
+    }
     // A new approval (revoked and approved again between polls) starts a
     // new session, with the name and permissions the person approved now.
     if (this.session && this.session.revision !== approved.revision) {
@@ -943,10 +995,18 @@ export class DeskSafety {
   }
 
   /** The refusal while another holder is in control; null when none is. */
-  private busyRefusal(requester: DeskRequester): Refusal | null {
+  private busyRefusal(
+    requester: DeskRequester,
+    lease: { deskId: string; fencingToken: bigint } | undefined,
+  ): Refusal | null {
     this.expireIdle();
     const session = this.session;
-    if (!session || session.holder.key === holderOf(requester).key) return null;
+    if (!session || sameHolder(session.requester, requester)) return null;
+    if (isSubject(session.requester) && isSubject(requester)) {
+      const held = lease && session.leases.get(lease.deskId);
+      const newer = held && lease.fencingToken > held.fencingToken;
+      if (newer || !this.inForce(session)) return null;
+    }
     const other =
       session.holder.kind === "workflow"
         ? session.stewardName
@@ -999,6 +1059,7 @@ export class DeskSafety {
     provider: string | undefined,
     action: DeskAction,
     signal: AbortSignal,
+    lease?: { deskId: string; fencingToken: bigint },
   ): Promise<
     | {
         ok: true;
@@ -1054,7 +1115,7 @@ export class DeskSafety {
     }
     const { permit } = consent;
 
-    const busy = this.busyRefusal(requester);
+    const busy = this.busyRefusal(requester, lease);
     if (busy) return busy;
 
     let name: string;
@@ -1291,11 +1352,14 @@ export class DeskSafety {
     signal: AbortSignal,
   ): Promise<DeskRemoteResult> {
     const holder = holderOf(requester);
+    const token = BigInt(request.fencingToken);
+    const lease = { deskId: request.deskId, fencingToken: token };
     const verdict = await this.authorize(
       requester,
       provider,
       request.action,
       signal,
+      lease,
     );
     if (!verdict.ok) return refusal(verdict.code, verdict.message);
     // A lease that was fenced out (the person took control, a takeover, a
@@ -1303,7 +1367,6 @@ export class DeskSafety {
     // guard would refuse the action anyway.
     // The checks below and startOrTouch run without an await in between, so
     // the person's input cannot land between the check and the session.
-    const token = BigInt(request.fencingToken);
     if (this.preempted.get(holder.key)?.has(String(token))) {
       return refusal(
         "LEASE_PREEMPTED",
@@ -1338,17 +1401,14 @@ export class DeskSafety {
         `the person at this machine changed or withdrew the approval of ${labelOf(requester)}; try again`,
       );
     }
-    const busy = this.busyRefusal(requester);
+    const busy = this.busyRefusal(requester, lease);
     if (busy) return refusal(busy.code, busy.message);
     const stop = this.startOrTouch(
       requester,
       { name: verdict.approvedName, revision: verdict.revision },
-      {
-        deskId: request.deskId,
-        provider: verdict.provider,
-        fencingToken: token,
-      },
+      { ...lease, provider: verdict.provider },
     ).stop.signal;
+    let consentLost = false;
     const result = await this.options.manager.act(request, verdict.provider, {
       signal: AbortSignal.any([signal, stop]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
@@ -1356,13 +1416,17 @@ export class DeskSafety {
       // the provider runs, the approval must still be the one that allowed it.
       admit: () => {
         const now = this.permitOf(requester);
-        return now.ok && now.permit.revision === verdict.revision
+        consentLost = !now.ok || now.permit.revision !== verdict.revision;
+        return !consentLost
           ? null
           : `the person at this machine changed or withdrew the approval of ${labelOf(requester, verdict.approvedName)}; try again`;
       },
     });
     if (stop.aborted && !result.ok) {
       return sessionEndedRefusal(stop.reason, holder);
+    }
+    if (consentLost && isSubject(requester) && result.error) {
+      return refusal("CONSENT_REQUIRED", result.error.message);
     }
     if (result.error?.code === "KILL_SWITCH") this.endSession("kill_switch");
     const refused =
@@ -1406,6 +1470,8 @@ function sessionEndedRefusal(
       );
     case "kill_switch":
       return refusal("KILL_SWITCH", "the kill switch is engaged");
+    case "superseded":
+      return refusal("LEASE_PREEMPTED", "a newer lease took over this desk");
     case "stopped":
       return refusal("DESK_OFFLINE", "the desk plugin is stopping");
     default:
