@@ -1,6 +1,6 @@
 # @vibecontrols/vibe-plugin-desk
 
-The desk meta plugin for [VibeControls](https://vibecontrols.com). It lets a BotManor Steward use a desk (a browser or a desktop) through the VibeControls agent, and keeps the person who owns the machine in control.
+The desk meta plugin for [VibeControls](https://vibecontrols.com). It lets a BotManor Steward or a FluidGrids workflow use a desk (a browser or a desktop) through the VibeControls agent, and keeps the person who owns the machine in control.
 
 The meta does not drive a screen itself. Desk providers do the work, and the meta routes each action to one of them:
 
@@ -47,7 +47,34 @@ When BotManor drives this machine over the agent bridge (`desk.act`, `desk.fence
 - **System shortcuts.** Some key combinations never reach the app in front: the operating system or the window manager handles them first, and one of them can open or switch to an app outside the allow list. On a desktop desk the meta refuses a `key` action that contains one, with `LOCAL_CONSENT_OFF`, and audits it as `desk.key.refused` (`combo` names the combination). On Linux (X11) and Windows that is every combination with the Super, Win, Meta or Hyper key, Ctrl+Alt with any other key, the switchers (Alt+Tab, Alt+Esc, Ctrl+Esc, Ctrl+Shift+Esc) and, on Linux, Alt+F1 to Alt+F3. On macOS, where Cmd is the ordinary app modifier, it is the system chords: Cmd+Space and Ctrl+Space, Cmd+Tab, Cmd+Option+Esc, Cmd+Shift+3 to 6, Ctrl+Cmd+Q, Cmd+Shift+Q, Cmd+Option+D, Ctrl+arrow keys, Ctrl+F1 to F8, F3, F4, F11 and Cmd+F5. On every desktop it is also Print Screen and the launcher, browser, media and power keys (`XF86*`, `LaunchApp1`, `BrowserHome`, Fn/Globe). The list is `systemShortcut` in `src/shortcuts.ts`. Residual risk: shortcuts that the person binds themselves (a custom window-manager binding, a third-party launcher, a Windows shortcut-key hotkey on Ctrl+Shift) cannot be listed. The meta checks the app in front again before the next action, so such a shortcut reaches at most its own side effect. Closing or hiding the approved app (Alt+F4, Cmd+Q, Cmd+H) is app-local and allowed; the app that comes to the front next is checked like any other. On Windows, a single character that the keyboard layout types with AltGr is sent as Ctrl+Alt plus that key, so a hotkey another program registered on such a chord can still fire; the meta cannot see that from the key name, and the Windows provider's own check is tracked in BOFF-18648. On macOS the `keys` array is one chord (`["cmd", "space"]`), and the meta checks it that way too.
 - **Steward in control.** The first accepted action starts a session. Providers that implement `showIndicator` draw it on screen, `vibe desk status` and `GET /api/desk/session` show it, and the server gets a `desk.session` `started` event. Only one Steward is in control at a time. The session ends after 5 minutes without an action, when consent is withdrawn, or when the kill switch is pressed, and the server gets `desk.session` `ended` with the reason. Ending the session also aborts the Steward's actions still running.
 - **Kill switch.** `vibe desk kill` (or `POST /api/desk/kill`) aborts every action in flight at once and refuses all new ones. It also withdraws every approval, so after `vibe desk resume` each Steward needs a new approval. The switch takes hold in memory before the consent file is written, so it holds even when the disk is full; the daemon keeps retrying the write. An action that was on its way to the provider when the switch was pressed is stopped too, even if the switch was released again in between. The daemon checks for a kill switch pressed from another process every 100 ms (nominal), and that check never waits for the slower agent config read of the same tick. A provider with its own stop control (the macOS menu bar item and hotkey) presses it through the `desk`/`kill` service, which can press the switch but never release it.
-- **Pause on your input** (S-16567). While a session is active and the person's setting for its holder kind is on, the meta listens to the providers' `onUserInput` hook. The person's own mouse or keyboard input (never injected input) then aborts the session's own actions in flight (answered `LEASE_PREEMPTED`; live-view streams and other callers are not touched), raises the fence of every desk the session acted on above its lease token and remembers the lease token (the last 32 per Steward), so that lease is refused `LEASE_PREEMPTED` on any desk, and ends the session with `desk.session` `ended`, reason `preempted`, which BotManor reads as "the person took control" (it pauses the run until the owner hands it back, with a new lease). Consent and the kill switch are not touched. Defaults: on for FluidGrids (workflow) sessions, off for Steward sessions until a Stewards owner agrees to change that (plan gate HG-7b). Only Steward sessions exist until the FluidGrids desk run lands. The setting is changed only on the machine: `vibe desk pause-on-input`, or `POST /api/desk/settings` from a loopback peer without proxy, tunnel or browser headers. The bridge cannot change it; `GET /api/desk/health` and `desk.health` report it read-only. Every change is audited as `desk.settings.changed` (`source` `api`, or `cli` for a change the CLI wrote, noticed within 100 ms). Under a non-default agent profile the plugin's routes run without the server's peer address, so `POST /api/profiles/<profile>/desk/settings` always answers `403`; use the CLI there.
+- **Pause on your input** (S-16567). While a session is active and the person's setting for its holder kind is on, the meta listens to the providers' `onUserInput` hook. The person's own mouse or keyboard input (never injected input) then aborts the session's own actions in flight (answered `LEASE_PREEMPTED`; live-view streams and other callers are not touched), raises the fence of every desk the session acted on above its lease token and remembers the lease token (the last 32 per Steward), so that lease is refused `LEASE_PREEMPTED` on any desk, and ends the session with `desk.session` `ended`, reason `preempted`, which BotManor reads as "the person took control" (it pauses the run until the owner hands it back, with a new lease). Consent and the kill switch are not touched. Defaults: on for FluidGrids (workflow) sessions, off for Steward sessions until a Stewards owner agrees to change that (plan gate HG-7b). The setting is changed only on the machine: `vibe desk pause-on-input`, or `POST /api/desk/settings` from a loopback peer without proxy, tunnel or browser headers. The bridge cannot change it; `GET /api/desk/health` and `desk.health` report it read-only. Every change is audited as `desk.settings.changed` (`source` `api`, or `cli` for a change the CLI wrote, noticed within 100 ms). Under a non-default agent profile the plugin's routes run without the server's peer address, so `POST /api/profiles/<profile>/desk/settings` always answers `403`; use the CLI there.
+
+### FluidGrids workflows
+
+A FluidGrids workflow passes the same checks as a Steward (P2-04c, desk contract v3 section 8). The request names a consent subject instead of a Steward:
+
+| Subject                                | What the person approves                                                                                                                                     |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `workflow:<workflow key>`              | One workflow at one version. A new version, or a changed automation grant, is refused with `CONSENT_REQUIRED` and waits for a new approval                   |
+| `fluidgrids_automation:<workspace id>` | FluidGrids automation of that workspace in general, under one automation grant (id and version)                                                              |
+| any workflow, on a workspace robot     | Nothing per workflow. The person enrolled the machine with `vibe desk robot on`. A workflow that comes with an automation grant still needs its own approval |
+
+- **Approving.** `vibe desk status` lists waiting requests with a ready command. `--request <digest>` is required, so the approval is for the version that was shown. A request without apps needs `--apps`, or the workflow can act in no desktop app.
+- **Only on the machine.** Approving and withdrawing work through the CLI, or through `POST /consent/subject/:kind/:ref/approve` and `/revoke` under the same local-only rule as `POST /settings`. Enrolling a robot works through the CLI only. The bridge can do none of these (threat review DR17).
+- **Shell and files.** `shell` and `write_file` are refused with `SHELL_NOT_ALLOWED` unless the person said `--allow-shell` (DR5b).
+- **In control.** One holder is in control at a time, Steward or FluidGrids. A workflow that finds someone else in control gets `DESK_UNAVAILABLE`. Its session pauses on the person's input by default. The indicator state and `desk.session` events carry `holderKind: "workflow"`, with `stewardId` set to the subject (`workflow:<key>`) and `stewardName` to the whole label (`FluidGrids workflow <name>`). Steward events and state have no new fields.
+- **Kill switch.** It withdraws FluidGrids approvals too. A robot enrolment stays: nothing runs until the person releases the switch on the machine, and `vibe desk resume` then says that the machine is still a robot.
+
+```bash
+vibe desk consent approve-subject workflow:<key> --request <digest> [--apps "Excel,SAP"] [--allow-shell]
+vibe desk consent revoke-subject workflow:<key>
+vibe desk robot on --pool <pool key> --apps "Excel,SAP"   # or --all-apps; add --allow-shell for shell and file writes
+vibe desk robot off
+```
+
+The approvals, waiting requests and enrolment are kept in the same file, under `subjects`, `pendingSubjects` and `robot`. A file that only Stewards use has none of these keys and keeps its exact form. An older desk plugin ignores them and drops them on its next write, so after a downgrade every workflow must be approved again.
+
+### Commands and storage
 
 The person manages this from the machine:
 
@@ -63,26 +90,28 @@ vibe desk pause-on-input on --for steward          # on or off; --for steward, w
 
 Decisions, and the pause-on-input choices, are kept in `desk-consent.json` (mode 0600) in the profile data directory. A damaged file reads as "kill switch engaged, nothing approved". The daemon and the CLI serialise their writes with a lock file next to it (`desk-consent.json.lock`), so a request recorded by the daemon never writes over a kill switch or a revoke from the CLI. A lock older than 10 seconds is from a writer that died and is taken over (only one writer breaks it, under a second lock file). The CLI waits up to 2 seconds for the lock; the daemon waits at most 50 ms so its event loop keeps running, and records a waiting request on its next try. A writer that cannot get the lock says so and changes nothing. The lock holds a random token, and a writer that lost it to a takeover neither writes nor releases it. Residual: a writer that stalls for more than 10 seconds between that last check and its rename could still write over a newer decision; writers hold the lock for milliseconds.
 
-`desk.act` payload over the bridge: the `POST /act` body below plus `"steward": { "id", "name", "grantId", "grantVersion", "apps": [...] }`.
+`desk.act` payload over the bridge: the `POST /act` body below plus `"steward": { "id", "name", "grantId", "grantVersion", "apps": [...] }`. FluidGrids sends `"deskContractVersion": 3` and `"subject": { "subjectKind", "subjectRef", "subjectVersion"?, "displayName", "grantId"?, "grantVersion"?, "apps": [...] }` instead. A subject of kind `steward` is the same as the `steward` block.
 
 ## HTTP API
 
 The agent mounts these routes under `/api/desk`, behind its own authentication:
 
-| Route                              | Purpose                                                         |
-| ---------------------------------- | --------------------------------------------------------------- |
-| `GET /providers`                   | Registered providers, their kind, and the actions each supports |
-| `GET /health`                      | Readiness, remote control, kill switch and pause-on-input state |
-| `POST /act`                        | Run one action                                                  |
-| `POST /fence`                      | Raise a desk's fence after a takeover                           |
-| `GET /session`                     | The Steward in control, or `null`                               |
-| `GET /consent`                     | Approvals, pending requests and kill switch                     |
-| `POST /consent/:stewardId/approve` | Approve a pending request (`{ "apps"?: [...] }`)                |
-| `POST /consent/:stewardId/revoke`  | Withdraw an approval                                            |
-| `POST /kill` / `POST /resume`      | Press or release the kill switch                                |
-| `GET /settings`                    | The person's local settings (`pauseOnInput`)                    |
-| `POST /settings`                   | Change them, from this machine only (below)                     |
-| `GET /stream` (WebSocket)          | Live view and takeover of a desk, served by the agent (below)   |
+| Route                                      | Purpose                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `GET /providers`                           | Registered providers, their kind, and the actions each supports                                        |
+| `GET /health`                              | Readiness, remote control, kill switch and pause-on-input state                                        |
+| `POST /act`                                | Run one action                                                                                         |
+| `POST /fence`                              | Raise a desk's fence after a takeover                                                                  |
+| `GET /session`                             | The Steward in control, or `null`                                                                      |
+| `GET /consent`                             | Approvals, pending requests and kill switch                                                            |
+| `POST /consent/:stewardId/approve`         | Approve a pending request (`{ "apps"?: [...] }`)                                                       |
+| `POST /consent/:stewardId/revoke`          | Withdraw an approval                                                                                   |
+| `POST /consent/subject/:kind/:ref/approve` | Approve a waiting FluidGrids subject, from this machine only (`{ "request", "apps"?, "allowShell"? }`) |
+| `POST /consent/subject/:kind/:ref/revoke`  | Withdraw it, from this machine only                                                                    |
+| `POST /kill` / `POST /resume`              | Press or release the kill switch                                                                       |
+| `GET /settings`                            | The person's local settings (`pauseOnInput`)                                                           |
+| `POST /settings`                           | Change them, from this machine only (below)                                                            |
+| `GET /stream` (WebSocket)                  | Live view and takeover of a desk, served by the agent (below)                                          |
 
 `POST /act` body:
 
@@ -153,7 +182,7 @@ export function createPlugin() {
 }
 ```
 
-A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "Steward in control" indicator. `onUserInput(listener)` returns an unsubscribe function and calls the listener with `{ kind: "pointer" | "keyboard" }` for the person's own input only: never for injected input (its own actions, the live-view takeover, any other program's synthetic input). It may coalesce bursts, starts watching on the first subscription and stops after the last unsubscribe.
+A desktop provider should also implement the optional `DeskSafetyHooks`: `activeApp(signal)` returns the app in front (`{ name, bundleId? }`), so the app allow list can be enforced, and `showIndicator(state)` shows or hides the on-screen "in control" indicator: "Steward <stewardName> is in control", or "<stewardName> is in control" when `state.holderKind` is `"workflow"`. `onUserInput(listener)` returns an unsubscribe function and calls the listener with `{ kind: "pointer" | "keyboard" }` for the person's own input only: never for injected input (its own actions, the live-view takeover, any other program's synthetic input). It may coalesce bursts, starts watching on the first subscription and stops after the last unsubscribe.
 
 It should also set `enforcesAppScope: true` and honour `context.appScope` (`DeskAppScope`, `{ apps }`: the approved names, trimmed and lower-cased) in `act`. An app is in scope when its name or platform id, trimmed and lower-cased, is in `apps`. With a scope, the provider:
 

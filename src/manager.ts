@@ -79,12 +79,19 @@ export interface DeskUserInput {
   kind: "pointer" | "keyboard";
 }
 
-/** What the "Steward in control" indicator shows; null hides it. */
+/**
+ * What the "in control" indicator shows; null hides it. For a Steward,
+ * `holderKind` is absent and the text is "Steward <stewardName> is in
+ * control". For a FluidGrids subject (BOFF-18662), `stewardId` is the subject
+ * key and `stewardName` the whole label ("FluidGrids workflow Invoices"), so
+ * the text is "<stewardName> is in control".
+ */
 export interface DeskIndicatorState {
   stewardId: string;
   stewardName: string;
   /** ISO time the session started. */
   since: string;
+  holderKind?: "workflow";
 }
 
 /**

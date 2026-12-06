@@ -13,6 +13,10 @@
  *     "pauseOnInput": { "steward": false, "workflow": true }
  *   }
  *
+ * FluidGrids subjects (workflows, automation in general, workspace robots)
+ * sit beside these in their own maps, written only when there are any, so a
+ * Steward-only file keeps its exact form (P2-04c, `subjects.ts`).
+ *
  * Consent is tied to the grant: a Steward whose grant id or version changed
  * needs a new approval. Only the person grants consent: through `vibe desk`
  * on the machine, which writes this file, or the agent's own authenticated
@@ -56,6 +60,23 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
+import {
+  checkSubjectConsent,
+  isSubjectId,
+  isSubjectVersion,
+  parseSubjectKey,
+  type PendingSubject,
+  type RobotEnrolment,
+  sameTerms,
+  type SubjectApproval,
+  subjectDigest,
+  subjectKey,
+  type SubjectKind,
+  type SubjectRef,
+  type SubjectVerdict,
+  termsOf,
+} from "./subjects.js";
+
 export const CONSENT_FILE = "desk-consent.json";
 
 export interface StewardRef {
@@ -96,8 +117,7 @@ export interface KillSwitchState {
 
 /**
  * Who holds an automation session on this machine: a BotManor Steward, or a
- * FluidGrids workflow run (robot). Only Steward sessions exist until the
- * FluidGrids desk run lands (P2-04a).
+ * FluidGrids subject (a workflow, or FluidGrids automation in general).
  */
 export type HolderKind = "steward" | "workflow";
 
@@ -126,6 +146,12 @@ export interface ConsentState {
   resumedAt?: string;
   /** Only the kinds the person set; see {@link PAUSE_ON_INPUT_DEFAULTS}. */
   pauseOnInput?: Partial<Record<HolderKind, boolean>>;
+  /** Approved FluidGrids subjects, by `<kind>:<ref>`. Absent when empty. */
+  subjects?: Record<string, SubjectApproval>;
+  /** FluidGrids subjects waiting for the person. Absent when empty. */
+  pendingSubjects?: Record<string, PendingSubject>;
+  /** Set while this machine is enrolled as a workspace robot. */
+  robot?: RobotEnrolment;
 }
 
 export type ConsentVerdict =
@@ -318,6 +344,89 @@ function parsePending(v: unknown): PendingRequest | null {
   };
 }
 
+/** The fields a subject's approval and request share; null when malformed. */
+function parseTerms(kind: SubjectKind, v: Record<string, unknown>) {
+  const apps = parseApps(v["apps"]);
+  const { name, grantId, grantVersion, subjectVersion } = v;
+  if (!isText(name) || !apps) return null;
+  const version = isSubjectVersion(subjectVersion) ? subjectVersion : undefined;
+  const grant =
+    isSubjectId(grantId) && isSubjectId(grantVersion)
+      ? { grantId, grantVersion }
+      : undefined;
+  // A damaged field must not widen an approval to "no grant" or "any version".
+  if (grant === undefined && (grantId ?? grantVersion) !== undefined) {
+    return null;
+  }
+  if ((kind === "workflow") !== (version !== undefined)) return null;
+  if (kind === "fluidgrids_automation" && grant === undefined) return null;
+  return {
+    name,
+    ...grant,
+    ...(version !== undefined ? { subjectVersion: version } : {}),
+    apps,
+  };
+}
+
+/** Parse a subject map; undefined when nothing in it is valid. */
+function parseSubjects<T>(
+  raw: unknown,
+  parse: (
+    terms: NonNullable<ReturnType<typeof parseTerms>>,
+    value: Record<string, unknown>,
+  ) => T | null,
+): Record<string, T> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, T> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const id = parseSubjectKey(key);
+    if (!id || !isRecord(value)) continue;
+    const terms = parseTerms(id.kind, value);
+    const entry = terms && parse(terms, value);
+    if (entry) out[key] = entry;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parseRobot(v: unknown): RobotEnrolment | undefined {
+  if (!isRecord(v)) return undefined;
+  const { pool, enrolledAt, revision } = v;
+  const apps = v["apps"] === undefined ? undefined : parseApps(v["apps"]);
+  if (
+    !isText(pool) ||
+    !isText(enrolledAt) ||
+    !isText(revision) ||
+    apps === null
+  ) {
+    return undefined;
+  }
+  return {
+    pool,
+    ...(apps ? { apps } : {}),
+    ...(v["shell"] === true ? { shell: true as const } : {}),
+    enrolledAt,
+    revision,
+  };
+}
+
+/** Remove one entry, and its map when that was the last one. */
+function dropSubject(
+  state: ConsentState,
+  map: "subjects" | "pendingSubjects",
+  key: string,
+): void {
+  const entries = state[map];
+  if (!entries) return;
+  delete entries[key];
+  if (Object.keys(entries).length === 0) delete state[map];
+}
+
+/** Withdraw every approval a person gave (the kill switch does this). */
+function withdrawApprovals(state: ConsentState): void {
+  state.stewards = {};
+  delete state.subjects;
+}
+
 /**
  * Parse the file. Entries that do not parse are dropped; a file that is not
  * a consent file at all reads as "nothing approved and the kill switch
@@ -375,6 +484,29 @@ export function parseConsentState(text: string): ConsentState {
     }
     if (Object.keys(chosen).length > 0) state.pauseOnInput = chosen;
   }
+  const subjects = parseSubjects<SubjectApproval>(
+    raw["subjects"],
+    (terms, value) =>
+      isText(value["approvedAt"]) && isText(value["revision"])
+        ? {
+            ...terms,
+            approvedAt: value["approvedAt"],
+            revision: value["revision"],
+            ...(value["shell"] === true ? { shell: true as const } : {}),
+          }
+        : null,
+  );
+  if (subjects) state.subjects = subjects;
+  const pendingSubjects = parseSubjects<PendingSubject>(
+    raw["pendingSubjects"],
+    (terms, value) =>
+      isText(value["requestedAt"])
+        ? { ...terms, requestedAt: value["requestedAt"] }
+        : null,
+  );
+  if (pendingSubjects) state.pendingSubjects = pendingSubjects;
+  const robot = parseRobot(raw["robot"]);
+  if (robot) state.robot = robot;
   return state;
 }
 
@@ -639,12 +771,12 @@ export class ConsentStore {
         at: this.now().toISOString(),
         source,
       };
-      state.stewards = {};
+      withdrawApprovals(state);
     });
   }
 
   /**
-   * Release the kill switch. With `withdrawApprovals` (a kill that was held
+   * Release the kill switch. With `withdraw` (a kill that was held
    * only in memory, its file write having failed), every approval is
    * withdrawn in the same write, as the kill itself would have done.
    */
@@ -661,21 +793,156 @@ export class ConsentStore {
         outcome = "on-disk";
       } else if (state.resumedAt !== undefined && state.resumedAt >= at) {
         outcome = "released";
-        state.stewards = {};
+        withdrawApprovals(state);
       } else {
         state.killSwitch = { engaged: true, at, source };
-        state.stewards = {};
+        withdrawApprovals(state);
       }
     });
     return outcome;
   }
 
-  releaseKillSwitch(withdrawApprovals = false): void {
+  releaseKillSwitch(withdraw = false): void {
     this.update((state) => {
       delete state.killSwitch;
       state.resumedAt = this.now().toISOString();
-      if (withdrawApprovals) state.stewards = {};
+      if (withdraw) withdrawApprovals(state);
     });
+  }
+
+  /** May this FluidGrids subject use the machine now? */
+  checkSubject(subject: SubjectRef): SubjectVerdict {
+    const state = this.read();
+    return checkSubjectConsent(
+      subject,
+      own(state.subjects ?? {}, subjectKey(subject.kind, subject.ref)),
+      state.robot,
+    );
+  }
+
+  /** Record that an unapproved subject asked, as {@link recordPending} does. */
+  recordPendingSubject(subject: SubjectRef): boolean {
+    const key = subjectKey(subject.kind, subject.ref);
+    const terms = termsOf(subject, normalizeApps(subject.apps));
+    const current = own(this.read().pendingSubjects ?? {}, key);
+    if (current && sameTerms(current, terms)) return false;
+    this.update((state) => {
+      const all = {
+        ...state.pendingSubjects,
+        [key]: { ...terms, requestedAt: this.now().toISOString() },
+      };
+      // Oldest requests go first, as for Stewards; the two lists have their
+      // own limits, so one product cannot push out the other's requests.
+      state.pendingSubjects = Object.fromEntries(
+        Object.entries(all)
+          .sort(([, a], [, b]) => a.requestedAt.localeCompare(b.requestedAt))
+          .slice(-MAX_PENDING),
+      );
+    });
+    return true;
+  }
+
+  /**
+   * The person approves a subject's pending request. `request` is the digest
+   * they saw ({@link subjectDigest}) and is always needed: an approval is for
+   * the workflow version that was shown, never for one that asked since.
+   */
+  approveSubject(
+    kind: SubjectKind,
+    ref: string,
+    options: {
+      request: string;
+      apps?: readonly string[];
+      allowShell?: boolean;
+    },
+  ): SubjectApproval {
+    const key = subjectKey(kind, ref);
+    const approvals: SubjectApproval[] = [];
+    this.update((state) => {
+      const pending = own(state.pendingSubjects ?? {}, key);
+      if (!pending) {
+        throw new ConsentError(
+          `no pending request from '${printable(key)}'; it must ask first`,
+        );
+      }
+      if (
+        options.request.trim().toLowerCase() !== subjectDigest(key, pending)
+      ) {
+        throw new ConsentError(
+          `the request from '${printable(key)}' changed after you looked at it; run 'vibe desk status' and check it again`,
+          "changed",
+        );
+      }
+      const approval: SubjectApproval = {
+        name: pending.name,
+        ...(pending.grantId !== undefined
+          ? { grantId: pending.grantId, grantVersion: pending.grantVersion }
+          : {}),
+        ...(pending.subjectVersion !== undefined
+          ? { subjectVersion: pending.subjectVersion }
+          : {}),
+        apps: normalizeApps(options.apps ?? pending.apps),
+        approvedAt: this.now().toISOString(),
+        revision: randomUUID(),
+        ...(options.allowShell ? { shell: true as const } : {}),
+      };
+      approvals.push(approval);
+      state.subjects = { ...state.subjects, [key]: approval };
+      dropSubject(state, "pendingSubjects", key);
+    });
+    return approvals[0]!;
+  }
+
+  /** Withdraw a subject's approval (and drop its pending request). */
+  revokeSubject(kind: SubjectKind, ref: string): boolean {
+    const key = subjectKey(kind, ref);
+    const state = this.read();
+    if (
+      own(state.subjects ?? {}, key) === undefined &&
+      own(state.pendingSubjects ?? {}, key) === undefined
+    ) {
+      return false;
+    }
+    this.update((s) => {
+      dropSubject(s, "subjects", key);
+      dropSubject(s, "pendingSubjects", key);
+    });
+    return true;
+  }
+
+  /**
+   * Mark this machine as a workspace robot of `pool`. `apps` null lets
+   * workflows use every app. The kill switch leaves the enrolment in place:
+   * it refuses everything until the person releases it on the machine.
+   */
+  enrolRobot(
+    pool: string,
+    apps: readonly string[] | null,
+    allowShell = false,
+  ): RobotEnrolment {
+    if (!isSubjectId(pool)) {
+      throw new ConsentError("the pool must be a pool key or id");
+    }
+    const robot: RobotEnrolment = {
+      pool,
+      ...(apps ? { apps: normalizeApps(apps) } : {}),
+      ...(allowShell ? { shell: true as const } : {}),
+      enrolledAt: this.now().toISOString(),
+      revision: randomUUID(),
+    };
+    this.update((state) => {
+      state.robot = robot;
+    });
+    return robot;
+  }
+
+  /** End the enrolment; every workflow needs an approval again. */
+  leaveRobot(): boolean {
+    if (!this.read().robot) return false;
+    this.update((state) => {
+      delete state.robot;
+    });
+    return true;
   }
 
   /** Whether the person's input pauses a session, per holder kind. */
