@@ -243,9 +243,24 @@ export {
   type StewardRef,
 } from "./consent.js";
 export { isLocalRequest } from "./routes.js";
-export { DeskRemote, DeskRemoteError, parseSteward } from "./remote.js";
+export {
+  DeskRemote,
+  DeskRemoteError,
+  parseRequester,
+  parseSteward,
+  parseSubject,
+} from "./remote.js";
+export type {
+  PendingSubject,
+  RobotEnrolment,
+  SubjectApproval,
+  SubjectKind,
+  SubjectRef,
+} from "./subjects.js";
 export {
   DESK_SESSION_TOPIC,
+  type DeskRemoteResult,
+  type DeskRequester,
   DeskSafety,
   type DeskSessionEvent,
   frontAppOnly,

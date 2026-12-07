@@ -24,7 +24,15 @@
  *   GET  /settings                      the person's local settings
  *   POST /settings                      change them  { pauseOnInput: { steward?, workflow? } }
  *
- * The BotManor command channel never reaches these routes: it calls the
+ * FluidGrids subjects (P2-04c), from this machine only (see `/settings`):
+ *
+ *   POST /consent/subject/:kind/:ref/approve   { request, apps?, allowShell? }
+ *   POST /consent/subject/:kind/:ref/revoke
+ *
+ * On a workspace robot (`vibe desk robot on`), `POST /resume` is local-only
+ * too.
+ *
+ * The command channel never reaches these routes: it calls the
  * `desk` / `remote` service, which cannot approve anything or change a
  * setting.
  *
@@ -43,10 +51,7 @@
  * JSON has no bytes or bigints: `fencingToken` is a decimal string, and a
  * screenshot comes back as `screenshotPngBase64`.
  */
-import type {
-  DeskActRequest,
-  DeskActResult,
-} from "@vibecontrols/plugin-sdk/desk";
+import type { DeskActRequest } from "@vibecontrols/plugin-sdk/desk";
 import { Elysia } from "elysia";
 
 import { DESK_LIMITS, type ParseResult, parseDeskAction } from "./actions.js";
@@ -57,7 +62,8 @@ import {
   requestDigest,
 } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
-import type { DeskSafety } from "./safety.js";
+import type { DeskRemoteResult, DeskSafety } from "./safety.js";
+import { isSubjectId, isSubjectKind, subjectDigest } from "./subjects.js";
 
 type Body = Record<string, unknown>;
 
@@ -112,6 +118,9 @@ const defaultPeerOf = (request: Request, server: PeerServer | null) =>
 
 const isBody = (value: unknown): value is Body =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const SUBJECT_LOCAL_ONLY =
+  "FluidGrids consent can only be changed on this machine: run 'vibe desk status'";
 
 const MAX_ID = 256;
 const ID = /^[A-Za-z0-9._:-]+$/;
@@ -182,7 +191,7 @@ export function parseActBody(
 }
 
 /** The JSON form of a result: bytes become base64. */
-export function toWire(result: DeskActResult): Record<string, unknown> {
+export function toWire(result: DeskRemoteResult): Record<string, unknown> {
   const { screenshotPng, ...rest } = result;
   return screenshotPng
     ? {
@@ -211,6 +220,13 @@ export function createDeskRoutes(
       return fail(set, err.code === "NO_PROVIDER" ? 404 : 503, err.message);
     }
     return fail(set, 500, "desk request failed");
+  };
+
+  const consentFailure = (set: { status?: number | string }, err: unknown) => {
+    if (!(err instanceof ConsentError)) throw err;
+    const status =
+      err.kind === "changed" ? 409 : err.kind === "busy" ? 503 : 404;
+    return fail(set, status, err.message);
   };
 
   return new Elysia()
@@ -247,7 +263,20 @@ export function createDeskRoutes(
           { ...p, request: requestDigest(id, p) },
         ]),
       );
-      return { ...state, pending };
+      return {
+        ...state,
+        pending,
+        ...(state.pendingSubjects
+          ? {
+              pendingSubjects: Object.fromEntries(
+                Object.entries(state.pendingSubjects).map(([key, p]) => [
+                  key,
+                  { ...p, request: subjectDigest(key, p) },
+                ]),
+              ),
+            }
+          : {}),
+      };
     })
 
     .post("/consent/:stewardId/approve", ({ params, body, set }) => {
@@ -275,12 +304,7 @@ export function createDeskRoutes(
           }),
         };
       } catch (err) {
-        if (err instanceof ConsentError) {
-          const status =
-            err.kind === "changed" ? 409 : err.kind === "busy" ? 503 : 404;
-          return fail(set, status, err.message);
-        }
-        throw err;
+        return consentFailure(set, err);
       }
     })
 
@@ -294,14 +318,84 @@ export function createDeskRoutes(
       }
     })
 
+    .post(
+      "/consent/subject/:kind/:ref/approve",
+      ({ params, body, set, request, server }) => {
+        if (!safety) return fail(set, 503, "desk safety is not ready");
+        if (!isLocalRequest(request.headers, peerOf(request, server))) {
+          return fail(set, 403, SUBJECT_LOCAL_ONLY);
+        }
+        const { kind, ref } = params;
+        if (!isSubjectKind(kind) || !isSubjectId(ref)) {
+          return fail(set, 400, "unknown consent subject");
+        }
+        const input = isBody(body) ? body : {};
+        const { request: digest, apps, allowShell } = input;
+        if (typeof digest !== "string") {
+          return fail(set, 400, "request must be the request digest");
+        }
+        if (
+          apps !== undefined &&
+          (!Array.isArray(apps) || !apps.every((a) => typeof a === "string"))
+        ) {
+          return fail(set, 400, "apps must be a list of app names");
+        }
+        if (allowShell !== undefined && typeof allowShell !== "boolean") {
+          return fail(set, 400, "allowShell must be true or false");
+        }
+        try {
+          return {
+            approval: safety.approveSubject(kind, ref, {
+              request: digest,
+              ...(apps ? { apps } : {}),
+              allowShell: allowShell === true,
+            }),
+          };
+        } catch (err) {
+          return consentFailure(set, err);
+        }
+      },
+    )
+
+    .post(
+      "/consent/subject/:kind/:ref/revoke",
+      ({ params, set, request, server }) => {
+        if (!safety) return fail(set, 503, "desk safety is not ready");
+        if (!isLocalRequest(request.headers, peerOf(request, server))) {
+          return fail(set, 403, SUBJECT_LOCAL_ONLY);
+        }
+        const { kind, ref } = params;
+        if (!isSubjectKind(kind) || !isSubjectId(ref)) {
+          return fail(set, 400, "unknown consent subject");
+        }
+        try {
+          return { revoked: safety.revokeSubject(kind, ref) };
+        } catch (err) {
+          return consentFailure(set, err);
+        }
+      },
+    )
+
     .post("/kill", ({ set }) => {
       if (!safety) return fail(set, 503, "desk safety is not ready");
       safety.kill("api");
       return { ok: true };
     })
 
-    .post("/resume", ({ set }) => {
+    .post("/resume", ({ set, request, server }) => {
       if (!safety) return fail(set, 503, "desk safety is not ready");
+      // Stewards need a new approval after a kill, but a workspace robot's
+      // workflows would run again at once: only the person here may say so.
+      if (
+        safety.store.read().robot &&
+        !isLocalRequest(request.headers, peerOf(request, server))
+      ) {
+        return fail(
+          set,
+          403,
+          "this machine is a workspace robot: run 'vibe desk resume' on it",
+        );
+      }
       safety.resume();
       return { ok: true };
     })

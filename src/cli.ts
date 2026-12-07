@@ -9,6 +9,12 @@
  *   vibe desk consent list                   approved Stewards and pending requests
  *   vibe desk consent approve <steward> [--request <digest>] [--apps "Safari,Notes"] [--allow-shell]
  *   vibe desk consent revoke <steward>
+ *   vibe desk consent approve-subject <workflow:key> --request <digest> [--apps …] [--allow-shell]
+ *   vibe desk consent revoke-subject <workflow:key>
+ *                                            the same for FluidGrids (P2-04c)
+ *   vibe desk robot [on|off] [--pool <key>] [--apps "…" | --all-apps] [--allow-shell]
+ *                                            make this machine a workspace robot:
+ *                                            workflows need no approval each
  *   vibe desk kill                           stop every Steward now
  *   vibe desk resume                         release the kill switch
  *   vibe desk pause-on-input [on|off] [--for steward|workflow|all]
@@ -31,6 +37,13 @@ import {
   requestDigest,
 } from "./consent.js";
 import { readSessionState, SAFETY_LIMITS } from "./safety.js";
+import {
+  parseSubjectKey,
+  type PendingSubject,
+  type RobotEnrolment,
+  subjectDigest,
+  subjectLabel,
+} from "./subjects.js";
 
 /** The part of commander's `Command` these commands use. */
 export interface CliCommand {
@@ -77,6 +90,58 @@ function pauseLine(store: ConsentStore): string {
   return `Pause on your input: ${parts.join(", ")}. Change with 'vibe desk pause-on-input on|off --for steward|workflow'.`;
 }
 
+function robotLine(robot: RobotEnrolment): string {
+  return `Workspace robot of pool ${printable(robot.pool)}: FluidGrids workflows may use this machine without an approval each, apps: ${robot.apps ? appsList(robot.apps) : "EVERY APP"}; shell commands and file writes: ${robot.shell ? "ALLOWED" : "not allowed"}. Stop with 'vibe desk robot off'.`;
+}
+
+/** "FluidGrids workflow Invoices (workflow:inv) version 3, grant g@1". */
+function subjectLine(
+  key: string,
+  entry: Omit<PendingSubject, "requestedAt">,
+): string {
+  const kind = parseSubjectKey(key)?.kind ?? "workflow";
+  return [
+    `${printable(subjectLabel(kind, entry.name))} (${shownId(key)})`,
+    ...(entry.subjectVersion ? [`version ${entry.subjectVersion}`] : []),
+    ...(entry.grantId ? [`grant ${entry.grantId}@${entry.grantVersion}`] : []),
+  ].join(", ");
+}
+
+/** FluidGrids lines; none on a machine only Stewards use. */
+function subjectStatusLines(store: ConsentStore): string[] {
+  const { robot, subjects = {}, pendingSubjects = {} } = store.read();
+  const approved = Object.entries(subjects);
+  const pending = Object.entries(pendingSubjects);
+  return [
+    ...(robot ? [robotLine(robot)] : []),
+    ...(approved.length ? ["Approved for FluidGrids:"] : []),
+    ...approved.map(
+      ([key, a]) =>
+        `  ${subjectLine(key, a)}, apps: ${appsList(a.apps)}; shell commands and file writes: ${a.shell ? "ALLOWED" : "not allowed"}`,
+    ),
+    ...(pending.length ? ["FluidGrids, waiting for your approval:"] : []),
+    ...pending.flatMap(([key, p]) => [
+      `  ${subjectLine(key, p)}, asks for apps: ${appsList(p.apps)}`,
+      `    approve: vibe desk consent approve-subject ${key} --request ${subjectDigest(key, p)}${p.apps.length ? "" : ' --apps "<apps it may use>"'}`,
+    ]),
+  ];
+}
+
+const optionsOf = (opts: unknown): Record<string, unknown> =>
+  typeof opts === "object" && opts !== null
+    ? (opts as Record<string, unknown>)
+    : {};
+
+function subjectArgument(value: unknown) {
+  const subject = parseSubjectKey(String(value));
+  if (!subject) {
+    throw new ConsentError(
+      "name the subject as 'vibe desk status' shows it: workflow:<key> or fluidgrids_automation:<workspace id>",
+    );
+  }
+  return subject;
+}
+
 export function deskStatusLines(
   store: ConsentStore,
   sessionFile: string,
@@ -85,7 +150,7 @@ export function deskStatusLines(
   const session = readSessionState(sessionFile);
   const lines = [
     session
-      ? `Steward in control: ${printable(session.stewardName)} (${shownId(session.stewardId)}) since ${printable(session.since)}`
+      ? `${session.holderKind ? "In control" : "Steward in control"}: ${printable(session.stewardName)} (${shownId(session.stewardId)}) since ${printable(session.since)}`
       : "No Steward is in control of this machine.",
     state.killSwitch
       ? `Kill switch: ENGAGED (${printable(state.killSwitch.source)}, ${printable(state.killSwitch.at)}). Run 'vibe desk resume' to release it.`
@@ -115,7 +180,7 @@ export function deskStatusLines(
       );
     }
   }
-  return lines;
+  return [...lines, ...subjectStatusLines(store)];
 }
 
 export function registerDeskCommands(
@@ -163,6 +228,8 @@ export function registerDeskCommands(
       run(() => {
         store.releaseKillSwitch();
         io.out("Kill switch released.");
+        const { robot } = store.read();
+        if (robot) io.out(robotLine(robot));
       }),
     );
 
@@ -197,6 +264,58 @@ export function registerDeskCommands(
           raw === "all" ? HOLDER_KINDS : [raw];
         for (const kind of kinds) store.setPauseOnInput(kind, value === "on");
         io.out(pauseLine(store));
+      })(),
+    );
+
+  desk
+    .command("robot [state]")
+    .description(
+      "Make this machine a workspace robot, so FluidGrids workflows need no approval each (on or off; no state shows it)",
+    )
+    .option("--pool <key>", "The robot pool this machine is enrolled in")
+    .option("--apps <apps>", "Comma-separated apps workflows may use")
+    .option("--all-apps", "Let workflows use every app on this machine")
+    .option(
+      "--allow-shell",
+      "Also let workflows run shell commands and write files in the workspace folder (off by default)",
+    )
+    .action((...args: unknown[]) =>
+      run(() => {
+        const [state, opts] = args;
+        const options = optionsOf(opts);
+        if (state === undefined) {
+          const { robot } = store.read();
+          io.out(
+            robot ? robotLine(robot) : "This machine is not a workspace robot.",
+          );
+          return;
+        }
+        if (state === "off") {
+          store.leaveRobot();
+          io.out(
+            "This machine is not a workspace robot. Every workflow needs your approval.",
+          );
+          return;
+        }
+        if (state !== "on") throw new ConsentError("robot takes on or off");
+        const apps = options["apps"];
+        if (typeof options["pool"] !== "string") {
+          throw new ConsentError("robot on needs --pool <key>");
+        }
+        if ((typeof apps === "string") === (options["allApps"] === true)) {
+          throw new ConsentError(
+            "robot on needs either --apps <apps> or --all-apps",
+          );
+        }
+        io.out(
+          robotLine(
+            store.enrolRobot(
+              options["pool"],
+              typeof apps === "string" ? apps.split(",") : null,
+              options["allowShell"] === true,
+            ),
+          ),
+        );
       })(),
     );
 
@@ -262,6 +381,64 @@ export function registerDeskCommands(
             ? `Withdrew the approval of ${shownId(id)}.`
             : `${shownId(id)} was neither approved nor waiting.`,
         );
+      })(),
+    );
+
+  consent
+    .command("approve-subject <subject>")
+    .description(
+      "Let a FluidGrids workflow version, or FluidGrids automation, that asked use this machine",
+    )
+    .option(
+      "--request <digest>",
+      "The request digest 'vibe desk status' shows (required)",
+    )
+    .option(
+      "--apps <apps>",
+      "Comma-separated apps it may act in (default: the apps it asked for)",
+    )
+    .option(
+      "--allow-shell",
+      "Also let it run shell commands and write files in the workspace folder (off by default)",
+    )
+    .action((...args: unknown[]) =>
+      run(() => {
+        const { kind, ref } = subjectArgument(args[0]);
+        const options = optionsOf(args[1]);
+        if (typeof options["request"] !== "string") {
+          throw new ConsentError(
+            "approve-subject needs --request <digest>; 'vibe desk status' shows it",
+          );
+        }
+        const approval = store.approveSubject(kind, ref, {
+          request: options["request"],
+          ...(typeof options["apps"] === "string"
+            ? { apps: options["apps"].split(",") }
+            : {}),
+          allowShell: options["allowShell"] === true,
+        });
+        io.out(
+          `Approved ${subjectLine(`${kind}:${ref}`, approval)} for apps: ${appsList(approval.apps)}${approval.shell ? ", and shell commands and file writes" : ""}`,
+        );
+      })(),
+    );
+
+  consent
+    .command("revoke-subject <subject>")
+    .description("Withdraw a FluidGrids approval; its session ends at once")
+    .action((...args: unknown[]) =>
+      run(() => {
+        const { kind, ref } = subjectArgument(args[0]);
+        io.out(
+          store.revokeSubject(kind, ref)
+            ? `Withdrew the approval of ${kind}:${ref}.`
+            : `${kind}:${ref} was neither approved nor waiting.`,
+        );
+        if (kind === "workflow" && store.read().robot) {
+          io.out(
+            "This machine is a workspace robot, so the workflow may still run here without an approval. Stop that with 'vibe desk robot off', or stop everything with 'vibe desk kill'.",
+          );
+        }
       })(),
     );
 }

@@ -51,6 +51,22 @@
  * with reason `preempted`, which the server reads as "the person took
  * control". A new lease from the server, after the person hands the machine
  * back, carries a new, higher token and starts a new session.
+ *
+ * FluidGrids subjects (P2-04c, desk contract v3 section 8): a workflow at one
+ * version, or FluidGrids automation in general, passes the same checks. It
+ * differs from a Steward in these ways:
+ *
+ *   - without an approval it is refused CONSENT_REQUIRED; a machine enrolled
+ *     as a workspace robot (`vibe desk robot on`) needs none for a workflow;
+ *   - `shell` and `write_file` both need the person's `--allow-shell`,
+ *     otherwise SHELL_NOT_ALLOWED (threat review DR5b);
+ *   - while someone else is in control it is refused DESK_UNAVAILABLE, but a
+ *     newer lease on the same desk takes over from another FluidGrids session
+ *     (nothing tells the desk that a run finished);
+ *   - its session has holder kind `workflow`, so it pauses on the person's
+ *     input unless they turned that off.
+ *
+ * One holder is in control at a time, Steward or FluidGrids.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
@@ -75,6 +91,13 @@ import {
   type StewardRef,
   printable,
 } from "./consent.js";
+import {
+  subjectKey,
+  subjectLabel,
+  type SubjectApproval,
+  type SubjectKind,
+  type SubjectRef,
+} from "./subjects.js";
 import {
   type DeskAppInfo,
   type DeskAppScope,
@@ -132,12 +155,12 @@ export function frontAppOnly(action: DeskAction): boolean {
   }
 }
 
-/** What a Steward is told when the app in front is not approved. */
-const FRONT_APP_REFUSED =
-  "the app in front is not on this Steward's allow list; focus an approved app first";
-/** What a Steward is told when its target lies in an app it may not use. */
-const TARGET_APP_REFUSED =
-  "the target is in an app that is not on this Steward's allow list";
+/** What a caller is told when the app in front is not approved. */
+const frontAppRefused = (holder: DeskHolder) =>
+  `the app in front is not on this ${holder.noun}'s allow list; focus an approved app first`;
+/** What a caller is told when its target lies in an app it may not use. */
+const targetAppRefused = (holder: DeskHolder) =>
+  `the target is in an app that is not on this ${holder.noun}'s allow list`;
 
 /** `app '<name>' is not on the allow list`, as a provider refuses it. */
 const PROVIDER_REFUSAL = /^app '([\s\S]{1,1024})' is not on the allow list/;
@@ -147,15 +170,112 @@ const MAX_AUDIT_APP = 256;
 const MAX_AUDIT_COMBO = 64;
 
 export type SessionEndReason =
-  "kill_switch" | "consent_revoked" | "idle" | "stopped" | "preempted";
+  | "kill_switch"
+  | "consent_revoked"
+  | "idle"
+  | "stopped"
+  | "preempted"
+  /** FluidGrids only: another workflow, or version, got a newer lease. */
+  | "superseded";
 
+/**
+ * `desk.session` as the server receives it. A Steward session has exactly the
+ * first five fields. A FluidGrids session sets `stewardId` to its subject key
+ * (`workflow:<key>`): BotManor reads an event without a `stewardId` as "every
+ * Steward on this machine", and skips one whose id is not a Steward's.
+ */
 export interface DeskSessionEvent {
   event: "started" | "ended";
   stewardId: string;
   stewardName: string;
   at: string;
   reason?: SessionEndReason;
+  holderKind?: "workflow";
+  subjectKind?: SubjectKind;
+  subjectRef?: string;
+  subjectVersion?: string;
 }
+
+/** Desk contract v3 codes, sent only to FluidGrids subjects (always v3 callers). */
+type SubjectErrorCode =
+  "CONSENT_REQUIRED" | "DESK_UNAVAILABLE" | "SHELL_NOT_ALLOWED";
+
+/** The answer of the `desk` / `remote` service to one action. */
+export type DeskRemoteResult = Omit<DeskActResult, "error"> & {
+  error?: { code: DeskErrorCode | SubjectErrorCode; message: string };
+};
+
+/** Who a remote request acts for: a Steward, or a FluidGrids subject. */
+export type DeskRequester = StewardRef | SubjectRef;
+
+const isSubject = (requester: DeskRequester): requester is SubjectRef =>
+  "kind" in requester;
+
+/** One requester as the session, the log and the audit trail name it. */
+interface DeskHolder {
+  /** Unique across Stewards and FluidGrids subjects. */
+  key: string;
+  kind: HolderKind;
+  /** `stewardId` on the wire. */
+  id: string;
+  /** "Steward" or "workflow", for messages. */
+  noun: string;
+  audit: Record<string, string>;
+}
+
+function holderOf(requester: DeskRequester): DeskHolder {
+  if (!isSubject(requester)) {
+    return {
+      key: `steward:${requester.id}`,
+      kind: "steward",
+      id: requester.id,
+      noun: "Steward",
+      audit: { stewardId: requester.id },
+    };
+  }
+  const key = subjectKey(requester.kind, requester.ref);
+  return {
+    key,
+    kind: "workflow",
+    id: key,
+    noun: "workflow",
+    audit: {
+      subjectKind: requester.kind,
+      subjectRef: requester.ref,
+      ...(requester.version !== undefined
+        ? { subjectVersion: requester.version }
+        : {}),
+    },
+  };
+}
+
+/** Whether both act for one holder; another workflow version is another one. */
+function sameHolder(a: DeskRequester, b: DeskRequester): boolean {
+  return (
+    holderOf(a).key === holderOf(b).key &&
+    (isSubject(a) ? a.version : null) === (isSubject(b) ? b.version : null)
+  );
+}
+
+/** "Steward Ada", "FluidGrids workflow Invoices" or "FluidGrids automation". */
+function labelOf(requester: DeskRequester, name = requester.name): string {
+  return isSubject(requester)
+    ? subjectLabel(requester.kind, name)
+    : `Steward ${name}`;
+}
+
+/** What the person allowed this requester, whichever map it came from. */
+interface Permit {
+  /** The name the person approved. */
+  name: string;
+  /** Null: every app (a workspace robot enrolled that way). */
+  apps: string[] | null;
+  shell: boolean;
+  revision: string;
+}
+
+type PermitVerdict =
+  { ok: true; permit: Permit } | { ok: false; reason: string };
 
 /** The agent's bridge, as registered under `agent` / `bridge` (B4.6 agent side). */
 interface BridgeEvents {
@@ -167,9 +287,16 @@ interface BridgeEvents {
 
 export const DESK_SESSION_TOPIC = "desk.session";
 
-type Refusal = { ok: false; code: DeskErrorCode; message: string };
+type Refusal = {
+  ok: false;
+  code: DeskErrorCode | SubjectErrorCode;
+  message: string;
+};
 
-export function refusal(code: DeskErrorCode, message: string): DeskActResult {
+export function refusal(
+  code: DeskErrorCode | SubjectErrorCode,
+  message: string,
+): DeskRemoteResult {
   return { ok: false, provenance: "UNTRUSTED", error: { code, message } };
 }
 
@@ -222,11 +349,15 @@ interface SessionLease {
   fencingToken: bigint;
 }
 
-interface ActiveSession extends DeskIndicatorState {
+interface ActiveSession {
+  stewardId: string;
+  stewardName: string;
+  since: string;
   lastActionAt: number;
   /** The approval the session runs under; a new approval ends the session. */
   revision: string;
-  holderKind: HolderKind;
+  requester: DeskRequester;
+  holder: DeskHolder;
   /** By desk id. */
   leases: Map<string, SessionLease>;
   /**
@@ -237,7 +368,7 @@ interface ActiveSession extends DeskIndicatorState {
   stop: AbortController;
 }
 
-/** Preempted lease tokens remembered per Steward (oldest dropped first). */
+/** Preempted lease tokens remembered per holder (oldest dropped first). */
 const MAX_PREEMPTED_TOKENS = 32;
 
 export interface DeskSafetyOptions {
@@ -263,10 +394,12 @@ export class DeskSafety {
   // A kill switch pressed in this process whose file write failed.
   private unpersistedKill: { source: string; at: string } | null = null;
   private stopInputWatch: (() => void) | null = null;
-  // Lease tokens of sessions the person took over, by Steward (S-16567).
+  // Lease tokens of sessions the person took over, by holder (S-16567).
   private readonly preempted = new Map<string, Set<string>>();
   // The pause-on-input settings last seen, to audit changes made by the CLI.
   private lastPause: Record<HolderKind, boolean> | null = null;
+  // The robot enrolment last seen (by its time), to audit `vibe desk robot`.
+  private lastRobot: { enrolledAt: string | null } | null = null;
   private readonly listeners = new Set<(event: DeskSessionEvent) => void>();
   private readonly now: () => number;
 
@@ -307,12 +440,63 @@ export class DeskSafety {
     return () => this.listeners.delete(listener);
   }
 
-  /** The Steward in control now, or null. */
+  /** The Steward or FluidGrids subject in control now, or null. */
   current(): DeskIndicatorState | null {
     this.expireIdle();
     if (!this.session) return null;
-    const { stewardId, stewardName, since } = this.session;
-    return { stewardId, stewardName, since };
+    const { stewardId, stewardName, since, holder } = this.session;
+    return {
+      stewardId,
+      stewardName,
+      since,
+      ...(holder.kind === "workflow" ? { holderKind: holder.kind } : {}),
+    };
+  }
+
+  /** "Steward Ada" or "FluidGrids workflow Invoices", for the log. */
+  private sessionLabel(session: ActiveSession): string {
+    return session.holder.kind === "workflow"
+      ? session.stewardName
+      : `Steward ${session.stewardName}`;
+  }
+
+  /** What the person allows this requester right now. */
+  private permitOf(requester: DeskRequester): PermitVerdict {
+    if (isSubject(requester)) return this.options.store.checkSubject(requester);
+    const verdict = this.options.store.check(requester);
+    if (!verdict.ok) return verdict;
+    const { approval } = verdict;
+    return {
+      ok: true,
+      permit: {
+        name: approval.name,
+        apps: approval.apps,
+        shell: approval.shell === true,
+        revision: approvalRevision(approval),
+      },
+    };
+  }
+
+  /** The revision of the approval a session runs under; null once withdrawn. */
+  private currentRevision(
+    state: ConsentState,
+    session: ActiveSession,
+  ): string | null {
+    if (isSubject(session.requester)) {
+      const verdict = this.options.store.checkSubject(session.requester);
+      return verdict.ok ? verdict.permit.revision : null;
+    }
+    return Object.hasOwn(state.stewards, session.stewardId)
+      ? approvalRevision(state.stewards[session.stewardId]!)
+      : null;
+  }
+
+  /** Whether the approval a session runs under still holds. */
+  private inForce(session: ActiveSession): boolean {
+    return (
+      this.currentRevision(this.options.store.read(), session) ===
+      session.revision
+    );
   }
 
   /** One tick of the watcher. Exposed for tests. */
@@ -341,6 +525,7 @@ export class DeskSafety {
       this.configKill = configKill;
       this.expireIdle();
       this.auditPauseChanges("cli");
+      this.auditRobotChange();
       this.syncInputWatch();
     } catch (err) {
       this.options.logger?.warn(
@@ -365,9 +550,7 @@ export class DeskSafety {
     }
     if (
       this.session &&
-      (Object.hasOwn(state.stewards, this.session.stewardId)
-        ? approvalRevision(state.stewards[this.session.stewardId]!)
-        : null) !== this.session.revision
+      this.currentRevision(state, this.session) !== this.session.revision
     ) {
       this.endSession(state.killSwitch ? "kill_switch" : "consent_revoked");
     }
@@ -474,7 +657,8 @@ export class DeskSafety {
   private syncInputWatch(): void {
     const session = this.session;
     const wanted =
-      session !== null && this.options.store.pauseOnInput()[session.holderKind];
+      session !== null &&
+      this.options.store.pauseOnInput()[session.holder.kind];
     if (wanted && !this.stopInputWatch) {
       this.stopInputWatch = this.options.manager.watchUserInput(
         (provider, input) => this.onUserInput(provider, input),
@@ -491,12 +675,12 @@ export class DeskSafety {
   /** A provider saw the person's own input. Exposed for tests. */
   onUserInput(provider: string, input: DeskUserInput): void {
     const session = this.session;
-    if (!session || !this.options.store.pauseOnInput()[session.holderKind]) {
+    if (!session || !this.options.store.pauseOnInput()[session.holder.kind]) {
       return;
     }
     const manager = this.options.manager;
     session.stop.abort("preempted");
-    const tokens = this.preempted.get(session.stewardId) ?? new Set<string>();
+    const tokens = this.preempted.get(session.holder.key) ?? new Set<string>();
     for (const lease of session.leases.values()) {
       tokens.add(String(lease.fencingToken));
     }
@@ -505,7 +689,7 @@ export class DeskSafety {
       if (oldest === undefined) break;
       tokens.delete(oldest);
     }
-    this.preempted.set(session.stewardId, tokens);
+    this.preempted.set(session.holder.key, tokens);
     for (const [deskId, lease] of session.leases) {
       try {
         manager.fenceOut(lease.provider, deskId, lease.fencingToken + 1n);
@@ -516,11 +700,11 @@ export class DeskSafety {
       }
     }
     this.options.logger?.warn(
-      `the person at this machine took control (${input.kind} input on ${provider}); Steward ${session.stewardName} is paused`,
+      `the person at this machine took control (${input.kind} input on ${provider}); ${this.sessionLabel(session)} is paused`,
     );
     this.host?.audit?.emit("desk.session.preempted", {
-      stewardId: session.stewardId,
-      holderKind: session.holderKind,
+      ...session.holder.audit,
+      holderKind: session.holder.kind,
       provider,
       input: input.kind,
     });
@@ -547,8 +731,59 @@ export class DeskSafety {
     const revoked = this.options.store.revoke(stewardId);
     if (revoked) {
       this.host?.audit?.emit("desk.consent.revoked", { stewardId });
-      if (this.session?.stewardId === stewardId)
+      if (this.session?.holder.key === `steward:${stewardId}`)
         this.endSession("consent_revoked");
+    }
+    return revoked;
+  }
+
+  /**
+   * The person approves a FluidGrids subject's pending request. Only for the
+   * local-only HTTP route (the CLI writes the consent file itself); the
+   * bridge's `remote` service never calls this (DR17).
+   */
+  approveSubject(
+    kind: SubjectKind,
+    ref: string,
+    options: {
+      request: string;
+      apps?: readonly string[];
+      allowShell?: boolean;
+    },
+  ): SubjectApproval {
+    const approval = this.options.store.approveSubject(kind, ref, options);
+    this.host?.audit?.emit("desk.consent.granted", {
+      subjectKind: kind,
+      subjectRef: ref,
+      ...(approval.subjectVersion !== undefined
+        ? { subjectVersion: approval.subjectVersion }
+        : {}),
+      ...(approval.grantId !== undefined
+        ? { grantId: approval.grantId, grantVersion: approval.grantVersion }
+        : {}),
+      apps: approval.apps,
+      shell: approval.shell === true,
+    });
+    return approval;
+  }
+
+  /** Withdraw a FluidGrids subject's approval; its session ends at once. */
+  revokeSubject(kind: SubjectKind, ref: string): boolean {
+    const revoked = this.options.store.revokeSubject(kind, ref);
+    if (revoked) {
+      this.host?.audit?.emit("desk.consent.revoked", {
+        subjectKind: kind,
+        subjectRef: ref,
+      });
+      // A workspace robot's session runs under the enrolment, not under this
+      // approval, so ask what is in force now.
+      const session = this.session;
+      if (
+        session?.holder.key === subjectKey(kind, ref) &&
+        !this.inForce(session)
+      ) {
+        this.endSession("consent_revoked");
+      }
     }
     return revoked;
   }
@@ -560,14 +795,41 @@ export class DeskSafety {
     }
   }
 
+  /** Audit `vibe desk robot on|off`, which the CLI writes to the file. */
+  private auditRobotChange(): void {
+    const { robot } = this.options.store.read();
+    const enrolledAt = robot?.enrolledAt ?? null;
+    const before = this.lastRobot;
+    this.lastRobot = { enrolledAt };
+    if (!before || before.enrolledAt === enrolledAt) return;
+    this.host?.audit?.emit("desk.robot.changed", {
+      on: robot !== undefined,
+      ...(robot
+        ? {
+            pool: robot.pool,
+            apps: robot.apps ?? "all",
+            shell: robot.shell === true,
+          }
+        : {}),
+      source: "cli",
+    });
+  }
+
   private startOrTouch(
-    steward: StewardRef & { revision: string },
+    requester: DeskRequester,
+    approved: { name: string; revision: string },
     lease: { deskId: string; provider: string; fencingToken: bigint },
   ): ActiveSession {
     this.expireIdle();
+    // Only a FluidGrids session yields to another holder (busyRefusal).
+    if (this.session && !sameHolder(this.session.requester, requester)) {
+      this.endSession(
+        this.inForce(this.session) ? "superseded" : "consent_revoked",
+      );
+    }
     // A new approval (revoked and approved again between polls) starts a
     // new session, with the name and permissions the person approved now.
-    if (this.session && this.session.revision !== steward.revision) {
+    if (this.session && this.session.revision !== approved.revision) {
       this.endSession("consent_revoked");
     }
     if (this.session) {
@@ -575,13 +837,18 @@ export class DeskSafety {
       this.recordLease(this.session, lease);
       return this.session;
     }
+    const holder = holderOf(requester);
     const session: ActiveSession = {
-      stewardId: steward.id,
-      stewardName: steward.name,
+      stewardId: holder.id,
+      // A provider that does not know `holderKind` still names FluidGrids.
+      stewardName: isSubject(requester)
+        ? labelOf(requester, approved.name)
+        : approved.name,
       since: new Date(this.now()).toISOString(),
       lastActionAt: this.now(),
-      revision: steward.revision,
-      holderKind: "steward",
+      revision: approved.revision,
+      requester,
+      holder,
       leases: new Map(),
       stop: new AbortController(),
     };
@@ -592,16 +859,36 @@ export class DeskSafety {
     this.options.manager.showIndicator(state);
     this.writeSessionFile(state);
     this.options.logger?.info(
-      `Steward ${steward.name} is in control of this machine`,
+      `${this.sessionLabel(session)} is in control of this machine`,
     );
-    this.host?.audit?.emit("desk.session.started", { stewardId: steward.id });
+    this.host?.audit?.emit("desk.session.started", { ...holder.audit });
     this.publish({
       event: "started",
-      stewardId: steward.id,
-      stewardName: steward.name,
+      ...this.sessionFields(session),
       at: new Date(this.now()).toISOString(),
     });
     return session;
+  }
+
+  /** Who a `desk.session` event is about (see {@link DeskSessionEvent}). */
+  private sessionFields(
+    session: ActiveSession,
+  ): Omit<DeskSessionEvent, "event" | "at" | "reason"> {
+    const { stewardId, stewardName, requester } = session;
+    return {
+      stewardId,
+      stewardName,
+      ...(isSubject(requester)
+        ? {
+            holderKind: "workflow" as const,
+            subjectKind: requester.kind,
+            subjectRef: requester.ref,
+            ...(requester.version !== undefined
+              ? { subjectVersion: requester.version }
+              : {}),
+          }
+        : {}),
+    };
   }
 
   private recordLease(
@@ -630,16 +917,15 @@ export class DeskSafety {
     this.options.manager.showIndicator(null);
     this.writeSessionFile(null);
     this.options.logger?.info(
-      `Steward ${session.stewardName} is no longer in control (${reason})`,
+      `${this.sessionLabel(session)} is no longer in control (${reason})`,
     );
     this.host?.audit?.emit("desk.session.ended", {
-      stewardId: session.stewardId,
+      ...session.holder.audit,
       reason,
     });
     this.publish({
       event: "ended",
-      stewardId: session.stewardId,
-      stewardName: session.stewardName,
+      ...this.sessionFields(session),
       at: new Date(this.now()).toISOString(),
       reason,
     });
@@ -683,20 +969,102 @@ export class DeskSafety {
     }
   }
 
+  /** The refusal for a requester the person has not approved. */
+  private consentRefusal(requester: DeskRequester, reason: string): Refusal {
+    const who = labelOf(requester);
+    if (isSubject(requester)) {
+      return {
+        ok: false,
+        code: "CONSENT_REQUIRED",
+        message:
+          reason === "VERSION_CHANGED"
+            ? `${who} has a new version; the person at this machine must approve it`
+            : reason === "GRANT_CHANGED"
+              ? `the grant for ${who} changed; the person at this machine must approve it again`
+              : `the person at this machine has not approved ${who}`,
+      };
+    }
+    return {
+      ok: false,
+      code: "LOCAL_CONSENT_OFF",
+      message:
+        reason === "GRANT_CHANGED"
+          ? `the grant for ${who} changed; the person at this machine must approve it again`
+          : `the person at this machine has not approved ${who}`,
+    };
+  }
+
+  /** The refusal while another holder is in control; null when none is. */
+  private busyRefusal(
+    requester: DeskRequester,
+    lease: { deskId: string; fencingToken: bigint } | undefined,
+  ): Refusal | null {
+    this.expireIdle();
+    const session = this.session;
+    if (!session || sameHolder(session.requester, requester)) return null;
+    if (isSubject(session.requester) && isSubject(requester)) {
+      const held = lease && session.leases.get(lease.deskId);
+      const newer = held && lease.fencingToken > held.fencingToken;
+      if (newer || !this.inForce(session)) return null;
+    }
+    const other =
+      session.holder.kind === "workflow"
+        ? session.stewardName
+        : isSubject(requester)
+          ? `Steward ${session.stewardName}`
+          : `another Steward (${session.stewardName})`;
+    return {
+      ok: false,
+      code: isSubject(requester) ? "DESK_UNAVAILABLE" : "LOCAL_CONSENT_OFF",
+      message: `${other} is in control of this machine`,
+    };
+  }
+
+  /**
+   * Shell needs the person's own yes (`--allow-shell`, BOFF-18646). For a
+   * FluidGrids subject so does writing a file (DR5b).
+   */
+  private shellRefusal(
+    requester: DeskRequester,
+    permit: Permit,
+    action: DeskAction,
+  ): Refusal | null {
+    if (permit.shell) return null;
+    if (isSubject(requester)) {
+      return action.type === "shell" || action.type === "write_file"
+        ? {
+            ok: false,
+            code: "SHELL_NOT_ALLOWED",
+            message:
+              "the person at this machine has not allowed this workflow to run shell commands or write files",
+          }
+        : null;
+    }
+    return action.type === "shell"
+      ? {
+          ok: false,
+          code: "LOCAL_CONSENT_OFF",
+          message:
+            "the person at this machine has not allowed this Steward to run shell commands",
+        }
+      : null;
+  }
+
   /**
    * Checks 1 to 5 above. {@link run} starts or keeps the session once the
    * request's token also passes the desk's fence.
    */
   async authorize(
-    steward: StewardRef,
+    requester: DeskRequester,
     provider: string | undefined,
     action: DeskAction,
     signal: AbortSignal,
+    lease?: { deskId: string; fencingToken: bigint },
   ): Promise<
     | {
         ok: true;
         provider: string;
-        /** The name the person approved, shown while this Steward is in control. */
+        /** The name the person approved, shown while this holder is in control. */
         approvedName: string;
         /** The approval that allowed it; a replaced approval differs. */
         revision: string;
@@ -705,6 +1073,8 @@ export class DeskSafety {
     | Refusal
   > {
     const manager = this.options.manager;
+    const holder = holderOf(requester);
+    const who = labelOf(requester);
     const fileState = this.options.store.read();
     if (fileState.killSwitch || manager.killSwitchEngaged) {
       return {
@@ -724,37 +1094,29 @@ export class DeskSafety {
       };
     }
 
-    const consent = this.options.store.check(steward);
+    const consent = this.permitOf(requester);
     if (!consent.ok) {
-      if (this.recordPending(steward)) {
+      if (this.recordPending(requester)) {
         this.options.logger?.warn(
-          `Steward ${printable(steward.name)} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
+          `${printable(who)} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
         );
         this.host?.audit?.emit("desk.consent.requested", {
-          stewardId: steward.id,
-          grantId: steward.grantId,
-          grantVersion: steward.grantVersion,
+          ...holder.audit,
+          ...(requester.grantId !== undefined
+            ? {
+                grantId: requester.grantId,
+                grantVersion: requester.grantVersion,
+              }
+            : {}),
           reason: consent.reason,
         });
       }
-      return {
-        ok: false,
-        code: "LOCAL_CONSENT_OFF",
-        message:
-          consent.reason === "GRANT_CHANGED"
-            ? `the grant for Steward ${steward.name} changed; the person at this machine must approve it again`
-            : `the person at this machine has not approved Steward ${steward.name}`,
-      };
+      return this.consentRefusal(requester, consent.reason);
     }
+    const { permit } = consent;
 
-    this.expireIdle();
-    if (this.session && this.session.stewardId !== steward.id) {
-      return {
-        ok: false,
-        code: "LOCAL_CONSENT_OFF",
-        message: `another Steward (${this.session.stewardName}) is in control of this machine`,
-      };
-    }
+    const busy = this.busyRefusal(requester, lease);
+    if (busy) return busy;
 
     let name: string;
     try {
@@ -766,31 +1128,25 @@ export class DeskSafety {
       throw err;
     }
 
-    // An approval for apps is not an approval to run commands: shell needs
-    // the person's own yes (`--allow-shell`), BOFF-18646.
-    if (action.type === "shell" && consent.approval.shell !== true) {
+    const shell = this.shellRefusal(requester, permit, action);
+    if (shell) {
       this.options.logger?.warn(
-        `desk action refused for Steward ${steward.name}: shell commands are not allowed`,
+        `desk action refused for ${who}: ${action.type === "shell" ? "shell commands are" : `${action.type} is`} not allowed`,
       );
       this.host?.audit?.emit("desk.shell.refused", {
-        stewardId: steward.id,
+        ...holder.audit,
         provider: name,
       });
-      return {
-        ok: false,
-        code: "LOCAL_CONSENT_OFF",
-        message:
-          "the person at this machine has not allowed this Steward to run shell commands",
-      };
+      return shell;
     }
 
-    const shortcut = this.checkShortcut(name, action);
+    const shortcut = this.checkShortcut(name, action, holder);
     if (shortcut) {
       this.options.logger?.warn(
-        `desk action refused for Steward ${steward.name}: ${shortcut.message}`,
+        `desk action refused for ${who}: ${shortcut.message}`,
       );
       this.host?.audit?.emit("desk.key.refused", {
-        stewardId: steward.id,
+        ...holder.audit,
         provider: name,
         action: action.type,
         combo: shortcut.combo,
@@ -802,15 +1158,21 @@ export class DeskSafety {
       };
     }
 
-    const apps = await this.checkApps(consent.approval, name, action, signal);
+    const apps = await this.checkApps(
+      permit.apps,
+      name,
+      action,
+      signal,
+      holder,
+    );
     if (!apps.ok && apps.outdated) {
       // Not a consent or app refusal: the provider plugin needs an update
       // before it may run this action on a person's own machine.
       this.options.logger?.warn(
-        `desk action refused for Steward ${steward.name}: ${apps.message}`,
+        `desk action refused for ${who}: ${apps.message}`,
       );
       this.host?.audit?.emit("desk.provider.outdated", {
-        stewardId: steward.id,
+        ...holder.audit,
         provider: name,
         action: action.type,
       });
@@ -818,16 +1180,16 @@ export class DeskSafety {
     }
     if (!apps.ok) {
       this.options.logger?.warn(
-        `desk action refused for Steward ${steward.name}: ${apps.message}`,
+        `desk action refused for ${who}: ${apps.message}`,
       );
       this.host?.audit?.emit("desk.app.refused", {
-        stewardId: steward.id,
+        ...holder.audit,
         provider: name,
         action: action.type,
         app: apps.app,
       });
       // The name of an app the person has in front stays on this machine
-      // (log and audit); the Steward learns only that it is not approved.
+      // (log and audit); the caller learns only that it is not approved.
       return {
         ok: false,
         code: "LOCAL_CONSENT_OFF",
@@ -838,15 +1200,15 @@ export class DeskSafety {
     return {
       ok: true,
       provider: name,
-      approvedName: printable(consent.approval.name),
-      revision: approvalRevision(consent.approval),
+      approvedName: printable(permit.name),
+      revision: permit.revision,
       ...(apps.scope ? { appScope: apps.scope } : {}),
     };
   }
 
   /** The app scope for a provider that holds one, else none. */
   private scopeFor(
-    approval: Approval,
+    approval: Pick<Approval, "apps">,
     provider: string,
   ): { ok: true; scope?: DeskAppScope } {
     return this.options.manager.enforcesAppScope(provider)
@@ -863,13 +1225,15 @@ export class DeskSafety {
    * Record a request for the person to see. The daemon fails fast on a
    * held consent-file lock; the request is then recorded on its next try.
    */
-  private recordPending(steward: StewardRef): boolean {
+  private recordPending(requester: DeskRequester): boolean {
     try {
-      return this.options.store.recordPending(steward);
+      return isSubject(requester)
+        ? this.options.store.recordPendingSubject(requester)
+        : this.options.store.recordPending(requester);
     } catch (err) {
       if (!(err instanceof ConsentError)) throw err;
       this.options.logger?.warn(
-        `could not record the request of Steward ${printable(steward.name)}: ${err.message}`,
+        `could not record the request of ${printable(labelOf(requester))}: ${err.message}`,
       );
       return false;
     }
@@ -878,6 +1242,7 @@ export class DeskSafety {
   private checkShortcut(
     provider: string,
     action: DeskAction,
+    holder: DeskHolder,
   ): { combo: string; message: string } | null {
     if (action.type !== "key") return null;
     const kind = this.options.manager.kindOf(provider);
@@ -887,15 +1252,16 @@ export class DeskSafety {
     const combo = printableCombo(hit.combo).slice(0, MAX_AUDIT_COMBO);
     return {
       combo,
-      message: `key combination '${combo}' is ${hit.reason} that the system handles, not the app in front; a Steward may not press it`,
+      message: `key combination '${combo}' is ${hit.reason} that the system handles, not the app in front; a ${holder.noun} may not press it`,
     };
   }
 
   private async checkApps(
-    approval: Approval,
+    apps: string[] | null,
     provider: string,
     action: DeskAction,
     signal: AbortSignal,
+    holder: DeskHolder,
   ): Promise<
     | { ok: true; scope?: DeskAppScope }
     | {
@@ -911,6 +1277,9 @@ export class DeskSafety {
     if (kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind))
       return { ok: true };
     if (FOLDER_ACTIONS.has(action.type)) return { ok: true };
+    // A workspace robot the person enrolled for every app: nothing to hold.
+    if (apps === null) return { ok: true };
+    const approval = { apps };
 
     for (const app of targetApps(action)) {
       if (!appAllowed(approval, app)) {
@@ -958,7 +1327,7 @@ export class DeskSafety {
         ok: false,
         app: describeApp(active),
         message: notOnAllowList(describeApp(active)),
-        callerMessage: FRONT_APP_REFUSED,
+        callerMessage: frontAppRefused(holder),
       };
     }
     if (
@@ -977,16 +1346,20 @@ export class DeskSafety {
 
   /** Run an authorized request through the manager (the desk guard). */
   async run(
-    steward: StewardRef,
+    requester: DeskRequester,
     provider: string | undefined,
     request: DeskActRequest,
     signal: AbortSignal,
-  ): Promise<DeskActResult> {
+  ): Promise<DeskRemoteResult> {
+    const holder = holderOf(requester);
+    const token = BigInt(request.fencingToken);
+    const lease = { deskId: request.deskId, fencingToken: token };
     const verdict = await this.authorize(
-      steward,
+      requester,
       provider,
       request.action,
       signal,
+      lease,
     );
     if (!verdict.ok) return refusal(verdict.code, verdict.message);
     // A lease that was fenced out (the person took control, a takeover, a
@@ -994,8 +1367,7 @@ export class DeskSafety {
     // guard would refuse the action anyway.
     // The checks below and startOrTouch run without an await in between, so
     // the person's input cannot land between the check and the session.
-    const token = BigInt(request.fencingToken);
-    if (this.preempted.get(steward.id)?.has(String(token))) {
+    if (this.preempted.get(holder.key)?.has(String(token))) {
       return refusal(
         "LEASE_PREEMPTED",
         "the person at this machine took control from this lease; it needs a new lease",
@@ -1017,51 +1389,44 @@ export class DeskSafety {
       );
     }
     // authorize awaited the provider; look again at what may have changed
-    // meanwhile: the kill switch, this Steward's approval, and who is in
+    // meanwhile: the kill switch, this holder's approval, and who is in
     // control (BOFF-18646).
     if (this.options.manager.killSwitchEngaged) {
       return refusal("KILL_SWITCH", "the kill switch is engaged");
     }
-    const still = this.options.store.check(steward);
-    if (!still.ok || approvalRevision(still.approval) !== verdict.revision) {
+    const still = this.permitOf(requester);
+    if (!still.ok || still.permit.revision !== verdict.revision) {
       return refusal(
-        "LOCAL_CONSENT_OFF",
-        `the person at this machine changed or withdrew the approval of Steward ${steward.name}; try again`,
+        isSubject(requester) ? "CONSENT_REQUIRED" : "LOCAL_CONSENT_OFF",
+        `the person at this machine changed or withdrew the approval of ${labelOf(requester)}; try again`,
       );
     }
-    this.expireIdle();
-    if (this.session && this.session.stewardId !== steward.id) {
-      return refusal(
-        "LOCAL_CONSENT_OFF",
-        `another Steward (${this.session.stewardName}) is in control of this machine`,
-      );
-    }
+    const busy = this.busyRefusal(requester, lease);
+    if (busy) return refusal(busy.code, busy.message);
     const stop = this.startOrTouch(
-      {
-        ...steward,
-        name: verdict.approvedName,
-        revision: verdict.revision,
-      },
-      {
-        deskId: request.deskId,
-        provider: verdict.provider,
-        fencingToken: token,
-      },
+      requester,
+      { name: verdict.approvedName, revision: verdict.revision },
+      { ...lease, provider: verdict.provider },
     ).stop.signal;
+    let consentLost = false;
     const result = await this.options.manager.act(request, verdict.provider, {
       signal: AbortSignal.any([signal, stop]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
       // The guard still awaits config and the workspace folder: right before
       // the provider runs, the approval must still be the one that allowed it.
       admit: () => {
-        const now = this.options.store.check(steward);
-        return now.ok && approvalRevision(now.approval) === verdict.revision
+        const now = this.permitOf(requester);
+        consentLost = !now.ok || now.permit.revision !== verdict.revision;
+        return !consentLost
           ? null
-          : `the person at this machine changed or withdrew the approval of Steward ${verdict.approvedName}; try again`;
+          : `the person at this machine changed or withdrew the approval of ${labelOf(requester, verdict.approvedName)}; try again`;
       },
     });
     if (stop.aborted && !result.ok) {
-      return sessionEndedRefusal(stop.reason);
+      return sessionEndedRefusal(stop.reason, holder);
+    }
+    if (consentLost && isSubject(requester) && result.error) {
+      return refusal("CONSENT_REQUIRED", result.error.message);
     }
     if (result.error?.code === "KILL_SWITCH") this.endSession("kill_switch");
     const refused =
@@ -1074,10 +1439,10 @@ export class DeskSafety {
       // answers (the guard's remote-control switch) are not app refusals.
       const app = refused[1]!.slice(0, MAX_AUDIT_APP);
       this.options.logger?.warn(
-        `desk action refused for Steward ${steward.name}: ${result.error.message}`,
+        `desk action refused for ${labelOf(requester)}: ${result.error.message}`,
       );
       this.host?.audit?.emit("desk.app.refused", {
-        stewardId: steward.id,
+        ...holder.audit,
         provider: verdict.provider,
         action: request.action.type,
         app,
@@ -1085,7 +1450,7 @@ export class DeskSafety {
       });
       return {
         ...result,
-        error: { ...result.error, message: TARGET_APP_REFUSED },
+        error: { ...result.error, message: targetAppRefused(holder) },
       };
     }
     return result;
@@ -1093,7 +1458,10 @@ export class DeskSafety {
 }
 
 /** The answer to an action stopped because its session ended. */
-function sessionEndedRefusal(reason: unknown): DeskActResult {
+function sessionEndedRefusal(
+  reason: unknown,
+  holder: DeskHolder,
+): DeskRemoteResult {
   switch (reason) {
     case "preempted":
       return refusal(
@@ -1102,12 +1470,14 @@ function sessionEndedRefusal(reason: unknown): DeskActResult {
       );
     case "kill_switch":
       return refusal("KILL_SWITCH", "the kill switch is engaged");
+    case "superseded":
+      return refusal("LEASE_PREEMPTED", "a newer lease took over this desk");
     case "stopped":
       return refusal("DESK_OFFLINE", "the desk plugin is stopping");
     default:
       return refusal(
-        "LOCAL_CONSENT_OFF",
-        "the person at this machine ended this Steward's session",
+        holder.kind === "workflow" ? "CONSENT_REQUIRED" : "LOCAL_CONSENT_OFF",
+        `the person at this machine ended this ${holder.noun}'s session`,
       );
   }
 }
@@ -1138,7 +1508,12 @@ export function readSessionState(file: string): DeskIndicatorState | null {
       typeof s.stewardId === "string" &&
       typeof s.stewardName === "string" &&
       typeof s.since === "string"
-      ? { stewardId: s.stewardId, stewardName: s.stewardName, since: s.since }
+      ? {
+          stewardId: s.stewardId,
+          stewardName: s.stewardName,
+          since: s.since,
+          ...(s.holderKind === "workflow" ? { holderKind: s.holderKind } : {}),
+        }
       : null;
   } catch {
     return null;
