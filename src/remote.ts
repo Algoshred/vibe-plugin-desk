@@ -24,8 +24,14 @@
  * Desk-level refusals (KILL_SWITCH, LOCAL_CONSENT_OFF, ...) come back as a
  * result with `ok: false`; a malformed payload throws a {@link DeskRemoteError}
  * with code `BAD_REQUEST`.
+ *
+ * The live view over the bridge (S-16552a) adds `streamStart`, `streamStop`
+ * and `input` for the agent's `desk.stream.start`, `desk.stream.stop` and
+ * `desk.input` commands. They throw a `DeskStreamError` whose code the agent
+ * passes on (see `bridge-stream.ts`).
  */
 import { DESK_LIMITS } from "./actions.js";
+import type { DeskBridgeStreams } from "./bridge-stream.js";
 import { hasUnsafeText, isStewardId, type StewardRef } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import { parseActBody, toWire } from "./routes.js";
@@ -193,11 +199,46 @@ export function parseRequester(payload: unknown): DeskRequester {
   return parseSubject(subject);
 }
 
+/** The bridge streams, or DESK_OFFLINE when this remote has none. */
+function bridgeStreams(
+  streams: DeskBridgeStreams | undefined,
+): DeskBridgeStreams {
+  if (!streams) {
+    throw new DeskRemoteError(
+      "DESK_OFFLINE",
+      "this desk plugin does not stream over the bridge",
+    );
+  }
+  return streams;
+}
+
 export class DeskRemote {
   constructor(
     private readonly manager: DeskManager,
     private readonly safety: DeskSafety,
+    private readonly streams?: DeskBridgeStreams,
   ) {}
+
+  /** `desk.stream.start` (S-16552a). */
+  async streamStart(
+    payload: unknown,
+    context?: { signal: AbortSignal },
+  ): Promise<Record<string, unknown>> {
+    return bridgeStreams(this.streams).start(payload, context?.signal);
+  }
+
+  /** `desk.stream.stop` (S-16552a). */
+  async streamStop(payload: unknown): Promise<Record<string, unknown>> {
+    return bridgeStreams(this.streams).stop(payload);
+  }
+
+  /** `desk.input` (S-16552a): a takeover's input on a running stream. */
+  async input(
+    payload: unknown,
+    context: { signal: AbortSignal },
+  ): Promise<Record<string, unknown>> {
+    return bridgeStreams(this.streams).input(payload, context);
+  }
 
   async act(
     payload: unknown,
@@ -263,8 +304,11 @@ export class DeskRemote {
   async health(): Promise<Record<string, unknown>> {
     const health = await this.manager.health();
     const session = this.safety.current();
+    // Only while someone watches, so the answer is unchanged otherwise.
+    const viewing = this.streams?.size ?? 0;
     return {
       ...health,
+      ...(viewing > 0 ? { viewing } : {}),
       pauseOnInput: this.safety.pauseOnInput(),
       inControl: session
         ? {

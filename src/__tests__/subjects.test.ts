@@ -887,7 +887,16 @@ describe("only the person at the machine decides (DR17)", () => {
 
   it("offers the bridge nothing that approves, withdraws or enrols", () => {
     const methods = Object.getOwnPropertyNames(DeskRemote.prototype).sort();
-    expect(methods).toEqual(["act", "constructor", "fence", "health"]);
+    // The live view (S-16552a) adds streaming and takeover input only.
+    expect(methods).toEqual([
+      "act",
+      "constructor",
+      "fence",
+      "health",
+      "input",
+      "streamStart",
+      "streamStop",
+    ]);
   });
 
   it("approves and revokes from the machine itself", async () => {
