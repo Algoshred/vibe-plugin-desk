@@ -481,9 +481,9 @@ describe("the kill switch without a writable consent file (F9)", () => {
     const t = await approved();
     const settle = t.store.settleKill.bind(t.store);
     let fail = true;
-    t.store.settleKill = (source: string, at: string) => {
+    t.store.settleKill = (...args: Parameters<typeof settle>) => {
       if (fail) throw new Error("ENOSPC: no space left on device");
-      return settle(source, at);
+      return settle(...args);
     };
     t.safety.kill("api");
     expect(t.manager.killSwitchEngaged).toBe(true);
@@ -856,6 +856,47 @@ describe("review follow-ups, second round", () => {
     expect(t.manager.killSwitchEngaged).toBe(false);
     expect(t.store.read().killSwitch).toBeUndefined();
     expect(t.store.read().stewards).toEqual({});
+  });
+
+  it("holds a kill pressed after a release with the same or a later time (BOFF-19337)", async () => {
+    for (const ahead of [0, 60_000]) {
+      const dataDir = dir();
+      const pressed = Date.now();
+      // The release came first; its clock was level with the kill's, or
+      // ahead of it because the clock stepped back since.
+      new ConsentStore(
+        dataDir,
+        () => new Date(pressed + ahead),
+      ).releaseKillSwitch();
+      const manager = new DeskManager({ dataDir });
+      await manager.init(fakeHost({}).host);
+      const store = new ConsentStore(dataDir);
+      const safety = new DeskSafety({ store, manager, now: () => pressed });
+      running.push(safety);
+      safety.kill("hotkey");
+      expect(manager.killSwitchEngaged).toBe(true);
+      expect(store.read().killSwitch?.source).toBe("hotkey");
+    }
+  });
+
+  it("holds a kill when the consent file could not be read as it was pressed (BOFF-19337)", async () => {
+    const t = await approved();
+    const read = t.store.read.bind(t.store);
+    const settle = t.store.settleKill.bind(t.store);
+    t.store.settleKill = () => {
+      throw new Error("busy");
+    };
+    t.store.read = () => {
+      throw new Error("EIO: i/o error");
+    };
+    t.safety.kill("hotkey");
+    t.store.read = read;
+    await Bun.sleep(5);
+    new ConsentStore(t.dataDir).releaseKillSwitch();
+    t.store.settleKill = settle;
+    await t.safety.poll();
+    expect(t.manager.killSwitchEngaged).toBe(true);
+    expect(t.store.read().killSwitch?.source).toBe("hotkey");
   });
 
   it("keeps a newer kill from the CLI when it settles its own", async () => {

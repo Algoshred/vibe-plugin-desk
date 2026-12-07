@@ -88,6 +88,7 @@ import {
   ConsentStore,
   HOLDER_KINDS,
   type HolderKind,
+  type LastRelease,
   type StewardRef,
   printable,
 } from "./consent.js";
@@ -389,6 +390,14 @@ export interface DeskLiveViewTerms {
   consent: LiveViewConsent;
 }
 
+/** A kill switch pressed in this process and not yet in the consent file. */
+interface UnpersistedKill {
+  source: string;
+  at: string;
+  /** The last release on record when it was pressed; null: not known. */
+  before: LastRelease | null;
+}
+
 /** A running takeover that wants to hear of the person's own input. */
 interface TakeoverWatcher {
   holderKind: HolderKind;
@@ -417,7 +426,7 @@ export class DeskSafety {
   private polling = false;
   private configKill = false;
   // A kill switch pressed in this process whose file write failed.
-  private unpersistedKill: { source: string; at: string } | null = null;
+  private unpersistedKill: UnpersistedKill | null = null;
   private stopInputWatch: (() => void) | null = null;
   // Lease tokens of sessions the person took over, by holder (S-16567).
   private readonly preempted = new Map<string, Set<string>>();
@@ -663,9 +672,24 @@ export class DeskSafety {
    * the write is retried on every tick (BOFF-18646).
    */
   kill(source: string): void {
-    this.unpersistedKill = { source, at: new Date(this.now()).toISOString() };
+    const kill: UnpersistedKill = {
+      source,
+      at: new Date(this.now()).toISOString(),
+      before: null,
+    };
+    this.unpersistedKill = kill;
     this.trip(source);
+    kill.before = this.lastRelease();
     this.persistKill();
+  }
+
+  /** The last release on record, or null when the file cannot be read. */
+  private lastRelease(): LastRelease | null {
+    try {
+      return { resumedAt: this.options.store.read().resumedAt };
+    } catch {
+      return null;
+    }
   }
 
   /** Write a kill switch pressed in memory to the consent file. */
@@ -673,7 +697,11 @@ export class DeskSafety {
     const kill = this.unpersistedKill;
     if (kill === null) return;
     try {
-      const outcome = this.options.store.settleKill(kill.source, kill.at);
+      const outcome = this.options.store.settleKill(
+        kill.source,
+        kill.at,
+        kill.before,
+      );
       this.unpersistedKill = null;
       // The person released the switch (the CLI) after this kill: it is
       // over; the approvals it would have withdrawn are withdrawn.
