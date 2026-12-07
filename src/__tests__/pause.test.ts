@@ -83,6 +83,7 @@ async function setup(
       signal: AbortSignal,
     ) => Promise<DeskBackendResult>;
     withHook?: boolean;
+    idleMs?: number;
   } = {},
 ) {
   const dataDir = tempDir();
@@ -120,6 +121,7 @@ async function setup(
     manager,
     sessionFile: join(dataDir, SESSION_FILE),
     pollMs: 20,
+    ...(options.idleMs !== undefined ? { idleMs: options.idleMs } : {}),
   });
   safety.start(h.host);
   running.push(safety);
@@ -796,5 +798,102 @@ describe("live view terms (S-16552a)", () => {
     // A withdrawn approval ends the session: no terms any more.
     t.safety.revoke(STEWARD.id);
     expect(t.safety.liveView()).toBeNull();
+  });
+});
+
+describe("a takeover that outlives its session (BOFF-19310)", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("knows the approval a view was opened under, also after the session went idle", async () => {
+    const t = await setup({ idleMs: 30 });
+    await t.act({ type: "screenshot" });
+    const terms = t.safety.liveView();
+    expect(terms?.consent.holderKind).toBe("steward");
+    const consent = terms!.consent;
+    expect(t.safety.liveViewConsentHolds(consent)).toBe(true);
+    // An object the safety layer did not hand out never holds.
+    expect(t.safety.liveViewConsentHolds({ holderKind: "steward" })).toBe(
+      false,
+    );
+    await wait(50);
+    expect(t.safety.liveView()).toBeNull();
+    expect(t.events.at(-1)).toMatchObject({ event: "ended", reason: "idle" });
+    // Idle is not a withdrawal: the approval still holds.
+    expect(t.safety.liveViewConsentHolds(consent)).toBe(true);
+    t.safety.revoke(STEWARD.id);
+    expect(t.safety.liveViewConsentHolds(consent)).toBe(false);
+    // A new approval is not the one the view was opened under. The Steward
+    // asks again first, because the revocation dropped its approval.
+    await t.act({ type: "screenshot" });
+    t.safety.approve(STEWARD.id);
+    expect(t.safety.liveViewConsentHolds(consent)).toBe(false);
+  });
+
+  it("sees a revocation the CLI wrote from another process", async () => {
+    const t = await setup({ idleMs: 30 });
+    await t.act({ type: "screenshot" });
+    const consent = t.safety.liveView()!.consent;
+    await wait(50);
+    new ConsentStore(t.dataDir).revoke(STEWARD.id);
+    expect(t.safety.liveViewConsentHolds(consent)).toBe(false);
+  });
+
+  it("ends a takeover on the person's input only without a session and with pause on input on", async () => {
+    const t = await setup({ idleMs: 30 });
+    await t.act({ type: "screenshot" });
+    let ended = 0;
+    const unwatch = t.safety.watchTakeover("steward", () => void ended++);
+    // Pause on input is off for Stewards by default: nothing listens.
+    expect(t.hook.watching).toBe(0);
+    t.safety.setPauseOnInput("steward", true);
+    // A session is in control: its own pause handling applies.
+    expect(t.hook.watching).toBe(1);
+    await wait(50);
+    expect(t.safety.liveView()).toBeNull();
+    // The session went idle; the takeover keeps the watch.
+    await t.safety.poll();
+    expect(t.hook.watching).toBe(1);
+    t.hook.fire({ kind: "keyboard" });
+    expect(ended).toBe(1);
+    // No session was preempted: none was in control.
+    expect(t.events.some((e) => e.reason === "preempted")).toBe(false);
+    unwatch();
+    expect(t.hook.watching).toBe(0);
+    // Unwatching twice is harmless.
+    unwatch();
+    t.safety.onUserInput("desk-x11", { kind: "pointer" });
+    expect(ended).toBe(1);
+  });
+
+  it("does not end a takeover whose holder kind does not pause on input", async () => {
+    const t = await setup({ idleMs: 30 });
+    t.safety.setPauseOnInput("steward", false);
+    let ended = 0;
+    t.safety.watchTakeover("steward", () => void ended++);
+    let workflowEnded = 0;
+    // One takeover's failure does not keep the others running.
+    t.safety.watchTakeover("workflow", () => {
+      workflowEnded++;
+      throw new Error("listener failed");
+    });
+    t.safety.watchTakeover("workflow", () => void workflowEnded++);
+    expect(t.hook.watching).toBe(1); // workflow pauses on input by default
+    t.safety.onUserInput("desk-x11", { kind: "pointer" });
+    expect(ended).toBe(0);
+    expect(workflowEnded).toBe(2);
+  });
+
+  it("leaves a session in control to its own pause handling", async () => {
+    const t = await setup();
+    t.safety.setPauseOnInput("steward", true);
+    await t.act({ type: "screenshot" });
+    let ended = 0;
+    t.safety.watchTakeover("steward", () => void ended++);
+    t.safety.onUserInput("desk-x11", { kind: "pointer" });
+    expect(ended).toBe(0);
+    expect(t.events.at(-1)).toMatchObject({
+      event: "ended",
+      reason: "preempted",
+    });
   });
 });

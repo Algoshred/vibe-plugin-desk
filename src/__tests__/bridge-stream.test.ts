@@ -118,9 +118,17 @@ interface SetupOptions {
   encoder?: FrameEncoder | null;
   limits?: BridgeStreamLimits;
   actions?: DeskAction["type"][];
-  liveView?: () => LiveViewTerms | null;
+  /** The terms without the approval; the setup adds a test approval. */
+  liveView?: () => Omit<LiveViewTerms, "consent"> | null;
+  /** Whether the test approval still holds (default: it does). */
+  consentHolds?: () => boolean;
+  /** Pause on input for the session's holder kind (default: off). */
+  pauseOnInput?: boolean;
   enforcesAppScope?: boolean;
 }
+
+/** The approval every test session runs under. */
+const CONSENT = { holderKind: "steward" as const };
 
 async function setup(options: SetupOptions = {}) {
   const dataDir = tempDir();
@@ -155,15 +163,43 @@ async function setup(options: SetupOptions = {}) {
   await manager.init(h.host);
   const sink = fakeSink();
   const encoder = fakeEncoder();
+  const live = options.liveView ?? (() => ({ key: "session-1", apps: null }));
+  // The person's input listeners, as DeskSafety.watchTakeover keeps them.
+  const personWatchers = new Set<{ kind: string; onInput: () => void }>();
+  const personInput = () => {
+    if (!options.pauseOnInput) return;
+    for (const w of [...personWatchers]) w.onInput();
+  };
   const streams = new DeskBridgeStreams(manager, {
     sink: () => (options.sink === undefined ? sink.sink : options.sink),
     encoder: options.encoder === undefined ? encoder.encoder : options.encoder,
     limits: options.limits ?? FAST,
     log: new BoundLogger(undefined, "test"),
-    liveView: options.liveView ?? (() => ({ key: "session-1", apps: null })),
+    liveView: () => {
+      const terms = live();
+      return terms && { ...terms, consent: CONSENT };
+    },
+    consentHolds: (consent) =>
+      consent === CONSENT && (options.consentHolds ?? (() => true))(),
+    watchPersonInput: (kind, onInput) => {
+      const watcher = { kind, onInput };
+      personWatchers.add(watcher);
+      return () => void personWatchers.delete(watcher);
+    },
   });
   running.push(streams);
-  return { ...h, manager, streams, calls, scopes, viewing, sink, encoder };
+  return {
+    ...h,
+    manager,
+    streams,
+    calls,
+    scopes,
+    viewing,
+    sink,
+    encoder,
+    personInput,
+    personWatchers,
+  };
 }
 
 const START = {
@@ -1023,7 +1059,10 @@ describe("DeskBridgeStreams review fixes", () => {
   });
 
   it("ends when another session takes control", async () => {
-    let terms: LiveViewTerms = { key: "session-1", apps: null };
+    let terms: Omit<LiveViewTerms, "consent"> = {
+      key: "session-1",
+      apps: null,
+    };
     const t = await setup({ liveView: () => terms });
     await t.streams.start(START);
     await until(() => t.sink.frames.length === 1);
@@ -1225,5 +1264,123 @@ describe("DeskManager viewing state", () => {
       timeoutMs: 1000,
     });
     expect(stale.error?.code).toBe("STALE_FENCING_TOKEN");
+  });
+});
+
+describe("a takeover that outlives its session (BOFF-19310)", () => {
+  const signal = () => ({ signal: new AbortController().signal });
+  const typing = (text: string, fencingToken = "7") => ({
+    streamId: "ds-1",
+    sessionKey: "default",
+    fencingToken,
+    events: [{ kind: "text", text }],
+  });
+
+  /** A stream in takeover: one frame sent and the fence raised to 7. */
+  async function takeover(options: SetupOptions = {}) {
+    let inControl = true;
+    let holds = true;
+    const t = await setup({
+      liveView: () => (inControl ? { key: "session-1", apps: null } : null),
+      consentHolds: () => holds,
+      ...options,
+    });
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    await t.manager.raiseFence("default", "7", "desk-x11");
+    return {
+      ...t,
+      idle: () => {
+        inControl = false;
+      },
+      revoke: () => {
+        holds = false;
+      },
+    };
+  }
+
+  it("ends on a revocation after the session went idle, on the next frame", async () => {
+    const t = await takeover();
+    expect(await t.streams.input(typing("a"), signal())).toMatchObject({
+      applied: 1,
+    });
+    t.idle();
+    t.revoke();
+    await until(() => t.streams.size === 0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({ reason: "consent_revoked" });
+    expect(t.personWatchers.size).toBe(0);
+  });
+
+  it("refuses input once the approval is withdrawn, before anything runs", async () => {
+    const t = await takeover();
+    t.idle();
+    t.revoke();
+    expect(await code(t.streams.input(typing("secret"), signal()))).toBe(
+      "LOCAL_CONSENT_OFF",
+    );
+    expect(t.calls.some((c) => c.type === "type")).toBe(false);
+    expect(t.streams.size).toBe(0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({ reason: "consent_revoked" });
+  });
+
+  it("stops a long message when the approval is withdrawn while it runs", async () => {
+    let revoke = () => {};
+    const t = await takeover({
+      act: async (action) => {
+        if (action.type === "type") revoke();
+        return action.type === "screenshot"
+          ? { ok: true, screenshotPng: pngHeader(2560, 1440) }
+          : { ok: true };
+      },
+    });
+    revoke = t.revoke;
+    const message = {
+      ...typing("a"),
+      events: [
+        { kind: "text", text: "a" },
+        { kind: "text", text: "b" },
+      ],
+    };
+    expect(await code(t.streams.input(message, signal()))).toBe(
+      "LOCAL_CONSENT_OFF",
+    );
+    expect(t.calls.filter((c) => c.type === "type")).toHaveLength(1);
+    expect(t.streams.size).toBe(0);
+  });
+
+  it("ends on the person's own input when pause on input is on", async () => {
+    const t = await takeover({ pauseOnInput: true });
+    expect(t.personWatchers.size).toBe(1);
+    t.idle();
+    t.personInput();
+    expect(t.streams.size).toBe(0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({ reason: "preempted" });
+    expect(t.personWatchers.size).toBe(0);
+    expect(await code(t.streams.input(typing("a"), signal()))).toBe(
+      "STREAM_CLOSED",
+    );
+  });
+
+  it("keeps running on the person's input when pause on input is off", async () => {
+    const t = await takeover({ pauseOnInput: false });
+    t.idle();
+    t.personInput();
+    expect(t.streams.size).toBe(1);
+    expect(await t.streams.input(typing("a"), signal())).toMatchObject({
+      applied: 1,
+    });
+  });
+
+  it("stops listening when a stream ends for any reason", async () => {
+    const t = await takeover();
+    expect(t.personWatchers.size).toBe(1);
+    t.streams.stop({ streamId: "ds-1" });
+    expect(t.personWatchers.size).toBe(0);
   });
 });

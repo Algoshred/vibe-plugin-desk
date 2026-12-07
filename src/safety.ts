@@ -373,6 +373,28 @@ interface ActiveSession {
 /** Preempted lease tokens remembered per holder (oldest dropped first). */
 const MAX_PREEMPTED_TOKENS = 32;
 
+/**
+ * The approval a bridge live view was opened under (S-16552a, BOFF-19310).
+ * Callers see only the holder kind; {@link DeskSafety.liveViewConsentHolds}
+ * recognises the objects this class handed out and nothing else.
+ */
+export interface LiveViewConsent {
+  readonly holderKind: HolderKind;
+}
+
+/** What a live view of the session in control may show, and under which approval. */
+export interface DeskLiveViewTerms {
+  key: string;
+  apps: readonly string[] | null;
+  consent: LiveViewConsent;
+}
+
+/** A running takeover that wants to hear of the person's own input. */
+interface TakeoverWatcher {
+  holderKind: HolderKind;
+  onInput: () => void;
+}
+
 export interface DeskSafetyOptions {
   store: ConsentStore;
   /**
@@ -404,6 +426,13 @@ export class DeskSafety {
   // The robot enrolment last seen (by its time), to audit `vibe desk robot`.
   private lastRobot: { enrolledAt: string | null } | null = null;
   private readonly listeners = new Set<(event: DeskSessionEvent) => void>();
+  // The approvals behind the live-view terms handed out (BOFF-19310).
+  private readonly viewConsents = new WeakMap<
+    LiveViewConsent,
+    { requester: DeskRequester; revision: string }
+  >();
+  // Takeover streams that outlive their session listen to the person's input.
+  private readonly takeovers = new Set<TakeoverWatcher>();
   private readonly now: () => number;
 
   constructor(private readonly options: DeskSafetyOptions) {
@@ -446,10 +475,12 @@ export class DeskSafety {
   /**
    * What a live view over the bridge may show of the session in control
    * (S-16552a): a key that changes with every new session, and the apps its
-   * approval allows (null: every app, a robot enrolled for all apps). Null
-   * when nobody is in control or the approval no longer holds.
+   * approval allows (null: every app, a robot enrolled for all apps), and
+   * the approval itself, which a stream checks again on every frame and
+   * every input (BOFF-19310). Null when nobody is in control or the approval
+   * no longer holds.
    */
-  liveView(): { key: string; apps: readonly string[] | null } | null {
+  liveView(): DeskLiveViewTerms | null {
     this.expireIdle();
     const session = this.session;
     if (!session) return null;
@@ -457,7 +488,48 @@ export class DeskSafety {
     if (!verdict.ok || verdict.permit.revision !== session.revision) {
       return null;
     }
-    return { key: `session-${session.seq}`, apps: verdict.permit.apps };
+    const consent: LiveViewConsent = { holderKind: session.holder.kind };
+    this.viewConsents.set(consent, {
+      requester: session.requester,
+      revision: session.revision,
+    });
+    return {
+      key: `session-${session.seq}`,
+      apps: verdict.permit.apps,
+      consent,
+    };
+  }
+
+  /**
+   * Whether the approval a live view was opened under still holds: not
+   * withdrawn (`vibe desk consent revoke`, `revokeSubject`, a kill switch
+   * that withdrew it) and not replaced by a new approval. This holds also
+   * after the session went idle, so a takeover that outlives its session
+   * still ends when the person withdraws the approval (BOFF-19310). An
+   * object this class did not hand out never holds.
+   */
+  liveViewConsentHolds(consent: LiveViewConsent): boolean {
+    const known = this.viewConsents.get(consent);
+    if (!known) return false;
+    const verdict = this.permitOf(known.requester);
+    return verdict.ok && verdict.permit.revision === known.revision;
+  }
+
+  /**
+   * Hear of the person's own input while a takeover outlives its session
+   * (BOFF-19310). While a session is in control, its own pause-on-input
+   * handling applies (and ends every stream with the session). Without one,
+   * `onInput` runs on the person's input when pause on input is on for
+   * `holderKind`, the kind of the session the view was opened for. Returns
+   * the function that stops listening.
+   */
+  watchTakeover(holderKind: HolderKind, onInput: () => void): () => void {
+    const watcher: TakeoverWatcher = { holderKind, onInput };
+    this.takeovers.add(watcher);
+    this.syncInputWatch();
+    return () => {
+      if (this.takeovers.delete(watcher)) this.syncInputWatch();
+    };
   }
 
   /** The Steward or FluidGrids subject in control now, or null. */
@@ -672,13 +744,16 @@ export class DeskSafety {
 
   /**
    * Listen to the person's input exactly while a session is active whose
-   * holder kind pauses on input.
+   * holder kind pauses on input, or, with no session, while a takeover of
+   * such a kind outlives its session (BOFF-19310).
    */
   private syncInputWatch(): void {
     const session = this.session;
+    const pause = this.options.store.pauseOnInput();
     const wanted =
-      session !== null &&
-      this.options.store.pauseOnInput()[session.holder.kind];
+      session !== null
+        ? pause[session.holder.kind]
+        : [...this.takeovers].some((t) => pause[t.holderKind]);
     if (wanted && !this.stopInputWatch) {
       this.stopInputWatch = this.options.manager.watchUserInput(
         (provider, input) => this.onUserInput(provider, input),
@@ -695,9 +770,11 @@ export class DeskSafety {
   /** A provider saw the person's own input. Exposed for tests. */
   onUserInput(provider: string, input: DeskUserInput): void {
     const session = this.session;
-    if (!session || !this.options.store.pauseOnInput()[session.holder.kind]) {
+    if (!session) {
+      this.preemptTakeovers(provider, input);
       return;
     }
+    if (!this.options.store.pauseOnInput()[session.holder.kind]) return;
     const manager = this.options.manager;
     session.stop.abort("preempted");
     const tokens = this.preempted.get(session.holder.key) ?? new Set<string>();
@@ -729,6 +806,26 @@ export class DeskSafety {
       input: input.kind,
     });
     this.endSession("preempted");
+  }
+
+  /**
+   * The person's own input with no session in control: end the takeovers
+   * whose holder kind pauses on input (BOFF-19310).
+   */
+  private preemptTakeovers(provider: string, input: DeskUserInput): void {
+    const pause = this.options.store.pauseOnInput();
+    const hit = [...this.takeovers].filter((t) => pause[t.holderKind]);
+    if (hit.length === 0) return;
+    this.options.logger?.warn(
+      `the person at this machine took control (${input.kind} input on ${provider}); the live view takeover ends`,
+    );
+    for (const takeover of hit) {
+      try {
+        takeover.onInput();
+      } catch {
+        // One takeover's failure must not keep the others running.
+      }
+    }
   }
 
   approve(

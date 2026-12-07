@@ -28,7 +28,11 @@
  *   control. When none is (the session went idle), the stream lives on only
  *   while takeover input keeps reaching the desk, at most 5 minutes after the
  *   last input: a person's takeover can outlast the session's idle window, a
- *   view alone cannot. A stream stops on `desk.stream.stop`, when the bridge closes, on
+ *   view alone cannot. Such a takeover still answers to the person at the
+ *   machine (BOFF-19310): every frame and every input checks that the
+ *   approval the stream was opened under still holds, so a revocation ends
+ *   it, and with pause on input on for the session's holder kind, the
+ *   person's own input ends it too. A stream stops on `desk.stream.stop`, when the bridge closes, on
  *   the kill switch, when remote control is turned off, after repeated
  *   capture failures and at a hard ceiling. Nothing about a stream survives a
  *   bridge reconnect: the server's stream lived on the pod that held the old
@@ -65,6 +69,8 @@ import {
   printableCombo,
   shortcutPlatform,
 } from "./shortcuts.js";
+import type { HolderKind } from "./consent.js";
+import type { LiveViewConsent } from "./safety.js";
 import { pngSize } from "./stream.js";
 
 /** Limits of the bridge stream (desk contract v3 sections 10 and 13). */
@@ -535,6 +541,10 @@ interface RunningStream {
   provider: string;
   /** The session in control when the stream started; another one ends it. */
   controller: string;
+  /** The approval that session ran under; once withdrawn, the stream ends. */
+  consent: LiveViewConsent;
+  /** Stops listening to the person's own input (see `watchPersonInput`). */
+  unwatch: (() => void) | null;
   /** The apps the frames may show; undefined shows the whole screen. */
   appScope: DeskAppScope | undefined;
   /** The bridge connection the stream was started on. */
@@ -570,6 +580,10 @@ export type StreamStopReason =
   | "capture_failed"
   | "max_duration"
   | "session_ended"
+  /** The approval the stream was opened under was withdrawn (BOFF-19310). */
+  | "consent_revoked"
+  /** The person's own input ended a takeover that outlived its session (BOFF-19310). */
+  | "preempted"
   | "plugin_stopped";
 
 export interface DeskBridgeStreamsDeps {
@@ -581,15 +595,28 @@ export interface DeskBridgeStreamsDeps {
   limits?: BridgeStreamLimits;
   /**
    * The session in control now, if any: an opaque key that changes with
-   * every new session, and the apps its approval allows (null: every app).
+   * every new session, the apps its approval allows (null: every app) and
+   * the approval itself.
    */
   liveView(): LiveViewTerms | null;
+  /**
+   * Whether the approval a stream was opened under still holds, also after
+   * its session went idle (BOFF-19310).
+   */
+  consentHolds(consent: LiveViewConsent): boolean;
+  /**
+   * Run `onInput` when the person at the machine uses it while no session is
+   * in control and pause on input is on for `holderKind` (BOFF-19310).
+   * Returns the function that stops listening.
+   */
+  watchPersonInput(holderKind: HolderKind, onInput: () => void): () => void;
 }
 
 /** What the session in control allows a live view of it. */
 export interface LiveViewTerms {
   key: string;
   apps: readonly string[] | null;
+  consent: LiveViewConsent;
 }
 
 /** Session ends that end every stream: all but idleness and the plugin stopping. */
@@ -765,6 +792,8 @@ export class DeskBridgeStreams {
       start,
       provider,
       controller: terms.key,
+      consent: terms.consent,
+      unwatch: null,
       appScope,
       epoch: sink.connectionEpoch(),
       startedAt: this.now(),
@@ -787,6 +816,9 @@ export class DeskBridgeStreams {
       closed: false,
     };
     this.streams.set(start.streamId, stream);
+    stream.unwatch = this.deps.watchPersonInput(terms.consent.holderKind, () =>
+      this.end(stream, "preempted"),
+    );
     this.manager.audit("desk.stream.started", {
       transport: "bridge",
       streamId: start.streamId,
@@ -872,6 +904,7 @@ export class DeskBridgeStreams {
     if (stream.closed) {
       throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
     }
+    this.requireConsent(stream);
     const fence = await offlineOnManagerError(() =>
       this.manager.fenceOf(stream.start.sessionKey, stream.provider),
     );
@@ -922,6 +955,8 @@ export class DeskBridgeStreams {
       if (stream.closed || stream.abort.signal.aborted) {
         throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
       }
+      // The person may withdraw the approval while a long message runs.
+      this.requireConsent(stream);
       if (signal.aborted) {
         throw new DeskStreamError(
           "DESK_UNAVAILABLE",
@@ -955,6 +990,21 @@ export class DeskBridgeStreams {
       applied += 1;
     }
     return { ok: true, applied };
+  }
+
+  /**
+   * End the stream and refuse with LOCAL_CONSENT_OFF when the approval it was
+   * opened under no longer holds (BOFF-19310). Input checks this itself: the
+   * desk's own input path checks the fence, remote control and the kill
+   * switch, not the approval.
+   */
+  private requireConsent(stream: RunningStream): void {
+    if (this.deps.consentHolds(stream.consent)) return;
+    this.end(stream, "consent_revoked");
+    throw new DeskStreamError(
+      "LOCAL_CONSENT_OFF",
+      "the person withdrew the approval this live view was opened under",
+    );
   }
 
   private schedule(stream: RunningStream, elapsedMs: number): void {
@@ -1003,6 +1053,11 @@ export class DeskBridgeStreams {
     if (terms !== null && terms.key !== stream.controller) {
       // Someone else is in control now: this viewer was not let in for them.
       this.end(stream, "session_ended");
+      return;
+    }
+    if (!this.deps.consentHolds(stream.consent)) {
+      // Withdrawn, also after the session went idle (BOFF-19310).
+      this.end(stream, "consent_revoked");
       return;
     }
     if (
@@ -1141,6 +1196,9 @@ export class DeskBridgeStreams {
     // An input already running for this stream must not land after it ended.
     stream.abort.abort();
     this.streams.delete(stream.start.streamId);
+    const unwatch = stream.unwatch;
+    stream.unwatch = null;
+    unwatch?.();
     // Ids, holder kind and counts only: never a frame or what was typed.
     this.manager.audit("desk.stream", {
       transport: "bridge",
