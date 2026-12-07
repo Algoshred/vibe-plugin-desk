@@ -15,7 +15,9 @@
  *   vibe desk robot [on|off] [--pool <key>] [--apps "…" | --all-apps] [--allow-shell]
  *                                            make this machine a workspace robot:
  *                                            workflows need no approval each
- *   vibe desk kill                           stop every Steward now
+ *   vibe desk run <script.json> [--input name=value ...] [--apps "…"] [--allow-shell] [--provider <name>]
+ *                                            run a desktop script here (P2-04a)
+ *   vibe desk kill                           stop every Steward and script now
  *   vibe desk resume                         release the kill switch
  *   vibe desk pause-on-input [on|off] [--for steward|workflow|all]
  *                                            whether your own mouse or keyboard
@@ -26,6 +28,11 @@
  * carries only the Steward id (a restricted pattern) and the request digest,
  * never text from the Steward (BOFF-18646).
  */
+import { readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+import type { DeskJobEvent } from "@vibecontrols/plugin-sdk/desk";
+
 import {
   ConsentError,
   type ConsentStore,
@@ -36,6 +43,7 @@ import {
   printable,
   requestDigest,
 } from "./consent.js";
+import { LOCAL_RUN_DIR, type LocalRunLine, runFromCli } from "./local-run.js";
 import { readSessionState, SAFETY_LIMITS } from "./safety.js";
 import {
   parseSubjectKey,
@@ -183,11 +191,57 @@ export function deskStatusLines(
   return [...lines, ...subjectStatusLines(store)];
 }
 
+/** What the kill switch withdrew, and what it did not (BOFF-19281). */
+function killedLine(store: ConsentStore): string {
+  const robot = store.read().robot
+    ? " This machine stays a workspace robot: its workflows can run again after 'vibe desk resume'."
+    : "";
+  return `Kill switch engaged. Running actions and scripts stop within ${SAFETY_LIMITS.pollMs * 4} ms; every Steward, FluidGrids workflow and FluidGrids automation must be approved again.${robot}`;
+}
+
+/** One event of a local script, or null for one not worth a line. */
+function eventLine(event: DeskJobEvent): string | null {
+  switch (event.kind) {
+    case "started":
+      return `Started on ${event.provider}, ${event.stepCount} steps`;
+    case "step_started":
+      return `  ${event.stepPath} ${event.stepId} (${event.action})`;
+    case "step_succeeded":
+      return `  ${event.stepPath} ${event.stepId} ok, ${event.durationMs} ms`;
+    case "step_failed":
+      return `  ${event.stepPath} ${event.stepId} FAILED ${event.error.code}: ${event.error.message}`;
+    case "log":
+      return `  ${event.level}: ${event.message}`;
+    case "paused":
+      return `Paused (${event.reason})`;
+    case "resumed":
+      return "Resumed";
+    case "finished":
+      return `Finished: ${event.status}${event.error ? ` ${event.error.code}: ${event.error.message}` : ""}${event.outputs && Object.keys(event.outputs).length ? `\nOutputs: ${JSON.stringify(event.outputs)}` : ""}`;
+    default:
+      return null;
+  }
+}
+
+/** Repeated `--input name=value` options, as commander hands them over. */
+function inputsOf(value: unknown): Record<string, string> {
+  const inputs: Record<string, string> = {};
+  for (const pair of Array.isArray(value) ? value : []) {
+    const text = String(pair);
+    const at = text.indexOf("=");
+    if (at < 1) throw new ConsentError("--input takes name=value");
+    inputs[text.slice(0, at)] = text.slice(at + 1);
+  }
+  return inputs;
+}
+
 export function registerDeskCommands(
   program: CliCommand,
   store: ConsentStore,
   sessionFile: string,
   io: DeskCliIo = consoleIo,
+  /** Where `vibe desk run` leaves its request. */
+  runDir: string = join(dirname(sessionFile), LOCAL_RUN_DIR),
 ): void {
   const run = (fn: () => void) => () => {
     try {
@@ -215,11 +269,71 @@ export function registerDeskCommands(
     .action(
       run(() => {
         store.engageKillSwitch("cli");
-        io.out(
-          `Kill switch engaged. Running actions stop within ${SAFETY_LIMITS.pollMs * 4} ms; every Steward must be approved again.`,
-        );
+        io.out(killedLine(store));
       }),
     );
+
+  desk
+    .command("run <script>")
+    .description("Run a desktop UI script (a JSON file) on this machine")
+    .option("--input <name=value...>", "A value for one of the script's inputs")
+    .option("--apps <apps>", "Comma-separated apps the script may act in")
+    .option("--allow-shell", "Let the script run commands and write files")
+    .option("--provider <name>", "The desk provider to run it on")
+    .action(async (...args: unknown[]) => {
+      const stop = new AbortController();
+      const onInterrupt = () => stop.abort();
+      process.once("SIGINT", onInterrupt);
+      try {
+        const file = String(args[0]);
+        const opts = optionsOf(args[1]);
+        const name = basename(file).replace(/\.json$/i, "");
+        const show = (line: LocalRunLine) => {
+          if ("error" in line) throw new ConsentError(line.error);
+          if ("event" in line) {
+            const { event } = line.event;
+            const text = eventLine(event);
+            // Screen text can hold control characters.
+            if (text !== null) text.split("\n").map(printable).forEach(io.out);
+            if (event.kind === "finished" && event.status !== "succeeded") {
+              io.fail();
+            }
+            return;
+          }
+          if (line.ack.accepted) return;
+          const { code, message } = line.ack.error ?? {};
+          throw new ConsentError(
+            `${code}: ${message}${code === "CONSENT_REQUIRED" ? ". Run 'vibe desk status' for the approve command, then run the script again" : ""}`,
+          );
+        };
+        await runFromCli(
+          runDir,
+          {
+            name,
+            script: JSON.parse(readFileSync(file, "utf8")),
+            inputs: inputsOf(opts["input"]),
+            allowShell: opts["allowShell"] === true,
+            ...(typeof opts["apps"] === "string"
+              ? { apps: opts["apps"].split(",").map((a) => a.trim()) }
+              : {}),
+            ...(typeof opts["provider"] === "string"
+              ? { provider: opts["provider"] }
+              : {}),
+          },
+          show,
+          { signal: stop.signal },
+        );
+      } catch (err) {
+        io.err(
+          err instanceof Error
+            ? printable(err.message)
+            : `desk: ${String(err)}`,
+        );
+        io.fail();
+      } finally {
+        process.removeListener("SIGINT", onInterrupt);
+      }
+    });
 
   desk
     .command("resume")

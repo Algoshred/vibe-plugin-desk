@@ -19,14 +19,26 @@ import { join } from "node:path";
 
 import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 import {
+  DESK_V2_ACTION_TYPES,
+  DESK_V2_TARGET_KINDS,
   type DeskAction,
+  type DeskActError,
   type DeskActionType,
   type DeskActRequest,
   type DeskActResult,
   type DeskBackend,
   type DeskBackendResult,
+  type DeskCapabilities,
   type DeskGuard,
+  type DeskProviderCapabilities,
+  type DeskRunContext,
+  type DeskRunHandle,
+  type DeskRunRequest,
+  type DeskRunStep,
+  type DeskScriptExecutor,
+  type DeskSession,
   createDeskGuard,
+  deskResultFor,
 } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
@@ -50,9 +62,16 @@ export const DESK_CONFIG = {
   workspaceFolder: "desk.workspace-folder",
   /** Provider plugin used when a request names none. */
   defaultProvider: "desk.default-provider",
+  /**
+   * "off" refuses every shell and file-write step of a script, whatever the
+   * person approved. Otherwise the approval decides (`--allow-shell`, off by
+   * default).
+   */
+  allowShell: "desk.allow-shell",
 } as const;
 
 const ON = new Set(["on", "true", "1", "yes"]);
+const OFF = new Set(["off", "false", "0", "no"]);
 
 /** The subset of the agent's ServiceRegistry the manager uses. */
 interface DeskServiceRegistry {
@@ -228,12 +247,50 @@ export interface DeskSafetyHooks {
   readonly enforcesAppScope?: boolean;
 }
 
+/** What a provider on desk contract v3 may add to `DeskBackend`. */
+interface DeskSessionSource {
+  sessions?(signal?: AbortSignal): Promise<DeskSession[]>;
+}
+
+/** Why a desk's fence rose: a takeover or a new lease, or the person's own input. */
+export type FenceReason = "takeover" | "user_input";
+
+/** The script runner's view of the desks (P2-04a, `run.ts`). */
+export interface DeskRunObserver {
+  /** The desk's fence rose: a running job with a lower token must pause. */
+  fenceRaised(provider: string, deskId: string, reason: FenceReason): void;
+  /** True while a script may still be driving this desk. */
+  acting(provider: string, deskId: string): boolean;
+}
+
+/** What the desk meta decides about one `run` request, asked by the guard. */
+export interface DeskRunTerms {
+  /** The person approved the request's subject. A refusal is recorded as pending. */
+  approved: () => boolean;
+  /** Any other reason not to start, with the error to answer. */
+  refuse: () => DeskActError | null;
+  capabilities: DeskCapabilities;
+  allowShell: boolean;
+}
+
+/** Actions of a script that only look: not audited one by one. */
+const LOOK_ACTIONS: ReadonlySet<DeskActionType> = new Set([
+  "find",
+  "get",
+  "snapshot",
+  "screenshot",
+  "list_windows",
+  "highlight",
+]);
+
 export interface DeskProviderInfo {
   pluginName: string;
   isDefault: boolean;
   /** Missing when the registered object is not a valid desk backend. */
   kind?: string;
   actions: DeskActionType[];
+  /** Desk contract v3 only. */
+  capabilities?: DeskProviderCapabilities;
 }
 
 export class DeskManagerError extends Error {
@@ -272,6 +329,7 @@ export class DeskManager {
   // synchronously.
   private consent = false;
   private killed = false;
+  private shell = true;
   private stopped = false;
   // Kill switch pressed through the own-machine safety layer (CLI, HTTP).
   private localKill = false;
@@ -299,6 +357,16 @@ export class DeskManager {
   // pressed while the guard was still checking the call aborts it too
   // (BOFF-18646).
   private readonly callEpochs = new WeakMap<DeskAction, AbortSignal>();
+  // Told when the provider's own call ends, which can be after a cancelled
+  // call was answered.
+  private readonly callTrackers = new WeakMap<
+    DeskAction,
+    (ended: Promise<void>) => void
+  >();
+  private observer: DeskRunObserver | null = null;
+  // The terms of the `run` request being decided. The guard reads them
+  // before its first await, so two requests never see each other's.
+  private runTerms: DeskRunTerms | null = null;
 
   constructor(private readonly options: DeskManagerOptions) {}
 
@@ -414,6 +482,126 @@ export class DeskManager {
     const previous = this.epoch;
     this.epoch = new AbortController();
     previous.abort();
+    for (const guard of this.guards.values()) guard.killRuns();
+  }
+
+  /** The script runner, which hears of every raised fence. */
+  observeRuns(observer: DeskRunObserver): void {
+    this.observer = observer;
+  }
+
+  /** What the provider can do on contract v3; a version 2 provider's own list. */
+  capabilitiesOf(pluginName: string): DeskProviderCapabilities | null {
+    const backend = this.backendOf(pluginName);
+    if (!backend) return null;
+    try {
+      const reported = backend.capabilities?.();
+      if (reported) return reported;
+    } catch (err) {
+      this.options.logger?.warn(
+        `desk provider ${pluginName} did not report its capabilities: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return {
+      actions: DESK_V2_ACTION_TYPES.filter((a) => backend.actions.includes(a)),
+      targetKinds: [...DESK_V2_TARGET_KINDS],
+      selectorPlatforms: [],
+    };
+  }
+
+  /** The provider's sessions; undefined when it does not report them. */
+  async sessionsOf(
+    pluginName: string,
+    signal: AbortSignal,
+  ): Promise<DeskSession[] | undefined> {
+    const source = this.backendOf(pluginName) as
+      (DeskBackend & DeskSessionSource) | undefined;
+    if (typeof source?.sessions !== "function") return undefined;
+    return source.sessions(signal);
+  }
+
+  /**
+   * Start a script as one job of the provider's guard (contract section 7):
+   * fence, idempotency, one script per session and the job's deadline. Every
+   * action of the script comes back through {@link actInRun}.
+   */
+  async runScript(
+    pluginName: string,
+    request: DeskRunRequest,
+    executor: DeskScriptExecutor,
+    terms: DeskRunTerms,
+  ): Promise<DeskRunHandle> {
+    const guard = this.guardFor(pluginName);
+    let refused: DeskActError | null = null;
+    this.runTerms = {
+      ...terms,
+      refuse: () => (refused = terms.refuse()),
+    };
+    try {
+      const running = guard.run(request, executor);
+      this.runTerms = null;
+      const handle = await running;
+      return refused && !handle.ack.accepted
+        ? { ...handle, ack: { ...handle.ack, error: refused } }
+        : handle;
+    } finally {
+      this.runTerms = null;
+    }
+  }
+
+  /** One action of a running script, with the same last checks as {@link act}. */
+  async actInRun(
+    pluginName: string,
+    run: DeskRunContext,
+    action: DeskAction,
+    step: DeskRunStep,
+    options: {
+      signal: AbortSignal;
+      appScope?: DeskAppScope;
+      admit?: () => string | null;
+      track: (ended: Promise<void>) => void;
+    },
+  ): Promise<DeskActResult> {
+    const call: DeskAction = { ...action };
+    this.callEpochs.set(call, this.epoch.signal);
+    this.callerSignals.set(call, options.signal);
+    this.callTrackers.set(call, options.track);
+    if (options.appScope) this.appScopes.set(call, options.appScope);
+    if (options.admit) this.admissions.set(call, options.admit);
+    const guarded = await run.act(call, step);
+    const result =
+      this.withinScope(guarded, call, options.appScope) ?? scopeChanged();
+    if (!LOOK_ACTIONS.has(action.type)) {
+      this.host?.audit?.emit("desk.act", {
+        provider: pluginName,
+        deskId: run.request.deskId,
+        jobId: run.request.jobId,
+        action: action.type,
+        ok: result.ok,
+        ...(result.error ? { error: result.error.code } : {}),
+      });
+    }
+    return result;
+  }
+
+  /** Hand a paused job back with its new token (contract section 10.1). */
+  resumeRun(
+    pluginName: string,
+    request: {
+      jobId: string;
+      deskId: string;
+      fencingToken: string;
+      secretRefs?: ReadonlyArray<{ stepId: string; ref: string }>;
+    },
+  ): ReturnType<DeskGuard["resume"]> {
+    const guard = this.guardFor(pluginName);
+    // A token above every one seen is a newer lease, as `desk.fence` says it.
+    guard.raiseFence(request.deskId, request.fencingToken);
+    return guard.resume(
+      request.jobId,
+      request.fencingToken,
+      request.secretRefs,
+    );
   }
 
   /**
@@ -519,6 +707,9 @@ export class DeskManager {
             isDefault,
             kind: backend.kind,
             actions: [...backend.actions],
+            ...(typeof backend.capabilities === "function"
+              ? { capabilities: this.capabilitiesOf(pluginName) ?? undefined }
+              : {}),
           }
         : { pluginName, isDefault, actions: [] };
     });
@@ -558,9 +749,15 @@ export class DeskManager {
 
   private async refreshSafety(): Promise<void> {
     const read = async (key: string) =>
-      ON.has(((await this.host?.getConfig?.(key)) ?? "").trim().toLowerCase());
-    this.consent = await read(DESK_CONFIG.remoteControl);
-    this.killed = await read(DESK_CONFIG.killSwitch);
+      ((await this.host?.getConfig?.(key)) ?? "").trim().toLowerCase();
+    this.consent = ON.has(await read(DESK_CONFIG.remoteControl));
+    this.killed = ON.has(await read(DESK_CONFIG.killSwitch));
+    this.shell = !OFF.has(await read(DESK_CONFIG.allowShell));
+  }
+
+  /** False when the person switched shell steps off for this machine. */
+  get shellSetting(): boolean {
+    return this.shell;
   }
 
   private guardFor(pluginName: string): DeskGuard {
@@ -578,6 +775,13 @@ export class DeskManager {
       get actions() {
         return live()?.actions ?? [];
       },
+      // Undefined for a version 2 provider, which the guard then routes as one.
+      get capabilities() {
+        const backend = live();
+        return typeof backend?.capabilities === "function"
+          ? () => backend.capabilities!()
+          : undefined;
+      },
       act: (action, context): Promise<DeskBackendResult> => {
         const backend = live();
         if (!backend)
@@ -591,6 +795,16 @@ export class DeskManager {
       workspaceFolder: folder,
       consentGranted: () => this.consent,
       killSwitchEngaged: () => this.killSwitchEngaged,
+      subjectApproved: () => this.runTerms?.approved() ?? false,
+      allowShell: () => this.runTerms?.allowShell ?? false,
+      sessionCheck: () => {
+        const error = this.runTerms?.refuse() ?? null;
+        return error ? { usable: false, reason: error.code } : { usable: true };
+      },
+      capabilities: () => {
+        if (!this.runTerms) throw new Error("no run is being decided");
+        return this.runTerms.capabilities;
+      },
     });
     this.guards.set(pluginName, guard);
     return guard;
@@ -669,9 +883,15 @@ export class DeskManager {
     };
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
     const signature = scopeSignature(action, appScope);
+    const call = dispatch(backend, action, scoped);
+    this.callTrackers.get(action)?.(
+      call.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
     return Promise.race([
-      dispatch(backend, action, scoped)
-        .then(version2Result)
+      call
         // A provider that throws is answered here, as the guard would answer it,
         // so the stored failure (and its diagnostic text) carries the tag too.
         .catch((err: unknown): DeskBackendResult => ({
@@ -854,7 +1074,7 @@ export class DeskManager {
           `fencing token ${fencingToken} was fenced out during the capture`,
         );
       }
-      return { ...result, provenance: "UNTRUSTED" };
+      return version2Result(result);
     } catch (err) {
       return refuse(
         "DESK_OFFLINE",
@@ -932,6 +1152,12 @@ export class DeskManager {
     }
     // The takeover's token is the desk's fence from now on.
     guard.raiseFence(deskId, fencingToken);
+    this.observer?.fenceRaised(pluginName, deskId, "takeover");
+    // The person and the robot never drive the screen at the same time
+    // (contract section 10): input waits until the script has paused.
+    if (this.observer?.acting(pluginName, deskId)) {
+      return refuse("DESK_UNAVAILABLE", "the robot is pausing; try again");
+    }
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const caller = options.signal
       ? AbortSignal.any([timeout, options.signal])
@@ -945,7 +1171,7 @@ export class DeskManager {
         signal: caller,
         paths: {},
       });
-      return { ...result, provenance: "UNTRUSTED" };
+      return version2Result(result);
     } catch (err) {
       return refuse(
         "DESK_OFFLINE",
@@ -965,6 +1191,7 @@ export class DeskManager {
   ): Promise<void> {
     const pluginName = await this.resolveProviderName(provider);
     this.guardFor(pluginName).raiseFence(deskId, token);
+    this.observer?.fenceRaised(pluginName, deskId, "takeover");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,
       deskId,
@@ -988,6 +1215,7 @@ export class DeskManager {
    */
   fenceOut(pluginName: string, deskId: string, token: bigint): void {
     this.guardFor(pluginName).raiseFence(deskId, token);
+    this.observer?.fenceRaised(pluginName, deskId, "user_input");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,
       deskId,
@@ -1027,19 +1255,10 @@ function killed(): DeskBackendResult {
 
 /**
  * A provider's result as a version 2 caller must see it (desk contract v3
- * section 11, BOFF-18568): the error is exactly `{ code, message }`.
- *
- * Providers built on desk contract v3 add `error.detail` (for example
- * `{ matches: 0 }` on `TARGET_NOT_FOUND`), which v3 callers need. This meta
- * still wraps providers in the SDK 2026.1125.1 guard, which passes the error
- * object through unchanged, and it only serves version 2 requests. So the
- * detail is dropped here, before the guard stores the result for idempotent
- * replays. When the meta moves to the v3 guard (P2-04c/P2-04a), that guard's
- * `deskResultFor` drops it per request instead, and this must go: the
- * shared contract suite then fails while it stays.
+ * section 11, BOFF-18568): no v3 error code and no `error.detail`. The guard
+ * does this per request for an action; the live view's frames and input do
+ * not pass the guard.
  */
-export function version2Result(result: DeskBackendResult): DeskBackendResult {
-  if (!result.error) return result;
-  const { code, message } = result.error;
-  return { ...result, error: { code, message } };
+function version2Result(result: DeskBackendResult): DeskActResult {
+  return deskResultFor({ ...result, provenance: "UNTRUSTED" }, undefined);
 }

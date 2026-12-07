@@ -47,9 +47,12 @@ import { provisionMetaProviders } from "@vibecontrols/plugin-sdk/providers";
 import { bridgeFrameSink, DeskBridgeStreams } from "./bridge-stream.js";
 import { type CliCommand, registerDeskCommands } from "./cli.js";
 import { ConsentStore, DAEMON_LOCK_WAIT_MS } from "./consent.js";
+import { LOCAL_RUN_DIR, LocalRuns } from "./local-run.js";
 import { DeskManager } from "./manager.js";
 import { DeskRemote } from "./remote.js";
 import { createDeskRoutes } from "./routes.js";
+import { DeskRunner } from "./run.js";
+import { jobBridge } from "./run-events.js";
 import { DeskSafety, SESSION_FILE } from "./safety.js";
 import { createDeskStreamService } from "./stream.js";
 
@@ -175,7 +178,21 @@ export const createPlugin: VibePluginFactory = (
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);
   });
-  const remote = new DeskRemote(manager, safety, streams);
+  // Whole scripts (P2-04a), from the server or from the person here.
+  const runner = new DeskRunner({
+    manager,
+    safety,
+    bridge: () =>
+      jobBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
+    log,
+  });
+  const localRuns = new LocalRuns(
+    runner,
+    manager,
+    joinPath(ctx.dataDir, LOCAL_RUN_DIR),
+  );
+  safety.onTick(() => localRuns.poll());
+  const remote = new DeskRemote(manager, safety, streams, runner);
 
   const lifecycle = createLifecycleHooks({
     name: PLUGIN_NAME,
@@ -216,6 +233,7 @@ export const createPlugin: VibePluginFactory = (
     },
     onShutdown: (context?: PluginStopContext) => {
       streams.stopAll("plugin_stopped");
+      runner.stop();
       safety.stop();
       manager.stop();
       log.info(`desk manager stopped (${context?.reason ?? "shutdown"})`);
@@ -236,7 +254,8 @@ export const createPlugin: VibePluginFactory = (
     metaProviders: DESK_PROVIDERS,
     provisionProviders: (hostServices: HostServices) =>
       provisionMetaProviders(hostServices, DESK_PROVIDERS),
-    createRoutes: () => createDeskRoutes(manager, safety),
+    createRoutes: () =>
+      createDeskRoutes(manager, safety, { runner, localRuns }),
     onCliSetup: (program: unknown) => {
       // The agent passes its commander program; only the methods in
       // CliCommand are used.
@@ -269,13 +288,15 @@ export {
   type StewardRef,
 } from "./consent.js";
 export { isLocalRequest } from "./routes.js";
+export { DeskRemote } from "./remote.js";
 export {
-  DeskRemote,
   DeskRemoteError,
   parseRequester,
   parseSteward,
   parseSubject,
-} from "./remote.js";
+} from "./requester.js";
+export { DeskRunner, RUN_LIMITS } from "./run.js";
+export { type JobBridge, JobOutbox, OUTBOX_LIMITS } from "./run-events.js";
 export type {
   PendingSubject,
   RobotEnrolment,

@@ -7,12 +7,15 @@
  * guard or backend sees it. Unknown action types, unknown target kinds,
  * missing fields and out-of-range values are refused, and the parsed action
  * holds only the fields the vocabulary defines (extra keys are dropped).
+ *
+ * These are the version 2 actions, the only ones `desk.act` and `POST /act`
+ * take. The version 3 actions (`find`, `invoke`, `open_app`, ...) reach a
+ * provider only from a script that runs on this machine (`run.ts`).
  */
 import {
-  DESK_ACTION_TYPES,
   type DeskAction,
-  type DeskActionType,
-  type DeskTarget,
+  type DeskV2Target,
+  isDeskV2ActionType,
 } from "@vibecontrols/plugin-sdk/desk";
 
 /** Upper bounds for one action. Larger work is split into several actions. */
@@ -84,7 +87,7 @@ function int(
 }
 
 /** Parse a target (`by: "ref" | "point" | "window"`). */
-export function parseDeskTarget(value: unknown): ParseResult<DeskTarget> {
+export function parseDeskTarget(value: unknown): ParseResult<DeskV2Target> {
   if (!isObject(value)) return bad("target must be an object");
   switch (value["by"]) {
     case "ref": {
@@ -114,21 +117,18 @@ export function parseDeskTarget(value: unknown): ParseResult<DeskTarget> {
   }
 }
 
-function optTarget(fields: Fields): ParseResult<DeskTarget | undefined> {
+function optTarget(fields: Fields): ParseResult<DeskV2Target | undefined> {
   return fields["target"] === undefined
     ? ok(undefined)
     : parseDeskTarget(fields["target"]);
 }
 
-const isActionType = (value: unknown): value is DeskActionType =>
-  typeof value === "string" &&
-  (DESK_ACTION_TYPES as readonly string[]).includes(value);
-
 /** Parse one action of the spec 10 §7.2 vocabulary. */
 export function parseDeskAction(value: unknown): ParseResult<DeskAction> {
   if (!isObject(value)) return bad("action must be an object");
   const type = value["type"];
-  if (!isActionType(type)) return bad(`unknown action type: ${String(type)}`);
+  if (!isDeskV2ActionType(type))
+    return bad(`unknown action type: ${String(type)}`);
 
   switch (type) {
     case "screenshot":

@@ -14,7 +14,6 @@ import {
   DeskManagerError,
   type DeskSafetyHooks,
   isDeskBackend,
-  version2Result,
 } from "../manager.js";
 import { fakeBackend, fakeHost, tempDir } from "./helpers.js";
 
@@ -533,24 +532,32 @@ describe("version 2 results (BOFF-18568)", () => {
     return { ok: false, error };
   };
 
-  it("drops error.detail and keeps code and message", () => {
-    expect(version2Result(detailed())).toEqual({
-      ok: false,
-      error: {
-        code: "TARGET_NOT_FOUND",
-        message: "ref e99999 is unknown; take a snapshot first",
-      },
-    });
-  });
-
-  it("leaves a result without an error, or without detail, as it is", () => {
-    const ok = { ok: true, text: "done" };
-    expect(version2Result(ok)).toBe(ok);
-    const plain = {
-      ok: false,
-      error: { code: "TIMEOUT" as const, message: "too slow" },
+  it("maps a v3 error code to its version 2 code", async () => {
+    const dataDir = tempDir();
+    dirs.push(dataDir);
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const error = {
+      code: "UNEXPECTED_WINDOW" as const,
+      message: "an elevation prompt is open",
     };
-    expect(JSON.stringify(version2Result(plain))).toBe(JSON.stringify(plain));
+    const fake = fakeBackend("windows", {
+      act: async () => ({ ok: false, error }),
+    });
+    h.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      fake.backend,
+      "desk-windows",
+    );
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const result = await manager.act(req({ type: "screenshot" }));
+    const frame = await manager.capture("desk-1", null, { timeoutMs: 1000 });
+    for (const answer of [result, frame]) {
+      expect(answer.error).toEqual({
+        code: "TARGET_NOT_FOUND",
+        message: "an elevation prompt is open",
+      });
+    }
   });
 
   it("act answers a provider's detailed error without detail, also on a replay", async () => {

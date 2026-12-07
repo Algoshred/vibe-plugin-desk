@@ -29,175 +29,25 @@
  * and `input` for the agent's `desk.stream.start`, `desk.stream.stop` and
  * `desk.input` commands. They throw a `DeskStreamError` whose code the agent
  * passes on (see `bridge-stream.ts`).
+ *
+ * Whole scripts (P2-04a, desk contract v3 section 7) add `run`, `cancel`,
+ * `resume` and `sessions` for `desk.run`, `desk.cancel`, `desk.resume` and
+ * `desk.sessions`. A refusal is an answer (`accepted: false`, `ok: false`);
+ * only a malformed payload throws.
  */
-import { DESK_LIMITS } from "./actions.js";
 import type { DeskBridgeStreams } from "./bridge-stream.js";
-import { hasUnsafeText, isStewardId, type StewardRef } from "./consent.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
+import { DeskRemoteError, ID, isRecord, parseRequester } from "./requester.js";
 import { parseActBody, toWire } from "./routes.js";
-import type { DeskRequester, DeskSafety } from "./safety.js";
-import {
-  isSubjectId,
-  isSubjectKind,
-  isSubjectVersion,
-  type SubjectRef,
-} from "./subjects.js";
+import { DeskRunBadRequest, type DeskRunner } from "./run.js";
+import type { DeskSafety } from "./safety.js";
 
-export class DeskRemoteError extends Error {
-  constructor(
-    readonly code: "BAD_REQUEST" | "DESK_OFFLINE",
-    message: string,
-  ) {
-    super(message);
-    this.name = "DeskRemoteError";
-  }
-}
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-const ID = /^[A-Za-z0-9._:-]{1,256}$/;
-const MAX_NAME = 200;
-const MAX_APPS = 64;
-
-function text(v: unknown, max: number): string | null {
-  return typeof v === "string" && v.trim().length > 0 && v.length <= max
-    ? v.trim()
-    : null;
-}
-
-/** Parse the `steward` block of a remote request. */
-export function parseSteward(value: unknown): StewardRef {
-  if (!isRecord(value)) {
-    throw new DeskRemoteError("BAD_REQUEST", "steward is required");
-  }
-  const id = value["id"];
-  const grantId = value["grantId"];
-  const grantVersion = value["grantVersion"];
-  if (typeof id !== "string" || !isStewardId(id)) {
-    throw new DeskRemoteError("BAD_REQUEST", "steward.id is invalid");
-  }
-  if (typeof grantId !== "string" || !ID.test(grantId)) {
-    throw new DeskRemoteError("BAD_REQUEST", "steward.grantId is invalid");
-  }
-  if (typeof grantVersion !== "string" || !ID.test(grantVersion)) {
-    throw new DeskRemoteError("BAD_REQUEST", "steward.grantVersion is invalid");
-  }
-  const name = parseName(value["name"], "steward.name") ?? id;
-  const apps = parseAppNames(value["apps"] ?? [], "steward.apps");
-  return { id, name, grantId, grantVersion, apps };
-}
-
-/**
- * A name the person reads in `vibe desk status` before they approve: no
- * control or text-reordering characters (BOFF-18646). Null when empty.
- */
-function parseName(value: unknown, field: string): string | null {
-  const name = text(value, MAX_NAME);
-  if (name !== null && hasUnsafeText(name)) {
-    throw new DeskRemoteError("BAD_REQUEST", `${field} has control characters`);
-  }
-  return name;
-}
-
-/** The apps a request asks for, under the same rule as {@link parseName}. */
-function parseAppNames(rawApps: unknown, field: string): string[] {
-  const apps = Array.isArray(rawApps)
-    ? rawApps.filter(
-        (a): a is string =>
-          typeof a === "string" &&
-          a.length > 0 &&
-          a.length <= DESK_LIMITS.maxShortString &&
-          !hasUnsafeText(a),
-      )
-    : [];
-  if (
-    !Array.isArray(rawApps) ||
-    apps.length !== rawApps.length ||
-    apps.length > MAX_APPS
-  ) {
-    throw new DeskRemoteError(
-      "BAD_REQUEST",
-      `${field} must be at most ${MAX_APPS} app names without control characters`,
-    );
-  }
-  return apps;
-}
-
-/** Parse a FluidGrids `subject` block (not a `steward` subject). */
-export function parseSubject(value: Record<string, unknown>): SubjectRef {
-  const bad = (message: string) => new DeskRemoteError("BAD_REQUEST", message);
-  const kind = value["subjectKind"];
-  const ref = value["subjectRef"];
-  const version = value["subjectVersion"];
-  const grantId = value["grantId"];
-  const grantVersion = value["grantVersion"];
-  if (!isSubjectKind(kind)) throw bad("subject.subjectKind is invalid");
-  if (!isSubjectId(ref)) throw bad("subject.subjectRef is invalid");
-  if (kind === "workflow" && !isSubjectVersion(version)) {
-    throw bad("subject.subjectVersion is required for a workflow");
-  }
-  const granted = grantId !== undefined || grantVersion !== undefined;
-  if (kind === "fluidgrids_automation" && !granted) {
-    throw bad("subject.grantId is required for FluidGrids automation");
-  }
-  if (granted && !(isSubjectId(grantId) && isSubjectId(grantVersion))) {
-    throw bad("subject.grantId and subject.grantVersion are invalid");
-  }
-  return {
-    kind,
-    ref,
-    ...(kind === "workflow" && isSubjectVersion(version) ? { version } : {}),
-    name: parseName(value["displayName"], "subject.displayName") ?? ref,
-    ...(isSubjectId(grantId) && isSubjectId(grantVersion)
-      ? { grantId, grantVersion }
-      : {}),
-    apps: parseAppNames(value["apps"] ?? [], "subject.apps"),
-  };
-}
-
-/** Who a remote request acts for. */
-export function parseRequester(payload: unknown): DeskRequester {
-  const body = isRecord(payload) ? payload : {};
-  const steward = body["steward"];
-  const subject = body["subject"];
-  // Without a subject the request is read exactly as before version 3.
-  if (subject === undefined) return parseSteward(steward);
-  if (!isRecord(subject)) {
-    throw new DeskRemoteError("BAD_REQUEST", "subject must be an object");
-  }
-  if (subject["subjectKind"] === "steward") {
-    const named = parseSteward(
-      steward ?? {
-        id: subject["subjectRef"],
-        name: subject["displayName"],
-        grantId: subject["grantId"],
-        grantVersion: subject["grantVersion"],
-        apps: subject["apps"],
-      },
-    );
-    if (named.id !== subject["subjectRef"]) {
-      throw new DeskRemoteError(
-        "BAD_REQUEST",
-        "subject and steward name different Stewards",
-      );
-    }
-    return named;
-  }
-  if (steward !== undefined) {
-    throw new DeskRemoteError(
-      "BAD_REQUEST",
-      "a FluidGrids subject cannot carry a steward block",
-    );
-  }
-  if (body["deskContractVersion"] !== 3) {
-    throw new DeskRemoteError(
-      "BAD_REQUEST",
-      "a FluidGrids subject needs deskContractVersion 3",
-    );
-  }
-  return parseSubject(subject);
-}
+export {
+  DeskRemoteError,
+  parseRequester,
+  parseSteward,
+  parseSubject,
+} from "./requester.js";
 
 /** The bridge streams, or DESK_OFFLINE when this remote has none. */
 function bridgeStreams(
@@ -212,12 +62,54 @@ function bridgeStreams(
   return streams;
 }
 
+/** Pass a malformed run request on as BAD_REQUEST. */
+async function answered<T>(answer: () => T | Promise<T>): Promise<T> {
+  try {
+    return await answer();
+  } catch (err) {
+    if (err instanceof DeskRunBadRequest) {
+      throw new DeskRemoteError("BAD_REQUEST", err.message);
+    }
+    throw err;
+  }
+}
+
 export class DeskRemote {
   constructor(
     private readonly manager: DeskManager,
     private readonly safety: DeskSafety,
     private readonly streams?: DeskBridgeStreams,
+    private readonly runner?: DeskRunner,
   ) {}
+
+  private scripts(): DeskRunner {
+    if (this.runner) return this.runner;
+    throw new DeskRemoteError("DESK_OFFLINE", "this desk cannot run scripts");
+  }
+
+  /** `desk.run`: answers at once; the script's events follow on the bridge. */
+  async run(payload: unknown) {
+    const requester = parseRequester(payload);
+    return answered(() =>
+      this.scripts().start(payload, requester, { kind: "bridge" }),
+    );
+  }
+
+  /** `desk.cancel`. Stopping takes access away, so it needs no consent. */
+  async cancel(payload: unknown) {
+    return answered(() => this.scripts().cancel(payload));
+  }
+
+  /** `desk.resume`: hand a paused script back with a new fencing token. */
+  async resume(payload: unknown) {
+    return answered(() => this.scripts().resume(payload));
+  }
+
+  /** `desk.sessions`. Nothing while the person has remote control off. */
+  async sessions() {
+    const on = await this.manager.remoteControlOn();
+    return { ok: true, sessions: on ? await this.scripts().sessions() : [] };
+  }
 
   /** `desk.stream.start` (S-16552a). */
   async streamStart(
@@ -299,15 +191,29 @@ export class DeskRemote {
   /**
    * Safety state the server may show: never the consent details. The
    * pause-on-input setting is reported read-only; nothing on this service
-   * changes it.
+   * changes it. A caller of desk contract v3 also gets the desk's
+   * capabilities and sessions; without `payload` the answer is as before.
    */
-  async health(): Promise<Record<string, unknown>> {
+  async health(context?: {
+    payload?: unknown;
+  }): Promise<Record<string, unknown>> {
     const health = await this.manager.health();
     const session = this.safety.current();
     // Only while someone watches, so the answer is unchanged otherwise.
     const viewing = this.streams?.size ?? 0;
+    const payload = context?.payload;
+    const v3 =
+      this.runner && isRecord(payload) && payload["deskContractVersion"] === 3
+        ? {
+            capabilities: await this.runner.defaultCapabilities(),
+            sessions: await this.sessions()
+              .then((answer) => answer.sessions)
+              .catch(() => []),
+          }
+        : {};
     return {
       ...health,
+      ...v3,
       ...(viewing > 0 ? { viewing } : {}),
       pauseOnInput: this.safety.pauseOnInput(),
       inControl: session
