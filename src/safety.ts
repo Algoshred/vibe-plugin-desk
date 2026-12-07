@@ -350,6 +350,8 @@ interface SessionLease {
 }
 
 interface ActiveSession {
+  /** Counts sessions in this process: a new session never reuses a number. */
+  seq: number;
   stewardId: string;
   stewardName: string;
   since: string;
@@ -388,6 +390,7 @@ export interface DeskSafetyOptions {
 export class DeskSafety {
   private host: HostServices | undefined;
   private session: ActiveSession | null = null;
+  private sessionSeq = 0;
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
@@ -438,6 +441,23 @@ export class DeskSafety {
   onSessionEvent(listener: (event: DeskSessionEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * What a live view over the bridge may show of the session in control
+   * (S-16552a): a key that changes with every new session, and the apps its
+   * approval allows (null: every app, a robot enrolled for all apps). Null
+   * when nobody is in control or the approval no longer holds.
+   */
+  liveView(): { key: string; apps: readonly string[] | null } | null {
+    this.expireIdle();
+    const session = this.session;
+    if (!session) return null;
+    const verdict = this.permitOf(session.requester);
+    if (!verdict.ok || verdict.permit.revision !== session.revision) {
+      return null;
+    }
+    return { key: `session-${session.seq}`, apps: verdict.permit.apps };
   }
 
   /** The Steward or FluidGrids subject in control now, or null. */
@@ -838,7 +858,9 @@ export class DeskSafety {
       return this.session;
     }
     const holder = holderOf(requester);
+    this.sessionSeq += 1;
     const session: ActiveSession = {
+      seq: this.sessionSeq,
       stewardId: holder.id,
       // A provider that does not know `holderKind` still names FluidGrids.
       stewardName: isSubject(requester)

@@ -18,6 +18,7 @@ import {
   type FrameEncoder,
   type FrameSendResult,
   frameSize,
+  type LiveViewTerms,
   parseStreamInput,
   parseStreamStart,
   runtimeFrameEncoder,
@@ -75,20 +76,29 @@ function fakeEncoder(size: (quality: number) => number = () => JPEG.length) {
 
 function fakeSink(answer: () => FrameSendResult = () => "sent") {
   const frames: BridgeFrame[] = [];
+  /** When each frame was handed over, sent or not. */
+  const handed: number[] = [];
   let connected = true;
+  let epoch = 1;
   const sink: BridgeFrameSink = {
     publishFrame: (frame) => {
+      handed.push(Date.now());
       const result = answer();
       if (result === "sent") frames.push(frame);
       return result;
     },
     isConnected: () => connected,
+    connectionEpoch: () => epoch,
   };
   return {
     sink,
     frames,
+    handed,
     disconnect: () => {
       connected = false;
+    },
+    reconnect: () => {
+      epoch += 1;
     },
   };
 }
@@ -108,7 +118,8 @@ interface SetupOptions {
   encoder?: FrameEncoder | null;
   limits?: BridgeStreamLimits;
   actions?: DeskAction["type"][];
-  inControl?: () => boolean;
+  liveView?: () => LiveViewTerms | null;
+  enforcesAppScope?: boolean;
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -116,11 +127,16 @@ async function setup(options: SetupOptions = {}) {
   dirs.push(dataDir);
   const h = fakeHost(options.config ?? { [DESK_CONFIG.remoteControl]: "on" });
   const calls: DeskAction[] = [];
+  const scopes: Array<unknown> = [];
   const viewing: Array<DeskViewingState | null> = [];
   const fake = fakeBackend(options.kind ?? "x11", {
     ...(options.actions ? { actions: options.actions } : {}),
-    async act(action): Promise<DeskBackendResult> {
+    async act(action, context): Promise<DeskBackendResult> {
       calls.push(action);
+      if (action.type === "screenshot") {
+        // The meta adds `appScope` to the SDK's context type (DeskAppScopedContext).
+        scopes.push((context as { appScope?: unknown }).appScope);
+      }
       if (options.act) return options.act(action);
       return action.type === "screenshot"
         ? {
@@ -132,6 +148,7 @@ async function setup(options: SetupOptions = {}) {
   });
   const backend = Object.assign(fake.backend, {
     showViewing: (state: DeskViewingState | null) => void viewing.push(state),
+    enforcesAppScope: options.enforcesAppScope ?? false,
   });
   h.host.serviceRegistry?.registerProvider?.("desk", backend, "desk-x11");
   const manager = new DeskManager({ dataDir });
@@ -143,10 +160,10 @@ async function setup(options: SetupOptions = {}) {
     encoder: options.encoder === undefined ? encoder.encoder : options.encoder,
     limits: options.limits ?? FAST,
     log: new BoundLogger(undefined, "test"),
-    inControl: options.inControl ?? (() => true),
+    liveView: options.liveView ?? (() => ({ key: "session-1", apps: null })),
   });
   running.push(streams);
-  return { ...h, manager, streams, calls, viewing, sink, encoder };
+  return { ...h, manager, streams, calls, scopes, viewing, sink, encoder };
 }
 
 const START = {
@@ -475,9 +492,49 @@ describe("translateEvent", () => {
 
 describe("DeskBridgeStreams.start", () => {
   it("refuses while nobody the person approved is in control", async () => {
-    const t = await setup({ inControl: () => false });
+    const t = await setup({ liveView: () => null });
     expect(await code(t.streams.start(START))).toBe("LOCAL_CONSENT_OFF");
     expect(t.calls).toEqual([]);
+  });
+
+  it("ends a view once no session is in control, and keeps a takeover that keeps typing", async () => {
+    const SESSION = { key: "session-1", apps: null };
+    let inControl: typeof SESSION | null = SESSION;
+    const t = await setup({ liveView: () => inControl });
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    inControl = null;
+    await until(() => t.streams.size === 0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({
+      reason: "session_ended",
+    });
+
+    inControl = SESSION;
+    let salt = 0;
+    const u = await setup({
+      liveView: () => inControl,
+      screen: () => pngHeader(2560, 1440, salt++ % 200),
+      limits: { ...FAST, takeoverIdleMs: 400 },
+    });
+    await u.streams.start(START);
+    await until(() => u.sink.frames.length === 1);
+    await u.manager.raiseFence("default", "7", "desk-x11");
+    await u.streams.input(
+      {
+        streamId: "ds-1",
+        sessionKey: "default",
+        fencingToken: "7",
+        events: [{ kind: "text", text: "a" }],
+      },
+      { signal: new AbortController().signal },
+    );
+    inControl = null;
+    const frames = u.sink.frames.length;
+    await until(() => u.sink.frames.length > frames);
+    expect(u.streams.size).toBe(1);
+    await until(() => u.streams.size === 0);
   });
 
   it("ends every stream when the session ends, but not when it goes idle", async () => {
@@ -893,9 +950,11 @@ describe("DeskBridgeStreams.input", () => {
     await t.manager.raiseFence("default", "7", "desk-x11");
     const aborted = new AbortController();
     aborted.abort();
+    // A request that timed out is not a stream that ended.
     expect(
       await code(t.streams.input(input(), { signal: aborted.signal })),
-    ).toBe("STREAM_CLOSED");
+    ).toBe("DESK_UNAVAILABLE");
+    expect(t.streams.size).toBe(1);
     const pending = t.streams.input(input(), signal());
     t.streams.stop({ streamId: "ds-1" });
     expect(await code(pending)).toBe("STREAM_CLOSED");
@@ -915,9 +974,11 @@ describe("bridgeFrameSink", () => {
   it("calls the agent and reads an unknown answer as closed", () => {
     const h = fakeHost();
     let answer: unknown = "sent";
+    let epoch: unknown = 3;
     const service = {
       publishFrame: () => answer,
       isConnected: () => true,
+      connectionEpoch: () => epoch,
     };
     h.host.serviceRegistry!.getService = <T>() => service as T;
     const sink = bridgeFrameSink(h.host)!;
@@ -928,6 +989,140 @@ describe("bridgeFrameSink", () => {
     answer = 42;
     expect(sink.publishFrame(frame)).toBe("closed");
     expect(sink.isConnected()).toBe(true);
+    expect(sink.connectionEpoch()).toBe(3);
+    epoch = "x";
+    expect(sink.connectionEpoch()).toBe(-1);
+  });
+
+  it("is null for an agent without connection epochs", () => {
+    const h = fakeHost();
+    const service = { publishFrame: () => "sent", isConnected: () => true };
+    // As above: a stand-in for the generic registry.
+    h.host.serviceRegistry!.getService = <T>() => service as T;
+    expect(bridgeFrameSink(h.host)).toBeNull();
+  });
+});
+
+describe("DeskBridgeStreams review fixes", () => {
+  const signal = () => ({ signal: new AbortController().signal });
+  const STEWARD = { key: "session-1", apps: ["chrome"] };
+
+  it("shows only the session's apps, and refuses a provider that cannot hide the others", async () => {
+    const t = await setup({ liveView: () => STEWARD, enforcesAppScope: true });
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    expect(t.scopes[0]).toEqual({ apps: ["chrome"] });
+
+    const old = await setup({ liveView: () => STEWARD });
+    expect(await code(old.streams.start(START))).toBe("UNSUPPORTED_ON_DESK");
+
+    const browser = await setup({ liveView: () => STEWARD, kind: "browser" });
+    await browser.streams.start(START);
+    await until(() => browser.sink.frames.length === 1);
+    expect(browser.scopes[0]).toBeUndefined();
+  });
+
+  it("ends when another session takes control", async () => {
+    let terms: LiveViewTerms = { key: "session-1", apps: null };
+    const t = await setup({ liveView: () => terms });
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    terms = { key: "session-2", apps: null };
+    await until(() => t.streams.size === 0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({
+      reason: "session_ended",
+    });
+  });
+
+  it("ends when the bridge reconnects", async () => {
+    const t = await setup();
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    t.sink.reconnect();
+    await until(() => t.streams.size === 0);
+    expect(
+      t.audit.find((a) => a.event === "desk.stream")?.payload,
+    ).toMatchObject({
+      reason: "bridge_closed",
+    });
+  });
+
+  it("registers nothing when the start request ended first", async () => {
+    const t = await setup();
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(await code(t.streams.start(START, aborted.signal))).toBe(
+      "DESK_UNAVAILABLE",
+    );
+    expect(t.streams.size).toBe(0);
+    expect(t.audit.some((a) => a.event === "desk.stream.started")).toBe(false);
+  });
+
+  it("leaves no key held after a refused message", async () => {
+    const t = await setup();
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    await t.manager.raiseFence("default", "7", "desk-x11");
+    const send = (events: unknown[]) =>
+      t.streams.input(
+        { streamId: "ds-1", sessionKey: "default", fencingToken: "7", events },
+        signal(),
+      );
+    expect(
+      await code(
+        send([
+          { kind: "key_down", key: "Meta" },
+          { kind: "key_down", key: "r" },
+          { kind: "key_up", key: "r" },
+          { kind: "key_up", key: "Meta" },
+        ]),
+      ),
+    ).toBe("LOCAL_CONSENT_OFF");
+    expect(await send([{ kind: "key_down", key: "a" }])).toEqual({
+      ok: true,
+      applied: 1,
+    });
+    expect(t.calls.filter((c) => c.type !== "screenshot")).toEqual([
+      { type: "type", text: "a" },
+    ]);
+  });
+
+  it("answers DESK_OFFLINE when the provider went away", async () => {
+    const t = await setup();
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length === 1);
+    t.providers.delete("desk-x11");
+    expect(
+      await code(
+        t.streams.input(
+          {
+            streamId: "ds-1",
+            sessionKey: "default",
+            fencingToken: "7",
+            events: [{ kind: "text", text: "a" }],
+          },
+          signal(),
+        ),
+      ),
+    ).toBe("DESK_OFFLINE");
+  });
+
+  it("shares the frame rate between two streams so both get frames", async () => {
+    let salt = 0;
+    const t = await setup({ screen: () => pngHeader(800, 600, salt++ % 250) });
+    await t.streams.start(START);
+    await t.streams.start({ ...START, streamId: "ds-2" });
+    await wait(1200);
+    const one = t.sink.frames.filter((f) => f.streamId === "ds-1");
+    const two = t.sink.frames.filter((f) => f.streamId === "ds-2");
+    expect(one.length).toBeGreaterThan(0);
+    expect(two.length).toBeGreaterThan(0);
+    const times = t.sink.handed;
+    for (let i = 1; i < times.length; i++) {
+      expect(times[i]! - times[i - 1]!).toBeGreaterThanOrEqual(200);
+    }
   });
 });
 

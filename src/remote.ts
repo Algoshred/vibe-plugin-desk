@@ -220,8 +220,11 @@ export class DeskRemote {
   ) {}
 
   /** `desk.stream.start` (S-16552a). */
-  async streamStart(payload: unknown): Promise<Record<string, unknown>> {
-    return bridgeStreams(this.streams).start(payload);
+  async streamStart(
+    payload: unknown,
+    context?: { signal: AbortSignal },
+  ): Promise<Record<string, unknown>> {
+    return bridgeStreams(this.streams).start(payload, context?.signal);
   }
 
   /** `desk.stream.stop` (S-16552a). */

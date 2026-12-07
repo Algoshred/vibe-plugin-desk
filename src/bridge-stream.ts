@@ -24,8 +24,11 @@
  *   never shows a screen that no approved session is working on (DR22). A
  *   stream ends when that session ends for any reason but idleness: the kill
  *   switch, consent withdrawn, the person taking the machine back, or another
- *   subject taking over. An idle end keeps it, so a person's takeover can run
- *   longer than the session's idle window. A stream stops on `desk.stream.stop`, when the bridge closes, on
+ *   subject taking over. Every frame checks again that a session is in
+ *   control. When none is (the session went idle), the stream lives on only
+ *   while takeover input keeps reaching the desk, at most 5 minutes after the
+ *   last input: a person's takeover can outlast the session's idle window, a
+ *   view alone cannot. A stream stops on `desk.stream.stop`, when the bridge closes, on
  *   the kill switch, when remote control is turned off, after repeated
  *   capture failures and at a hard ceiling. Nothing about a stream survives a
  *   bridge reconnect: the server's stream lived on the pod that held the old
@@ -52,7 +55,11 @@ import type { DeskAction } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { parseDeskAction } from "./actions.js";
-import { DeskManagerError, type DeskManager } from "./manager.js";
+import {
+  type DeskAppScope,
+  DeskManagerError,
+  type DeskManager,
+} from "./manager.js";
 import {
   firstSystemShortcut,
   printableCombo,
@@ -87,6 +94,17 @@ export const BRIDGE_STREAM_LIMITS = {
   keyframeMs: 5_000,
   /** Hard ceiling on one stream; the server starts a new one for a longer view. */
   maxStreamMs: 4 * 60 * 60_000,
+  /**
+   * With no approved session in control, a stream lives on only this long
+   * after the last input that reached the desk: a person's takeover can
+   * outlast the session's idle window, a view alone cannot.
+   */
+  takeoverIdleMs: 5 * 60_000,
+  /**
+   * Least time between two frames handed to the agent, over all streams: the
+   * 5 a second of the agent's pacer, plus a margin for timer jitter.
+   */
+  publishGapMs: 205,
 } as const;
 
 /** The limits as numbers, so tests and callers can tighten them. */
@@ -186,6 +204,11 @@ export type FrameSendResult = "sent" | "dropped" | "closed";
 export interface BridgeFrameSink {
   publishFrame(frame: BridgeFrame): FrameSendResult;
   isConnected(): boolean;
+  /**
+   * Identifies the bridge connection: it changes on every reconnect, and a
+   * stream started on one connection ends when it changes.
+   */
+  connectionEpoch(): number;
 }
 
 /**
@@ -200,8 +223,12 @@ export function bridgeFrameSink(
     "bridge",
   );
   if (!isRecord(service)) return null;
-  const { publishFrame, isConnected } = service;
-  if (typeof publishFrame !== "function" || typeof isConnected !== "function") {
+  const { publishFrame, isConnected, connectionEpoch } = service;
+  if (
+    typeof publishFrame !== "function" ||
+    typeof isConnected !== "function" ||
+    typeof connectionEpoch !== "function"
+  ) {
     return null;
   }
   return {
@@ -211,6 +238,10 @@ export function bridgeFrameSink(
       return result === "sent" || result === "dropped" ? result : "closed";
     },
     isConnected: () => isConnected.call(service) === true,
+    connectionEpoch: () => {
+      const epoch: unknown = connectionEpoch.call(service);
+      return typeof epoch === "number" ? epoch : -1;
+    },
   };
 }
 
@@ -253,11 +284,8 @@ export function frameSize(
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PROVIDER = /^[A-Za-z0-9._:@/-]{1,256}$/;
 const TOKEN = /^\d{1,30}$/;
-const VIEWER_KINDS: ReadonlySet<string> = new Set([
-  "workflow",
-  "steward",
-  "person",
-]);
+const isViewerKind = (v: unknown): v is ViewerHolderKind =>
+  v === "workflow" || v === "steward" || v === "person";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -288,8 +316,7 @@ export function parseStreamStart(
   }
   if (
     !isRecord(viewer) ||
-    typeof viewer["holderKind"] !== "string" ||
-    !VIEWER_KINDS.has(viewer["holderKind"]) ||
+    !isViewerKind(viewer["holderKind"]) ||
     typeof viewer["holderRef"] !== "string" ||
     !ID.test(viewer["holderRef"])
   ) {
@@ -305,7 +332,7 @@ export function parseStreamStart(
     streamId,
     sessionKey,
     viewer: {
-      holderKind: viewer["holderKind"] as ViewerHolderKind,
+      holderKind: viewer["holderKind"],
       holderRef: viewer["holderRef"],
     },
     fps: bounded(payload["maxFps"], limits.maxFps, "maxFps"),
@@ -506,17 +533,23 @@ export function translateEvent(
 interface RunningStream {
   start: BridgeStreamStart;
   provider: string;
+  /** The session in control when the stream started; another one ends it. */
+  controller: string;
+  /** The apps the frames may show; undefined shows the whole screen. */
+  appScope: DeskAppScope | undefined;
+  /** The bridge connection the stream was started on. */
+  epoch: number;
   startedAt: number;
   seq: number;
   frames: number;
   skipped: number;
   dropped: number;
   inputs: number;
+  /** When the last input reached the desk; 0 before any. */
+  lastInputAt: number;
   failures: number;
   lastHash: string | null;
   lastSentAt: number;
-  /** When a frame was last handed to the agent, sent or not. */
-  lastPublishAt: number;
   lastFrame: Uint8Array | null;
   geometry: FrameGeometry | null;
   input: StreamInputState;
@@ -546,8 +579,17 @@ export interface DeskBridgeStreamsDeps {
   now?: () => number;
   log?: BoundLogger;
   limits?: BridgeStreamLimits;
-  /** True while a Steward or FluidGrids subject the person approved is in control. */
-  inControl(): boolean;
+  /**
+   * The session in control now, if any: an opaque key that changes with
+   * every new session, and the apps its approval allows (null: every app).
+   */
+  liveView(): LiveViewTerms | null;
+}
+
+/** What the session in control allows a live view of it. */
+export interface LiveViewTerms {
+  key: string;
+  apps: readonly string[] | null;
 }
 
 /** Session ends that end every stream: all but idleness and the plugin stopping. */
@@ -573,16 +615,33 @@ function stopReasonFor(code: string | undefined): StreamStopReason | null {
 }
 
 /** The input refusals a desk result may carry, passed on as they are. */
-const INPUT_REFUSALS: ReadonlySet<string> = new Set([
-  "KILL_SWITCH",
-  "LOCAL_CONSENT_OFF",
-  "STALE_FENCING_TOKEN",
-  "DESK_OFFLINE",
-]);
+type InputRefusal =
+  "KILL_SWITCH" | "LOCAL_CONSENT_OFF" | "STALE_FENCING_TOKEN" | "DESK_OFFLINE";
+
+const isInputRefusal = (code: string | undefined): code is InputRefusal =>
+  code === "KILL_SWITCH" ||
+  code === "LOCAL_CONSENT_OFF" ||
+  code === "STALE_FENCING_TOKEN" ||
+  code === "DESK_OFFLINE";
+
+/** A manager failure (no provider, not ready) as the stream's DESK_OFFLINE. */
+async function offlineOnManagerError<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof DeskManagerError) {
+      throw new DeskStreamError("DESK_OFFLINE", err.message);
+    }
+    throw err;
+  }
+}
 
 /** The bridge streams of this machine (see the module comment). */
 export class DeskBridgeStreams {
   private readonly streams = new Map<string, RunningStream>();
+  /** Frames go to the agent one at a time (see `publish`). */
+  private publishChain: Promise<void> = Promise.resolve();
+  private lastPublishAt = 0;
   private readonly limits: BridgeStreamLimits;
   private readonly now: () => number;
   private readonly encoder: FrameEncoder | null;
@@ -602,8 +661,15 @@ export class DeskBridgeStreams {
     return this.streams.size;
   }
 
-  /** `desk.stream.start`: start (or keep) a stream and send its first frame. */
-  async start(payload: unknown): Promise<Record<string, unknown>> {
+  /**
+   * `desk.stream.start`: start (or keep) a stream and send its first frame.
+   * `signal` is the bridge request's: once it aborts (the server gave up, or
+   * the socket closed) no stream is registered.
+   */
+  async start(
+    payload: unknown,
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<Record<string, unknown>> {
     const start = parseStreamStart(payload, this.limits);
     const existing = this.streams.get(start.streamId);
     if (existing) {
@@ -632,7 +698,8 @@ export class DeskBridgeStreams {
         "this runtime cannot encode JPEG frames",
       );
     }
-    if (!this.deps.inControl()) {
+    const terms = this.deps.liveView();
+    if (!terms) {
       throw new DeskStreamError(
         "LOCAL_CONSENT_OFF",
         "a live view starts only while someone the person approved is in control of this machine",
@@ -666,6 +733,25 @@ export class DeskBridgeStreams {
         `desk provider '${provider}' cannot take screenshots`,
       );
     }
+    // The viewer sees what the session's own screenshots may show: on a
+    // desktop desk with an app allow list, the provider blacks out other
+    // apps. A provider that cannot do that does not stream (BOFF-18156).
+    let appScope: DeskAppScope | undefined;
+    if (terms.apps !== null && info.kind !== "browser") {
+      if (!this.manager.enforcesAppScope(provider)) {
+        throw new DeskStreamError(
+          "UNSUPPORTED_ON_DESK",
+          `desk provider '${provider}' cannot hide apps outside the allow list; update it`,
+        );
+      }
+      appScope = { apps: [...terms.apps] };
+    }
+    if (signal.aborted) {
+      throw new DeskStreamError(
+        "DESK_UNAVAILABLE",
+        "the stream request ended before the stream started",
+      );
+    }
     // Checked again after the awaits: another start may have filled the slots.
     const raced = this.streams.get(start.streamId);
     if (raced) return this.started(raced);
@@ -678,16 +764,19 @@ export class DeskBridgeStreams {
     const stream: RunningStream = {
       start,
       provider,
+      controller: terms.key,
+      appScope,
+      epoch: sink.connectionEpoch(),
       startedAt: this.now(),
       seq: 0,
       frames: 0,
       skipped: 0,
       dropped: 0,
       inputs: 0,
+      lastInputAt: 0,
       failures: 0,
       lastHash: null,
       lastSentAt: 0,
-      lastPublishAt: 0,
       lastFrame: null,
       geometry: null,
       input: { pressed: null, modifiers: new Set() },
@@ -783,9 +872,8 @@ export class DeskBridgeStreams {
     if (stream.closed) {
       throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
     }
-    const fence = await this.manager.fenceOf(
-      stream.start.sessionKey,
-      stream.provider,
+    const fence = await offlineOnManagerError(() =>
+      this.manager.fenceOf(stream.start.sessionKey, stream.provider),
     );
     // Only the holder of the highest fence (a takeover raised it) may type.
     if (fence === null || BigInt(input.fencingToken) !== fence) {
@@ -803,8 +891,13 @@ export class DeskBridgeStreams {
     }
     const kind = this.manager.kindOf(stream.provider);
     const actions: DeskAction[] = [];
+    // Translated against a copy: a refused message leaves no key held.
+    const state: StreamInputState = {
+      pressed: stream.input.pressed,
+      modifiers: new Set(stream.input.modifiers),
+    };
     for (const event of input.events) {
-      const action = translateEvent(event, stream.input, geometry);
+      const action = translateEvent(event, state, geometry);
       if (!action) continue;
       const parsed = parseDeskAction(action);
       if (!parsed.ok) throw bad("an input event is out of range");
@@ -822,30 +915,37 @@ export class DeskBridgeStreams {
       }
       actions.push(parsed.value);
     }
+    stream.input = state;
     const stop = AbortSignal.any([signal, stream.abort.signal]);
     let applied = 0;
     for (const action of actions) {
-      if (stop.aborted) {
+      if (stream.closed || stream.abort.signal.aborted) {
         throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
       }
-      const result = await this.manager.input(
-        stream.start.sessionKey,
-        input.fencingToken,
-        action,
-        {
-          provider: stream.provider,
-          timeoutMs: this.limits.inputTimeoutMs,
-          signal: stop,
-        },
+      if (signal.aborted) {
+        throw new DeskStreamError(
+          "DESK_UNAVAILABLE",
+          "the input request timed out before it reached the desk",
+        );
+      }
+      const result = await offlineOnManagerError(() =>
+        this.manager.input(
+          stream.start.sessionKey,
+          input.fencingToken,
+          action,
+          {
+            provider: stream.provider,
+            timeoutMs: this.limits.inputTimeoutMs,
+            signal: stop,
+          },
+        ),
       );
       stream.inputs += 1;
+      if (result.ok) stream.lastInputAt = this.now();
       if (!result.ok) {
         const code = result.error?.code;
-        if (code !== undefined && INPUT_REFUSALS.has(code)) {
-          throw new DeskStreamError(
-            code as DeskStreamErrorCode,
-            result.error?.message ?? code,
-          );
+        if (isInputRefusal(code)) {
+          throw new DeskStreamError(code, result.error?.message ?? code);
         }
         throw new DeskStreamError(
           "DESK_UNAVAILABLE",
@@ -890,8 +990,26 @@ export class DeskBridgeStreams {
 
   private async frameOnce(stream: RunningStream): Promise<void> {
     const sink = this.deps.sink();
-    if (!sink || !sink.isConnected()) {
+    if (
+      !sink ||
+      !sink.isConnected() ||
+      sink.connectionEpoch() !== stream.epoch
+    ) {
+      // The server's stream lived on the old connection's pod.
       this.end(stream, "bridge_closed");
+      return;
+    }
+    const terms = this.deps.liveView();
+    if (terms !== null && terms.key !== stream.controller) {
+      // Someone else is in control now: this viewer was not let in for them.
+      this.end(stream, "session_ended");
+      return;
+    }
+    if (
+      terms === null &&
+      this.now() - stream.lastInputAt >= this.limits.takeoverIdleMs
+    ) {
+      this.end(stream, "session_ended");
       return;
     }
     if (this.now() - stream.startedAt >= this.limits.maxStreamMs) {
@@ -901,6 +1019,7 @@ export class DeskBridgeStreams {
     const result = await this.manager.capture(stream.start.sessionKey, null, {
       provider: stream.provider,
       timeoutMs: this.limits.captureTimeoutMs,
+      ...(stream.appScope ? { appScope: stream.appScope } : {}),
     });
     if (stream.closed) return;
     const png = result.ok ? result.screenshotPng : undefined;
@@ -943,14 +1062,7 @@ export class DeskBridgeStreams {
       stream.skipped += 1;
       return;
     }
-    // Keep frames at least one interval apart in time sent, not only in time
-    // captured: the agent and the server count frames a second per agent.
-    const gap =
-      Math.ceil(1000 / stream.start.fps) - (this.now() - stream.lastPublishAt);
-    if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap));
-    if (stream.closed) return;
-    stream.lastPublishAt = this.now();
-    const sent = sink.publishFrame({
+    const sent = await this.publish(stream, sink, {
       streamId: stream.start.streamId,
       seq: stream.seq,
       ts: this.now(),
@@ -958,6 +1070,7 @@ export class DeskBridgeStreams {
       h: size.height,
       jpeg,
     });
+    if (sent === null) return;
     if (sent === "closed") {
       this.end(stream, "bridge_closed");
       return;
@@ -975,6 +1088,31 @@ export class DeskBridgeStreams {
     stream.lastFrame = jpeg;
     // Input coordinates are in the pixels of the frame the viewer sees.
     stream.geometry = { frame: size, screen };
+  }
+
+  /**
+   * Hand a frame to the agent, one at a time for all streams and at least
+   * {@link BridgeStreamLimits.publishGapMs} after the last one: the agent and
+   * the server allow 5 frames a second per agent, whatever the number of
+   * streams. Null when the stream ended while it waited.
+   */
+  private publish(
+    stream: RunningStream,
+    sink: BridgeFrameSink,
+    frame: BridgeFrame,
+  ): Promise<FrameSendResult | null> {
+    const turn = this.publishChain.then(async () => {
+      const gap = this.limits.publishGapMs - (this.now() - this.lastPublishAt);
+      if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap));
+      if (stream.closed) return null;
+      this.lastPublishAt = this.now();
+      return sink.publishFrame(frame);
+    });
+    this.publishChain = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    return turn;
   }
 
   /** JPEG at the stream's quality, lowered until it fits; null if it never does. */

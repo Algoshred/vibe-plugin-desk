@@ -787,7 +787,7 @@ export class DeskManager {
   async capture(
     deskId: string,
     fencingToken: string | null,
-    options: { provider?: string; timeoutMs: number },
+    options: { provider?: string; timeoutMs: number; appScope?: DeskAppScope },
   ): Promise<DeskActResult> {
     const refuse = (
       code: NonNullable<DeskActResult["error"]>["code"],
@@ -833,6 +833,8 @@ export class DeskManager {
     // Registered as the caller's signal so a backend that ignores its signal
     // is still answered TIMEOUT when the frame budget runs out.
     this.callerSignals.set(action, timeout);
+    // The bridge view of an own machine shows only the session's apps.
+    if (options.appScope) this.appScopes.set(action, options.appScope);
     try {
       const result = await this.runCancellable(backend, action, {
         deskId,

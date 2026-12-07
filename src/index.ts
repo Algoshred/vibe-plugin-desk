@@ -167,7 +167,7 @@ export const createPlugin: VibePluginFactory = (
   const streams = new DeskBridgeStreams(manager, {
     sink: () => bridgeFrameSink(host),
     log,
-    inControl: () => safety.current() !== null,
+    liveView: () => safety.liveView(),
   });
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);

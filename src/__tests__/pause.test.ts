@@ -784,3 +784,17 @@ describe("vibe desk pause-on-input", () => {
     expect(c.store.pauseOnInput()).toEqual(PAUSE_ON_INPUT_DEFAULTS);
   });
 });
+
+describe("live view terms (S-16552a)", () => {
+  it("names the session in control and its apps, and nothing without one", async () => {
+    const t = await setup();
+    expect(t.safety.liveView()).toBeNull();
+    expect((await t.act({ type: "screenshot" })).ok).toBe(true);
+    const first = t.safety.liveView();
+    expect(first?.apps?.map((a) => a.toLowerCase())).toEqual(["notes"]);
+    expect(first?.key).toMatch(/^session-\d+$/);
+    // A withdrawn approval ends the session: no terms any more.
+    t.safety.revoke(STEWARD.id);
+    expect(t.safety.liveView()).toBeNull();
+  });
+});
