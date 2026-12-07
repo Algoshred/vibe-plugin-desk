@@ -168,6 +168,9 @@ export const createPlugin: VibePluginFactory = (
     sink: () => bridgeFrameSink(host),
     log,
     liveView: () => safety.liveView(),
+    consentHolds: (consent) => safety.liveViewConsentHolds(consent),
+    watchPersonInput: (holderKind, onInput) =>
+      safety.watchTakeover(holderKind, onInput),
   });
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);
@@ -284,9 +287,11 @@ export {
   DESK_SESSION_TOPIC,
   type DeskRemoteResult,
   type DeskRequester,
+  type DeskLiveViewTerms,
   DeskSafety,
   type DeskSessionEvent,
   frontAppOnly,
+  type LiveViewConsent,
   SAFETY_LIMITS,
 } from "./safety.js";
 export {
