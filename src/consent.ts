@@ -133,6 +133,11 @@ export const PAUSE_ON_INPUT_DEFAULTS: Readonly<Record<HolderKind, boolean>> = {
   workflow: true,
 };
 
+/** The last release of the kill switch on record (none: undefined). */
+export interface LastRelease {
+  resumedAt: string | undefined;
+}
+
 export function isHolderKind(value: unknown): value is HolderKind {
   return value === "steward" || value === "workflow";
 }
@@ -781,22 +786,32 @@ export class ConsentStore {
   }
 
   /**
-   * Release the kill switch. With `withdraw` (a kill that was held
-   * only in memory, its file write having failed), every approval is
-   * withdrawn in the same write, as the kill itself would have done.
-   */
-  /**
    * Settle a kill switch the daemon held only in memory since `at`, in one
    * locked write: already on disk, nothing to do; released by the person
-   * after `at`, withdraw the approvals the kill would have withdrawn; else
-   * write the kill now.
+   * after the kill, withdraw the approvals the kill would have withdrawn;
+   * else write the kill now.
+   *
+   * `before` is the last release on record when the kill was pressed, or
+   * null when that is not known. Only another release, not older than the
+   * kill, ends it. The time alone does not decide (BOFF-19337): the release
+   * before the kill may carry the same millisecond, or a later time when the
+   * clock stepped back since. In doubt, the kill holds.
    */
-  settleKill(source: string, at: string): "on-disk" | "released" | "engaged" {
+  settleKill(
+    source: string,
+    at: string,
+    before: LastRelease | null,
+  ): "on-disk" | "released" | "engaged" {
     let outcome: "on-disk" | "released" | "engaged" = "engaged";
     this.update((state) => {
       if (state.killSwitch) {
         outcome = "on-disk";
-      } else if (state.resumedAt !== undefined && state.resumedAt >= at) {
+      } else if (
+        before !== null &&
+        state.resumedAt !== undefined &&
+        state.resumedAt !== before.resumedAt &&
+        state.resumedAt >= at
+      ) {
         outcome = "released";
         withdrawApprovals(state);
       } else {
@@ -807,6 +822,11 @@ export class ConsentStore {
     return outcome;
   }
 
+  /**
+   * Release the kill switch. With `withdraw` (a kill that was held
+   * only in memory, its file write having failed), every approval is
+   * withdrawn in the same write, as the kill itself would have done.
+   */
   releaseKillSwitch(withdraw = false): void {
     this.update((state) => {
       delete state.killSwitch;
