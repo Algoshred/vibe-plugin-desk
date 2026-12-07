@@ -44,6 +44,7 @@ import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { provisionMetaProviders } from "@vibecontrols/plugin-sdk/providers";
 
+import { bridgeFrameSink, DeskBridgeStreams } from "./bridge-stream.js";
 import { type CliCommand, registerDeskCommands } from "./cli.js";
 import { ConsentStore, DAEMON_LOCK_WAIT_MS } from "./consent.js";
 import { DeskManager } from "./manager.js";
@@ -160,12 +161,24 @@ export const createPlugin: VibePluginFactory = (
   const cliStore = new ConsentStore(ctx.dataDir);
   const sessionFile = joinPath(ctx.dataDir, SESSION_FILE);
   const safety = new DeskSafety({ store, manager, logger: log, sessionFile });
-  const remote = new DeskRemote(manager, safety);
+  let host: HostServices | undefined;
+  // The live view over the bridge (S-16552a). The agent's `agent` / `bridge`
+  // service is looked up per use: the agent registers it after plugins load.
+  const streams = new DeskBridgeStreams(manager, {
+    sink: () => bridgeFrameSink(host),
+    log,
+    inControl: () => safety.current() !== null,
+  });
+  safety.onSessionEvent((event) => {
+    if (event.event === "ended") streams.sessionEnded(event.reason);
+  });
+  const remote = new DeskRemote(manager, safety, streams);
 
   const lifecycle = createLifecycleHooks({
     name: PLUGIN_NAME,
     telemetryEventName: "desk.meta.ready",
     onInit: async (hostServices: HostServices) => {
+      host = hostServices;
       await manager.init(hostServices);
       safety.start(hostServices);
       hostServices.serviceRegistry?.registerService?.(
@@ -199,6 +212,7 @@ export const createPlugin: VibePluginFactory = (
       );
     },
     onShutdown: (context?: PluginStopContext) => {
+      streams.stopAll("plugin_stopped");
       safety.stop();
       manager.stop();
       log.info(`desk manager stopped (${context?.reason ?? "shutdown"})`);
@@ -233,6 +247,15 @@ export const createPlugin: VibePluginFactory = (
 export default createPlugin;
 
 export { DESK_LIMITS, parseDeskAction, parseDeskTarget } from "./actions.js";
+export {
+  BRIDGE_STREAM_LIMITS,
+  type BridgeFrame,
+  type BridgeFrameSink,
+  DeskBridgeStreams,
+  type DeskInputEvent,
+  DeskStreamError,
+  type FrameSendResult,
+} from "./bridge-stream.js";
 export {
   CONSENT_FILE,
   ConsentError,

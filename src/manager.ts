@@ -95,6 +95,17 @@ export interface DeskIndicatorState {
 }
 
 /**
+ * Who is watching this screen over the bridge stream (S-16552a); null when
+ * nobody is. Holder kinds only: never who the viewer is by name.
+ */
+export interface DeskViewingState {
+  /** ISO time the first running stream started. */
+  since: string;
+  /** Holder kind of each running stream's viewer, at most one entry per kind. */
+  viewers: Array<"workflow" | "steward" | "person">;
+}
+
+/**
  * The apps one own-machine action may touch (BOFF-18156). The meta passes it
  * to a provider that sets {@link DeskSafetyHooks.enforcesAppScope}, as
  * `context.appScope` of `DeskBackend.act`.
@@ -206,6 +217,13 @@ export function notOnAllowList(app: string): string {
 export interface DeskSafetyHooks {
   activeApp?(signal: AbortSignal): Promise<DeskAppInfo | null>;
   showIndicator?(state: DeskIndicatorState | null): void;
+  /**
+   * Show or hide the "being viewed" state of the live-view stream over the
+   * bridge (S-16552a, desk contract v3 section 10). Separate from
+   * `showIndicator`, so a provider that does not implement it keeps exactly
+   * today's "in control" indicator.
+   */
+  showViewing?(state: DeskViewingState | null): void;
   onUserInput?(listener: (input: DeskUserInput) => void): () => void;
   readonly enforcesAppScope?: boolean;
 }
@@ -301,6 +319,24 @@ export class DeskManager {
     this.options.logger?.info(
       `desk manager ready (remote control ${this.consent ? "on" : "off"})`,
     );
+  }
+
+  /**
+   * Show or hide the "being viewed" state on every provider that draws it
+   * (S-16552a). Providers without `showViewing` are not called at all.
+   */
+  showViewing(state: DeskViewingState | null): void {
+    for (const { pluginName } of this.entries()) {
+      const hooks = this.hooksOf(pluginName);
+      if (typeof hooks?.showViewing !== "function") continue;
+      try {
+        hooks.showViewing(state);
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} could not show the viewing state: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   /** Forget every guard. In-flight actions finish; new ones are refused. */
@@ -743,10 +779,14 @@ export class DeskManager {
    * takes an idempotency slot (frames would push the Steward's own entries
    * out), and it is not audited one by one (the stream audits a summary when
    * it closes). The image itself is never audited or logged.
+   *
+   * `fencingToken` null is the bridge stream's view (S-16552a): the server
+   * bound the viewer to a live lease before it asked for the stream, and a
+   * frame raises nothing, so no token is checked against the fence.
    */
   async capture(
     deskId: string,
-    fencingToken: string,
+    fencingToken: string | null,
     options: { provider?: string; timeoutMs: number },
   ): Promise<DeskActResult> {
     const refuse = (
@@ -771,7 +811,11 @@ export class DeskManager {
       );
     }
     const fence = this.guardFor(pluginName).fenceOf(deskId);
-    if (fence !== null && BigInt(fencingToken) < fence) {
+    if (
+      fencingToken !== null &&
+      fence !== null &&
+      BigInt(fencingToken) < fence
+    ) {
       return refuse(
         "STALE_FENCING_TOKEN",
         `fencing token ${fencingToken} is below the desk's fence`,
@@ -798,7 +842,11 @@ export class DeskManager {
       // The fence may have moved while the screenshot was taken (a takeover):
       // the image may then show what happened after this lease ended.
       const after = this.guardFor(pluginName).fenceOf(deskId);
-      if (after !== null && BigInt(fencingToken) < after) {
+      if (
+        fencingToken !== null &&
+        after !== null &&
+        BigInt(fencingToken) < after
+      ) {
         return refuse(
           "STALE_FENCING_TOKEN",
           `fencing token ${fencingToken} was fenced out during the capture`,
