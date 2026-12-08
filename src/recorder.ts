@@ -1258,15 +1258,8 @@ export class DeskRecorder {
         permit.revision,
       );
       if (still) return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${still}`);
-      if (
-        !permit.appScope &&
-        !(await this.options.safety.appVisible(permit.apps, provider, stop))
-      ) {
-        return refuse(
-          "LOCAL_CONSENT_OFF",
-          "the app in front is not on the allow list",
-        );
-      }
+      // The provider holds the app scope for the find below: a point in an
+      // app off the list is refused there (safety.permitWatch).
       const found = await this.options.manager.inspect(
         provider,
         lease.deskId,

@@ -1468,12 +1468,24 @@ export class DeskSafety {
     }
     const { permit } = consent;
     const exempt = this.appScopeExempt(name);
+    const scoped = !exempt && permit.apps !== null;
+    // Watching reads labels and pixels anywhere on the screen, so a desk
+    // that cannot keep them to the approved apps is not watched at all, as
+    // the live view does with such a desk.
+    if (scoped && !manager.enforcesAppScope(name)) {
+      const kind = manager.kindOf(name) ?? name;
+      return {
+        ok: false,
+        code: "DESK_OFFLINE",
+        message: `the ${kind} desk cannot keep the recorder and the picker to the approved apps; update the provider plugin`,
+      };
+    }
     return {
       ok: true,
       provider: name,
       revision: permit.revision,
       apps: exempt ? null : permit.apps,
-      ...(!exempt && permit.apps !== null && manager.enforcesAppScope(name)
+      ...(scoped && permit.apps !== null
         ? { appScope: { apps: [...permit.apps] } }
         : {}),
       audit: { ...holderOf(requester).audit },

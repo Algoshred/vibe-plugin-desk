@@ -524,7 +524,7 @@ describe("recording takeover input", () => {
   });
 
   it("drops text typed in an app off the list even when an allowed one is in front later", async () => {
-    const t = await setup({ enforcesAppScope: false });
+    const t = await setup();
     await t.start();
     await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
     t.front.app = { name: "KeePass", bundleId: "keepass.exe" };
@@ -558,7 +558,7 @@ describe("recording takeover input", () => {
   });
 
   it("drops input while an app off the allow list is in front", async () => {
-    const t = await setup({ enforcesAppScope: false });
+    const t = await setup();
     await t.start();
     t.front.app = { name: "Mail", bundleId: "mail.exe" };
     await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
@@ -974,9 +974,36 @@ describe("picking an element", () => {
       ok: false,
       error: { code: "STALE_FENCING_TOKEN" },
     });
-    const elsewhere = await setup({ enforcesAppScope: false });
-    elsewhere.front.app = { name: "Mail", bundleId: "mail.exe" };
-    expect(await elsewhere.pick({ mode: "point", ...EDITOR })).toMatchObject({
+    const scopeless = await setup({ enforcesAppScope: false });
+    expect(await scopeless.pick({ mode: "point", ...EDITOR })).toMatchObject({
+      ok: false,
+      error: { code: "DESK_OFFLINE" },
+    });
+    expect(await scopeless.start()).toMatchObject({
+      ok: false,
+      error: { code: "DESK_OFFLINE" },
+    });
+    // A robot enrolled for every app has no list to keep to.
+    const everyApp = await setup({
+      enforcesAppScope: false,
+      robot: { apps: null },
+    });
+    expect(await everyApp.pick({ mode: "point", ...EDITOR })).toMatchObject({
+      ok: true,
+    });
+    const outside = await setup({
+      answer: (action) =>
+        action.type === "find"
+          ? {
+              ok: false,
+              error: {
+                code: "LOCAL_CONSENT_OFF",
+                message: "app 'mail.exe' is not on the allow list",
+              },
+            }
+          : undefined,
+    });
+    expect(await outside.pick({ mode: "point", ...EDITOR })).toMatchObject({
       ok: false,
       error: { code: "LOCAL_CONSENT_OFF" },
     });
