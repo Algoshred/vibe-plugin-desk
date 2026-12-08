@@ -67,6 +67,10 @@
  *     input unless they turned that off.
  *
  * One holder is in control at a time, Steward or FluidGrids.
+ *
+ * A script that runs on this machine (P2-04a, `run.ts`) sends each of its
+ * actions through the same checks ({@link DeskSafety.runInJob}), version 3
+ * actions included, and keeps its session from going idle while it runs.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
@@ -76,8 +80,11 @@ import type {
   DeskActRequest,
   DeskActResult,
   DeskErrorCode,
+  DeskRunContext,
+  DeskRunStep,
   DeskTarget,
 } from "@vibecontrols/plugin-sdk/desk";
+import { isCommandInterpreterApp } from "@burdenoff/ui-engine/script";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import {
@@ -156,6 +163,33 @@ export function frontAppOnly(action: DeskAction): boolean {
   }
 }
 
+/**
+ * Version 3 actions that work whatever app is in front: they name an app of
+ * the allow list, or only look at what the provider's app scope shows. Like
+ * `focus_window`, they are how a script gets from one approved app to the
+ * next. Only a provider that holds the app scope runs them.
+ */
+const SCOPED_ANYWHERE: ReadonlySet<DeskAction["type"]> = new Set([
+  "open_app",
+  "close_app",
+  "window_state",
+  "list_windows",
+  "find",
+  "get",
+]);
+
+const scopedAnywhere = (action: DeskAction) =>
+  SCOPED_ANYWHERE.has(action.type) ||
+  (action.type === "snapshot" && Object.keys(action).length > 1);
+
+/**
+ * Opening an app with arguments, or a terminal or script host, can run any
+ * command, so it needs the same permission as `shell` (threat review DR5b).
+ */
+const opensShell = (action: DeskAction) =>
+  action.type === "open_app" &&
+  ((action.args?.length ?? 0) > 0 || isCommandInterpreterApp(action.app));
+
 /** What a caller is told when the app in front is not approved. */
 const frontAppRefused = (holder: DeskHolder) =>
   `the app in front is not on this ${holder.noun}'s allow list; focus an approved app first`;
@@ -177,7 +211,9 @@ export type SessionEndReason =
   | "stopped"
   | "preempted"
   /** FluidGrids only: another workflow, or version, got a newer lease. */
-  | "superseded";
+  | "superseded"
+  /** A script started on this machine ended; nothing follows it. */
+  | "script_ended";
 
 /**
  * `desk.session` as the server receives it. A Steward session has exactly the
@@ -309,7 +345,13 @@ export function targetApps(action: DeskAction): string[] {
   };
   switch (action.type) {
     case "focus_window":
+    case "open_app":
+    case "close_app":
+    case "window_state":
       apps.push(action.app);
+      break;
+    case "list_windows":
+      if (action.app !== undefined) apps.push(action.app);
       break;
     case "click":
     case "secret_fill":
@@ -422,6 +464,8 @@ export class DeskSafety {
   private host: HostServices | undefined;
   private session: ActiveSession | null = null;
   private sessionSeq = 0;
+  // Scripts running now: their session does not go idle.
+  private runningScripts = 0;
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
@@ -435,6 +479,7 @@ export class DeskSafety {
   // The robot enrolment last seen (by its time), to audit `vibe desk robot`.
   private lastRobot: { enrolledAt: string | null } | null = null;
   private readonly listeners = new Set<(event: DeskSessionEvent) => void>();
+  private readonly tickListeners = new Set<() => void>();
   // The approvals behind the live-view terms handed out (BOFF-19310).
   private readonly viewConsents = new WeakMap<
     LiveViewConsent,
@@ -474,6 +519,11 @@ export class DeskSafety {
   private stopPolling(): void {
     if (this.poller) clearInterval(this.poller);
     this.poller = null;
+  }
+
+  /** Run `listener` on every watcher tick. Its failure never stops the watch. */
+  onTick(listener: () => void): void {
+    this.tickListeners.add(listener);
   }
 
   onSessionEvent(listener: (event: DeskSessionEvent) => void): () => void {
@@ -608,6 +658,7 @@ export class DeskSafety {
     try {
       this.persistKill();
       this.applyFileState(this.options.store.read());
+      for (const listener of this.tickListeners) listener();
     } catch (err) {
       this.options.logger?.warn(
         `desk safety check failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -935,7 +986,8 @@ export class DeskSafety {
 
   private expireIdle(): void {
     const idleMs = this.options.idleMs ?? SAFETY_LIMITS.idleMs;
-    if (this.session && this.now() - this.session.lastActionAt >= idleMs) {
+    if (!this.session || this.runningScripts > 0) return;
+    if (this.now() - this.session.lastActionAt >= idleMs) {
       this.endSession("idle");
     }
   }
@@ -1116,6 +1168,24 @@ export class DeskSafety {
     }
   }
 
+  /** Record a request for the person to approve, and say so once. */
+  private askForConsent(requester: DeskRequester, reason: string): void {
+    if (!this.recordPending(requester)) return;
+    this.options.logger?.warn(
+      `${printable(labelOf(requester))} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
+    );
+    this.host?.audit?.emit("desk.consent.requested", {
+      ...holderOf(requester).audit,
+      ...(requester.grantId !== undefined
+        ? {
+            grantId: requester.grantId,
+            grantVersion: requester.grantVersion,
+          }
+        : {}),
+      reason,
+    });
+  }
+
   /** The refusal for a requester the person has not approved. */
   private consentRefusal(requester: DeskRequester, reason: string): Refusal {
     const who = labelOf(requester);
@@ -1178,7 +1248,9 @@ export class DeskSafety {
   ): Refusal | null {
     if (permit.shell) return null;
     if (isSubject(requester)) {
-      return action.type === "shell" || action.type === "write_file"
+      return action.type === "shell" ||
+        action.type === "write_file" ||
+        opensShell(action)
         ? {
             ok: false,
             code: "SHELL_NOT_ALLOWED",
@@ -1187,7 +1259,7 @@ export class DeskSafety {
           }
         : null;
     }
-    return action.type === "shell"
+    return action.type === "shell" || opensShell(action)
       ? {
           ok: false,
           code: "LOCAL_CONSENT_OFF",
@@ -1243,21 +1315,7 @@ export class DeskSafety {
 
     const consent = this.permitOf(requester);
     if (!consent.ok) {
-      if (this.recordPending(requester)) {
-        this.options.logger?.warn(
-          `${printable(who)} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
-        );
-        this.host?.audit?.emit("desk.consent.requested", {
-          ...holder.audit,
-          ...(requester.grantId !== undefined
-            ? {
-                grantId: requester.grantId,
-                grantVersion: requester.grantVersion,
-              }
-            : {}),
-          reason: consent.reason,
-        });
-      }
+      this.askForConsent(requester, consent.reason);
       return this.consentRefusal(requester, consent.reason);
     }
     const { permit } = consent;
@@ -1438,7 +1496,11 @@ export class DeskSafety {
       }
     }
     // Focusing an allowed app is how a Steward gets out of a disallowed one.
-    if (action.type === "focus_window")
+    if (
+      action.type === "focus_window" ||
+      (scopedAnywhere(action) &&
+        this.options.manager.enforcesAppScope(provider))
+    )
       return this.scopeFor(approval, provider);
 
     const timeout = AbortSignal.timeout(SAFETY_LIMITS.activeAppTimeoutMs);
@@ -1498,6 +1560,135 @@ export class DeskSafety {
     request: DeskActRequest,
     signal: AbortSignal,
   ): Promise<DeskRemoteResult> {
+    return this.perform(requester, provider, request, signal, (name, options) =>
+      this.options.manager.act(request, name, options),
+    );
+  }
+
+  /**
+   * One action of a script running on this machine (P2-04a), through the
+   * same checks as {@link run}. `track` hears when the provider's own call
+   * ends, which can be after a stopped action was answered.
+   */
+  async runInJob(
+    requester: DeskRequester,
+    provider: string,
+    job: DeskRunContext,
+    action: DeskAction,
+    step: DeskRunStep,
+    signal: AbortSignal,
+    track: (ended: Promise<void>) => void,
+  ): Promise<DeskRemoteResult> {
+    const request = {
+      deskId: job.request.deskId,
+      fencingToken: job.fencingToken(),
+      action,
+    };
+    const result = await this.perform(
+      requester,
+      provider,
+      request,
+      signal,
+      (name, options) =>
+        this.options.manager.actInRun(name, job, action, step, {
+          ...options,
+          track,
+        }),
+    );
+    if (action.type !== "list_windows" || !result.windows) return result;
+    // A window title of an app outside the list stays on this machine.
+    const verdict = this.permitOf(requester);
+    const apps = verdict.ok ? verdict.permit.apps : [];
+    return apps === null || this.options.manager.kindOf(provider) === "browser"
+      ? result
+      : {
+          ...result,
+          windows: result.windows.filter((w) =>
+            appAllowed(
+              { apps },
+              {
+                name: w.app,
+                ...(w.processName ? { bundleId: w.processName } : {}),
+              },
+            ),
+          ),
+        };
+  }
+
+  /**
+   * Whether the person allows this requester to run a script now; if not,
+   * the request is recorded as waiting, as {@link authorize} does.
+   */
+  permitRun(
+    requester: DeskRequester,
+  ): { ok: true; shell: boolean } | { ok: false; message: string } {
+    const verdict = this.permitOf(requester);
+    if (verdict.ok) return { ok: true, shell: verdict.permit.shell };
+    this.askForConsent(requester, verdict.reason);
+    return {
+      ok: false,
+      message: this.consentRefusal(requester, verdict.reason).message,
+    };
+  }
+
+  /** Why another holder keeps a script from starting; null when none does. */
+  scriptBlockedBy(
+    requester: DeskRequester,
+    lease: { deskId: string; fencingToken: bigint },
+  ): string | null {
+    return this.busyRefusal(requester, lease)?.message ?? null;
+  }
+
+  /**
+   * A script starts, or gets the desk back after a pause: its holder is in
+   * control until the returned function is called. With `leave` that ends
+   * the session too; without it the session stays until it is idle, so a
+   * live view can go on after a robot's script. False when the approval was
+   * withdrawn meanwhile.
+   */
+  beginScript(
+    requester: DeskRequester,
+    lease: { deskId: string; provider: string; fencingToken: bigint },
+  ): ((leave?: boolean) => void) | false {
+    const verdict = this.permitOf(requester);
+    if (!verdict.ok) return false;
+    this.startOrTouch(
+      requester,
+      {
+        name: printable(verdict.permit.name),
+        revision: verdict.permit.revision,
+      },
+      lease,
+    );
+    this.runningScripts += 1;
+    let open = true;
+    return (leave = false) => {
+      if (!open) return;
+      open = false;
+      this.runningScripts -= 1;
+      if (!this.session || !sameHolder(this.session.requester, requester)) {
+        return;
+      }
+      // The idle time counts from the script's end, not its last action.
+      this.session.lastActionAt = this.now();
+      if (leave) this.endSession("script_ended");
+    };
+  }
+
+  private async perform(
+    requester: DeskRequester,
+    provider: string | undefined,
+    request: Pick<DeskActRequest, "deskId" | "fencingToken" | "action">,
+    signal: AbortSignal,
+    dispatch: (
+      provider: string,
+      options: {
+        signal: AbortSignal;
+        appScope?: DeskAppScope;
+        admit: () => string | null;
+      },
+    ) => Promise<DeskActResult>,
+  ): Promise<DeskRemoteResult> {
     const holder = holderOf(requester);
     const token = BigInt(request.fencingToken);
     const lease = { deskId: request.deskId, fencingToken: token };
@@ -1556,7 +1747,7 @@ export class DeskSafety {
       { ...lease, provider: verdict.provider },
     ).stop.signal;
     let consentLost = false;
-    const result = await this.options.manager.act(request, verdict.provider, {
+    const result = await dispatch(verdict.provider, {
       signal: AbortSignal.any([signal, stop]),
       ...(verdict.appScope ? { appScope: verdict.appScope } : {}),
       // The guard still awaits config and the workspace folder: right before

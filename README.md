@@ -36,6 +36,7 @@ Set these with `vibe config --set <key>=<value>`, for example `vibe config --set
 | `desk.kill-switch`      | off                                 | `on` refuses every action immediately                          |
 | `desk.workspace-folder` | `<profile data dir>/desk-workspace` | The only folder file and shell actions may use. Read at start. |
 | `desk.default-provider` | the elected provider                | The provider used when a request names none                    |
+| `desk.allow-shell`      | the person's approval decides       | `off` refuses every shell and file-write step of a script      |
 
 ## Own-machine safety
 
@@ -85,6 +86,7 @@ vibe desk consent approve <stewardId> --request <digest> [--apps "Safari,Notes"]
 vibe desk consent revoke <stewardId>
 vibe desk kill
 vibe desk resume
+vibe desk run <script.json> [--input name=value] [--apps "Notepad,notepad.exe"] [--allow-shell] [--provider <name>]
 vibe desk pause-on-input                           # show the setting
 vibe desk pause-on-input on --for steward          # on or off; --for steward, workflow or all (default all)
 ```
@@ -112,6 +114,9 @@ The agent mounts these routes under `/api/desk`, behind its own authentication:
 | `POST /kill` / `POST /resume`              | Press or release the kill switch (release: from this machine only on a workspace robot)                |
 | `GET /settings`                            | The person's local settings (`pauseOnInput`)                                                           |
 | `POST /settings`                           | Change them, from this machine only (below)                                                            |
+| `GET /capabilities`, `GET /sessions`       | What a script can use on this desk; the machine's sessions and who is busy on them                     |
+| `POST /run`, `GET /run/:jobId`             | Run a script and read its events, from this machine only                                               |
+| `POST /run/:jobId/cancel`                  | Stop it                                                                                                |
 | `GET /stream` (WebSocket)                  | Live view and takeover of a desk, served by the agent (below)                                          |
 
 `POST /act` body:
@@ -168,9 +173,34 @@ An own machine has no port the platform can reach, only the agent's outbound bri
 - **Errors.** `BAD_REQUEST`, `DESK_OFFLINE`, `UNSUPPORTED_ON_DESK` (no screenshot provider, a runtime without a JPEG encoder or an agent without `publishFrame`), `KILL_SWITCH`, `LOCAL_CONSENT_OFF`, `STALE_FENCING_TOKEN`, `TOO_MANY_REQUESTS`, `STREAM_CLOSED`, `DESK_UNAVAILABLE` (no frame sent yet, or the provider did not take the input).
 - **Who knows.** Each start is audited as `desk.stream.started` with the stream and session ids, the provider and the viewer's holder kind and reference; each end as `desk.stream` with counts and the reason. Neither holds a frame or anything typed. While a stream runs, providers that implement `showViewing` show that the screen is being viewed, and `desk.health` reports `viewing` (the number of streams).
 
+## Running a whole script
+
+A FluidGrids desktop script (`@burdenoff/ui-engine`, desktop schema) can run on the machine as one job (desk contract v3 section 7, P2-04a). The agent passes these bridge commands to the `desk` / `remote` service:
+
+| Command         | Service method        | Answer                                                                                            |
+| --------------- | --------------------- | ------------------------------------------------------------------------------------------------- |
+| `desk.run`      | `run(payload)`        | `{ jobId, accepted, replay?, error? }`; the script then runs on its own                           |
+| `desk.cancel`   | `cancel(payload)`     | `{ ok, jobId, cancelled }`; `cancelled` is false when no such job runs                            |
+| `desk.resume`   | `resume(payload)`     | `{ ok, jobId, error? }`                                                                           |
+| `desk.sessions` | `sessions()`          | `{ ok, sessions }`; empty while remote control is off                                             |
+| `desk.health`   | `health({ payload })` | As before; with `deskContractVersion: 3` in the payload it also has `capabilities` and `sessions` |
+
+- **Same rules as one action.** Every step passes the kill switch, the approval, the app allow list, the system shortcut rule, the fence and the guard. A window list shows only approved apps.
+- **Starting.** The checks run in this order: kill switch, remote control, fence, approval, one script at a time and session usable, schema and capabilities, shell. A refused request has no effect. A repeated `idempotencyKey` gets the first answer, and the end of a finished job is sent again.
+- **Shell.** Commands, file writes, opening an app with arguments and opening a terminal need `allowShell` in the request and the person's `--allow-shell`. `desk.allow-shell=off` refuses them all.
+- **Cancel.** The script stops between actions and runs its clean-up steps. An action still running after 3 seconds is aborted, and the job ends within 10 seconds. The kill switch stops it at once, without clean-up.
+- **Pause.** A takeover (a raised fence) or the person's own input stops the action in flight, and then the desk sends `paused`. Live-view input is refused until then. A hand back with a newer token runs the interrupted step again. A job that is still paused at its deadline fails with `LEASE_PREEMPTED`.
+- **Losing the server.** No new action starts once the last answered bridge message is 30 seconds old. At 60 seconds the script ends with `DESK_UNAVAILABLE` (`bridge_lost`), without clean-up.
+- **Events** go up as `{ jobId, seq, event }` through the agent's `agent` / `bridge` service, which needs `publishJobEvent`, `connectionEpoch` and `contactAgeMs` (P2-06); with an older agent `desk.run` is refused (`agent_outdated`). At most 4 are sent a second, and at most 2 MiB and 5 minutes wait; the last checkpoint and the end are always kept.
+- **Checkpoints** hold the index of the last finished top-level step (`stepIndex`, from 0) and the script's variables. `startAtStep: stepIndex + 1` with the `checkpoint` resumes there.
+- **Screenshots** are sent only from a desk that masks secret fields itself and did so: the X11 desk today. On other desks the job logs that none are sent (threat review DR10, BOFF-18783).
+- **Secrets.** A script cannot type a secret yet, so `secret_fill` is not among the capabilities (P2-17c).
+
+`vibe desk run script.json` runs a script for the person at the machine. It asks for consent as `workflow:local.<file name>`, with the script's hash as its version: the first run is refused, `vibe desk status` shows the approve command, and a changed script needs a new approval. Subject names that start with `local.` are kept for these scripts: the desk refuses a server request that names one, so approving a local script never lets the server run it. Press Ctrl+C to cancel it. Your own mouse or keyboard input ends it while pause on input is on for FluidGrids, because no server can hand it back.
+
 ## Actions
 
-The vocabulary is the one in `@vibecontrols/plugin-sdk/desk`, shared with the BotManor server: `screenshot`, `snapshot`, `click`, `type`, `secret_fill`, `key`, `scroll`, `navigate`, `focus_window`, `shell`, `read_file` and `write_file`. Every action is validated field by field before a provider sees it.
+The vocabulary is the one in `@vibecontrols/plugin-sdk/desk`, shared with the BotManor server: `screenshot`, `snapshot`, `click`, `type`, `secret_fill`, `key`, `scroll`, `navigate`, `focus_window`, `shell`, `read_file` and `write_file`. Every action is validated field by field before a provider sees it. The version 3 actions (`find`, `invoke`, `open_app` and others) reach a provider only from a script that runs on the machine.
 
 ## Writing a provider
 

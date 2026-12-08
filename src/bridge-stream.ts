@@ -984,7 +984,9 @@ export class DeskBridgeStreams {
         }
         throw new DeskStreamError(
           "DESK_UNAVAILABLE",
-          `the desk did not take the input (${code ?? "failed"})`,
+          code === "DESK_UNAVAILABLE"
+            ? `pausing: ${result.error?.message ?? "try again"}`
+            : `the desk did not take the input (${code ?? "failed"})`,
         );
       }
       applied += 1;

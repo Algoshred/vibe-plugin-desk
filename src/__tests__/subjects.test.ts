@@ -887,13 +887,20 @@ describe("only the person at the machine decides (DR17)", () => {
 
   it("offers the bridge nothing that approves, withdraws or enrols", () => {
     const methods = Object.getOwnPropertyNames(DeskRemote.prototype).sort();
-    // The live view (S-16552a) adds streaming and takeover input only.
+    // The live view (S-16552a) adds streaming and takeover input only, and
+    // whole scripts (P2-04a) starting, stopping and handing back a job
+    // (`resume` is a paused job's, never the kill switch's).
     expect(methods).toEqual([
       "act",
+      "cancel",
       "constructor",
       "fence",
       "health",
       "input",
+      "resume",
+      "run",
+      "scripts",
+      "sessions",
       "streamStart",
       "streamStop",
     ]);

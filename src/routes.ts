@@ -32,6 +32,14 @@
  * On a workspace robot (`vibe desk robot on`), `POST /resume` is local-only
  * too.
  *
+ * Scripts (P2-04a):
+ *
+ *   GET  /capabilities       what a script can use on this desk
+ *   GET  /sessions           the machine's sessions and who is busy on them
+ *   POST /run                run a script, from this machine only
+ *   GET  /run/:jobId         its events, from this machine only
+ *   POST /run/:jobId/cancel  stop it
+ *
  * The command channel never reaches these routes: it calls the
  * `desk` / `remote` service, which cannot approve anything or change a
  * setting.
@@ -61,7 +69,10 @@ import {
   isHolderKind,
   requestDigest,
 } from "./consent.js";
+import type { LocalRuns } from "./local-run.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
+import { DeskRemoteError } from "./requester.js";
+import { DeskRunBadRequest, type DeskRunner } from "./run.js";
 import type { DeskRemoteResult, DeskSafety } from "./safety.js";
 import { isSubjectId, isSubjectKind, subjectDigest } from "./subjects.js";
 
@@ -111,6 +122,8 @@ interface PeerServer {
 export interface DeskRoutesOptions {
   /** The peer address of a request. Defaults to the server's view of it. */
   peerOf?: (request: Request, server: PeerServer | null) => string | null;
+  runner?: DeskRunner;
+  localRuns?: LocalRuns;
 }
 
 const defaultPeerOf = (request: Request, server: PeerServer | null) =>
@@ -121,6 +134,9 @@ const isBody = (value: unknown): value is Body =>
 
 const SUBJECT_LOCAL_ONLY =
   "FluidGrids consent can only be changed on this machine: run 'vibe desk status'";
+
+const RUN_LOCAL_ONLY =
+  "scripts can only be started on this machine: run 'vibe desk run <script.json>'";
 
 const MAX_ID = 256;
 const ID = /^[A-Za-z0-9._:-]+$/;
@@ -184,6 +200,10 @@ export function parseActBody(
         idempotencyKey,
         timeoutMs,
         action: action.value,
+        // A version 3 caller gets the version 3 error codes.
+        ...(body["deskContractVersion"] === 3
+          ? { deskContractVersion: 3 as const }
+          : {}),
       },
       provider: name,
     },
@@ -250,6 +270,50 @@ export function createDeskRoutes(
         return managerFailure(set, err);
       }
     })
+
+    .get("/capabilities", async () => ({
+      capabilities: (await options.runner?.defaultCapabilities()) ?? null,
+    }))
+
+    .get("/sessions", async ({ set }) => {
+      try {
+        return { sessions: (await options.runner?.sessions()) ?? [] };
+      } catch {
+        return fail(set, 503, "the desk did not report its sessions");
+      }
+    })
+
+    .post("/run", async ({ body, set, request, server }) => {
+      if (!options.localRuns) return fail(set, 503, "desk is not ready");
+      if (!isLocalRequest(request.headers, peerOf(request, server))) {
+        return fail(set, 403, RUN_LOCAL_ONLY);
+      }
+      try {
+        return await options.localRuns.start(body);
+      } catch (err) {
+        if (
+          err instanceof DeskRunBadRequest ||
+          err instanceof DeskRemoteError
+        ) {
+          return fail(set, 400, err.message);
+        }
+        return managerFailure(set, err);
+      }
+    })
+
+    .get("/run/:jobId", ({ params, set, request, server }) => {
+      if (!isLocalRequest(request.headers, peerOf(request, server))) {
+        return fail(set, 403, RUN_LOCAL_ONLY);
+      }
+      const events = options.runner?.localEvents(params.jobId);
+      return events ? { events } : fail(set, 404, "no such local script run");
+    })
+
+    .post("/run/:jobId/cancel", ({ params, set }) =>
+      options.runner
+        ? options.runner.cancel({ jobId: params.jobId })
+        : fail(set, 503, "desk is not ready"),
+    )
 
     .get("/session", () => ({ inControl: safety?.current() ?? null }))
 

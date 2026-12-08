@@ -1,13 +1,13 @@
 import { describe, expect, it } from "bun:test";
 
 import {
-  DESK_ACTION_TYPES,
+  DESK_V2_ACTION_TYPES,
   type DeskAction,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import { DESK_LIMITS, parseDeskAction, parseDeskTarget } from "../actions.js";
 
-const VALID: Record<(typeof DESK_ACTION_TYPES)[number], DeskAction> = {
+const VALID: Record<(typeof DESK_V2_ACTION_TYPES)[number], DeskAction> = {
   screenshot: { type: "screenshot" },
   snapshot: { type: "snapshot" },
   click: {
@@ -39,7 +39,7 @@ const VALID: Record<(typeof DESK_ACTION_TYPES)[number], DeskAction> = {
 
 describe("parseDeskAction", () => {
   it("accepts every action of the vocabulary", () => {
-    for (const type of DESK_ACTION_TYPES) {
+    for (const type of DESK_V2_ACTION_TYPES) {
       expect(parseDeskAction(VALID[type])).toEqual({
         ok: true,
         value: VALID[type],
