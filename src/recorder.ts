@@ -310,6 +310,21 @@ function centerOf(bounds: DeskBounds): DeskPoint {
   return { x: bounds.x + bounds.w / 2, y: bounds.y + bounds.h / 2 };
 }
 
+/**
+ * Where an element's crop is taken: its centre when the element fits in a
+ * crop, else the clicked point, so a large element (a pane, a list) gives
+ * the part that was clicked.
+ */
+function cropCenter(
+  match: DeskMatch | null,
+  point: DeskPoint,
+  size: number,
+): DeskPoint {
+  return match && match.bounds.w <= size && match.bounds.h <= size
+    ? centerOf(match.bounds)
+    : point;
+}
+
 /** The lease a request names: its desk and, when it has one, its token. */
 function parseLease(body: Record<string, unknown>): {
   deskId: string;
@@ -345,11 +360,14 @@ function mergeField(a: TypedField, b: TypedField): TypedField {
   return a === "plain" && b === "plain" ? "plain" : "unknown";
 }
 
-/** A key event the person made, or null when it types text instead. */
+/**
+ * A key event the person made: the key names, `{ text }` when the key types
+ * one character instead (Shift applied), or null when nothing is valid.
+ */
 function keysOf(
   keys: readonly string[],
   limits: RecorderLimits,
-): string[] | "text" | null {
+): string[] | { text: string } | null {
   const names = keys
     .filter((k) => typeof k === "string" && KEY_NAME.test(k))
     .slice(0, limits.keys)
@@ -359,11 +377,11 @@ function keysOf(
   // A single printable character, with Shift at most, types text: it is
   // never sent as a key name, or a password would leave one key at a time.
   const printable = names.filter((k) => k.toLowerCase() !== "shift");
-  if (!shortcut && printable.length === 1 && [...printable[0]!].length === 1) {
-    return "text";
+  const char = printable[0];
+  if (!shortcut && printable.length === 1 && [...char!].length === 1) {
+    const shifted = printable.length !== names.length;
+    return { text: shifted ? char!.toUpperCase() : char! };
   }
-  if (!shortcut && printable.length === 1 && printable[0] === " ")
-    return "text";
   return names;
 }
 
@@ -398,9 +416,10 @@ export class DeskRecorder {
       : null;
   }
 
-  /** Whether a provider's desk can be recorded at all. */
+  /** Whether a provider's desk can be recorded through this agent. */
   canRecord(provider: string): boolean {
     const { manager } = this.options;
+    if (!this.options.bridge()) return false;
     if (manager.recordsInput(provider)) return true;
     const desk = manager.capabilitiesOf(provider);
     return (desk?.actions ?? []).includes("screenshot");
@@ -460,8 +479,16 @@ export class DeskRecorder {
         `the desk '${provider}' cannot be recorded`,
       );
     }
-    // Checked again after the awaits: two starts must not both win.
-    if (this.recording) {
+    // Checked again after the awaits: two starts must not both win, and a
+    // repeat of the start that won gets its answer.
+    const winner = this.recording;
+    if (winner) {
+      if (
+        winner.id === recordingId &&
+        winner.holderKey === holderKey(requester)
+      ) {
+        return this.startedAnswer(winner);
+      }
       return refuse(
         "DESK_UNAVAILABLE",
         "a recording is already running on this machine",
@@ -509,14 +536,22 @@ export class DeskRecorder {
       ending: null,
       ended: false,
     };
-    this.recording = recording;
-    this.syncTap();
     if (sources.includes("local")) {
-      const stop = this.options.manager.watchRecordInput(provider, (input) =>
-        this.take(recording, input),
-      );
+      let stop: (() => void) | null;
+      try {
+        stop = this.options.manager.watchRecordInput(provider, (input) =>
+          this.take(recording, input),
+        );
+      } catch (err) {
+        return refuse(
+          "DESK_UNAVAILABLE",
+          `the desk could not start watching the person's input: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       if (stop) recording.unsubscribe.push(stop);
     }
+    this.recording = recording;
+    this.syncTap();
     recording.timer = setInterval(
       () => void this.tick(recording),
       this.limits.tickMs,
@@ -692,7 +727,7 @@ export class DeskRecorder {
 
   private async capture(r: Recording, input: DeskRecordInput): Promise<void> {
     if (input.kind === "text") {
-      this.addText(
+      await this.addText(
         r,
         input.text,
         input.secret === true
@@ -706,12 +741,14 @@ export class DeskRecorder {
     if (input.kind === "key") {
       const keys = keysOf(input.keys, this.limits);
       if (keys === null) return;
-      if (keys === "text") {
-        const typed = input.keys.find((k) => k.toLowerCase() !== "shift") ?? "";
-        this.addText(r, typed, "unknown");
+      if (!Array.isArray(keys)) {
+        await this.addText(r, keys.text, "unknown");
         return;
       }
       await this.flushText(r);
+      // A key can move the focus (Tab, Enter, a shortcut): text typed after
+      // it is not known to go to the element clicked before.
+      r.lastTarget = null;
       if (!(await this.visible(r))) return;
       await this.windowChange(r);
       this.emit(r, { kind: "key", at: this.at(), keys });
@@ -734,7 +771,7 @@ export class DeskRecorder {
       ? await this.cropAt(
           r.provider,
           r.deskId,
-          match ? centerOf(match.bounds) : point,
+          cropCenter(match, point, this.limits.cropPixels),
           r.appScope,
         )
       : null;
@@ -751,11 +788,26 @@ export class DeskRecorder {
     });
   }
 
-  private addText(r: Recording, text: string, field: TypedField): void {
+  /**
+   * Add typed text to what waits to be sent. Text typed while an app off
+   * the allow list is in front is dropped here, when it is typed, and so is
+   * anything waiting with it: the app in front when it is sent may be
+   * another one.
+   */
+  private async addText(
+    r: Recording,
+    text: string,
+    field: TypedField,
+  ): Promise<void> {
     if (text.length === 0) return;
+    if (!(await this.visible(r))) {
+      r.pending = null;
+      return;
+    }
     const pending = r.pending;
     if (pending) {
       pending.text += text;
+      pending.since = this.now();
       pending.field = mergeField(pending.field, field);
     } else {
       r.pending = {
@@ -1193,7 +1245,12 @@ export class DeskRecorder {
       const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
       const point = named ?? (await this.waitForPoint(provider, stop));
       if (!point) {
-        return refuse("TIMEOUT", "nobody pointed at an element in time");
+        return refuse(
+          "TIMEOUT",
+          signal?.aborted
+            ? "the pick was cancelled"
+            : "nobody pointed at an element in time",
+        );
       }
       // The point is checked again: the approval may have changed meanwhile.
       const still = await this.options.safety.watchEnded(

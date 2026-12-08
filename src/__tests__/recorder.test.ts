@@ -387,6 +387,38 @@ describe("starting a recording", () => {
     await expect(t.pick({ timeoutMs: "soon" })).rejects.toThrow("timeoutMs");
   });
 
+  it("answers both copies of a start sent twice at once", async () => {
+    const t = await setup();
+    const [a, b] = await Promise.all([t.start(), t.start()]);
+    expect(a).toMatchObject({ ok: true, recordingId: "rec-1" });
+    expect(b).toMatchObject({ ok: true, recordingId: "rec-1" });
+    const [c] = await Promise.all([
+      t.stop(),
+      t.start({ recordingId: "rec-2" }),
+    ]);
+    expect(c).toMatchObject({ ok: true });
+  });
+
+  it("refuses, and keeps nothing running, when the provider cannot watch input", async () => {
+    const t = await setup();
+    const provider = t.providers.get("desk-test") as Record<string, unknown>;
+    provider["onRecordInput"] = () => {
+      throw new Error("no accessibility permission");
+    };
+    expect(await t.start()).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+    expect(t.recorder.current()).toBeNull();
+    delete provider["onRecordInput"];
+    expect(await t.start({ recordingId: "rec-2" })).toMatchObject({ ok: true });
+  });
+
+  it("says it cannot record through an agent without recorder events", async () => {
+    const t = await setup({ bridge: "none" });
+    expect(t.recorder.canRecord("desk-test")).toBe(false);
+  });
+
   it("caps the length and honours crops: false", async () => {
     const t = await setup();
     const answer = await t.start({
@@ -433,8 +465,8 @@ describe("recording takeover input", () => {
       SCREEN_PNG_LIMITS,
     );
     expect([crop.width, crop.height]).toEqual([64, 64]);
-    // Centred on the element (400, 300): the first pixel is at (368, 268).
-    expect([...crop.rgb.subarray(0, 3)]).toEqual([368 & 0xff, 268 & 0xff, 7]);
+    // The editor is larger than a crop: centred on the click (100, 100).
+    expect([...crop.rgb.subarray(0, 3)]).toEqual([68, 68, 7]);
     // The find and the screenshot carried the subject's app scope.
     expect(t.seen.some((a) => a.type === "find")).toBe(true);
     expect(t.seen.filter((a) => a.type === "click")).toHaveLength(1);
@@ -471,6 +503,37 @@ describe("recording takeover input", () => {
     ]);
     const summary = await t.stop();
     expect(summary).toMatchObject({ ok: true, reason: "stopped", masked: 1 });
+  });
+
+  it("masks text typed after a key that can move the focus", async () => {
+    const t = await setup();
+    await t.start();
+    await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
+    await t.takeover({ type: "type", text: "alice" });
+    await t.takeover({ type: "key", keys: ["Tab"] });
+    await t.takeover({ type: "type", text: "hunter2xyz" });
+    await t.stop();
+    expect(JSON.stringify(t.events)).not.toContain("hunter2xyz");
+    const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
+    expect(texts[0]).toMatchObject({ text: "alice" });
+    expect(texts[1]).toEqual({
+      kind: "text",
+      at: expect.any(String),
+      masked: true,
+    });
+  });
+
+  it("drops text typed in an app off the list even when an allowed one is in front later", async () => {
+    const t = await setup({ enforcesAppScope: false });
+    await t.start();
+    await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
+    t.front.app = { name: "KeePass", bundleId: "keepass.exe" };
+    await t.takeover({ type: "type", text: "vault-secret" });
+    t.front.app = { name: "Notepad", bundleId: APP };
+    await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
+    await t.stop();
+    expect(JSON.stringify(t.events)).not.toContain("vault-secret");
+    expect(t.kinds()).not.toContain("text");
   });
 
   it("sends typed text once the typing pauses", async () => {
@@ -672,7 +735,7 @@ describe("recording the person at the machine", () => {
     t.local({ kind: "text", text: "et", secret: true });
     t.local({ kind: "key", keys: ["Tab"] });
     t.local({ kind: "pointer", ...EDITOR, button: "middle" });
-    t.local({ kind: "key", keys: ["shift", "A"] });
+    t.local({ kind: "key", keys: ["shift", "a"] });
     t.local({ kind: "key", keys: [" "] });
     t.local({ kind: "key", keys: ["\u0000bad"] });
     await t.until(() => t.kinds().filter((k) => k === "pointer").length === 2);
@@ -862,7 +925,7 @@ describe("picking an element", () => {
     abort.abort();
     expect(await pending).toMatchObject({
       ok: false,
-      error: { code: "TIMEOUT" },
+      error: { code: "TIMEOUT", message: "the pick was cancelled" },
     });
   });
 
