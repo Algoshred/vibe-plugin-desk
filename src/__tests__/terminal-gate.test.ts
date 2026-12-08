@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import type { TerminalCapabilitiesLike } from "@burdenoff/ui-engine/terminal";
 
 import {
+  TERMINAL_GATE_MAX_PATH_CHARS,
   TERMINAL_GATE_MAX_STEPS,
   terminalStepRefusal,
 } from "../terminal-gate.js";
@@ -93,6 +94,49 @@ describe("terminal steps on the desk", () => {
     expect(terminalStepRefusal({ steps: [step] }, TERMINAL)).toBeNull();
   });
 
+  it("leaves out the common timeoutMs, and keeps it where the action has its own", () => {
+    const key = { ...ENTER, timeoutMs: 5_000 };
+    expect(terminalStepRefusal({ steps: [key] }, TERMINAL)).toBeNull();
+    expect(terminalStepRefusal({ steps: [CONNECT, key] }, TERMINAL)).toBeNull();
+    const wait = {
+      id: "w",
+      action: "terminal.wait",
+      text: { equals: "READY" },
+      timeoutMs: 5_000,
+    };
+    const waitDesk: TerminalCapabilitiesLike = {
+      ...TERMINAL,
+      actions: [...(TERMINAL.actions ?? []), "terminal.wait"],
+    };
+    // terminal.wait needs its own timeoutMs, so it reaches the action.
+    expect(terminalStepRefusal({ steps: [wait] }, waitDesk)).toBeNull();
+    const withoutTimeout = {
+      id: "w",
+      action: "terminal.wait",
+      text: { equals: "READY" },
+    };
+    expect(
+      terminalStepRefusal({ steps: [withoutTimeout] }, waitDesk)?.reason,
+    ).toBe("INVALID_STEP");
+  });
+
+  it("keeps a step's own __proto__ key as a field, so the step is refused", () => {
+    const step: unknown = JSON.parse(
+      '{"id":"k","action":"terminal.key","key":"ENTER","__proto__":{"key":"TAB"}}',
+    );
+    expect(terminalStepRefusal({ steps: [step] }, TERMINAL)).toMatchObject({
+      path: "0",
+      reason: "INVALID_STEP",
+    });
+  });
+
+  it("checks a disabled terminal step too", () => {
+    const disabled = { ...ENTER, disabled: true };
+    expect(terminalStepRefusal({ steps: [disabled] }, DESKTOP)?.reason).toBe(
+      "NO_TERMINAL_TARGET",
+    );
+  });
+
   it("refuses a terminal step that is not a valid terminal action", () => {
     const bad = { id: "k", action: "terminal.key", key: "rm -rf /" };
     expect(terminalStepRefusal({ steps: [bad] }, TERMINAL)).toEqual({
@@ -128,14 +172,21 @@ describe("terminal steps on the desk", () => {
     expect(terminalStepRefusal(elseOnly, DESKTOP)?.path).toBe("0.else.0");
   });
 
-  it("stops after a bounded number of steps", () => {
+  it("refuses a script longer than it walks, so no step goes unchecked", () => {
     const many = Array.from({ length: TERMINAL_GATE_MAX_STEPS }, () => WAIT);
+    expect(terminalStepRefusal({ steps: [...many, ENTER] }, DESKTOP)).toEqual({
+      path: "",
+      action: "",
+      reason: "TOO_MANY_STEPS",
+      message: `the script has more than ${TERMINAL_GATE_MAX_STEPS} steps for the terminal check`,
+    });
     expect(
-      terminalStepRefusal({ steps: [...many, ENTER] }, DESKTOP),
-    ).toBeNull();
+      terminalStepRefusal({ steps: many, cleanup: [ENTER] }, DESKTOP)?.reason,
+    ).toBe("TOO_MANY_STEPS");
     expect(
       terminalStepRefusal({ steps: [...many.slice(1), ENTER] }, DESKTOP)?.path,
     ).toBe(String(TERMINAL_GATE_MAX_STEPS - 1));
+    expect(terminalStepRefusal({ steps: many }, DESKTOP)).toBeNull();
   });
 
   it("walks a deeply nested script without overflowing the stack", () => {
@@ -145,6 +196,12 @@ describe("terminal steps on the desk", () => {
     }
     const found = terminalStepRefusal({ steps: [inner] }, DESKTOP);
     expect(found?.action).toBe("terminal.key");
-    expect(found?.path.split(".steps.").length).toBe(5_001);
+    // The path is cut to its innermost end.
+    expect(found?.path.length).toBe(TERMINAL_GATE_MAX_PATH_CHARS);
+    expect(found?.path.startsWith("…")).toBe(true);
+    expect(found?.path.endsWith(".steps.0")).toBe(true);
+    expect(found?.message.length).toBeLessThan(
+      TERMINAL_GATE_MAX_PATH_CHARS + 100,
+    );
   });
 });
