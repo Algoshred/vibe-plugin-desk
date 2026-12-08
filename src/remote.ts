@@ -34,11 +34,16 @@
  * `resume` and `sessions` for `desk.run`, `desk.cancel`, `desk.resume` and
  * `desk.sessions`. A refusal is an answer (`accepted: false`, `ok: false`);
  * only a malformed payload throws.
+ *
+ * The recorder and the picker (P2-04b, `recorder.ts`) add `recordStart`,
+ * `recordStop` and `pick` for `desk.record.start`, `desk.record.stop` and
+ * `desk.pick`, with the same rule: a refusal is an answer (`ok: false`).
  */
 import type { DeskBridgeStreams } from "./bridge-stream.js";
 import { type DeskManager, DeskManagerError } from "./manager.js";
 import { DeskRemoteError, ID, isRecord, parseRequester } from "./requester.js";
 import { parseActBody, toWire } from "./routes.js";
+import type { DeskRecorder } from "./recorder.js";
 import { DeskRunBadRequest, type DeskRunner } from "./run.js";
 import type { DeskSafety } from "./safety.js";
 
@@ -62,6 +67,12 @@ function bridgeStreams(
   return streams;
 }
 
+/** The recorder, or DESK_OFFLINE when this remote has none. */
+function recorderOf(recorder: DeskRecorder | undefined): DeskRecorder {
+  if (recorder) return recorder;
+  throw new DeskRemoteError("DESK_OFFLINE", "this desk cannot record");
+}
+
 /** Pass a malformed run request on as BAD_REQUEST. */
 async function answered<T>(answer: () => T | Promise<T>): Promise<T> {
   try {
@@ -80,7 +91,23 @@ export class DeskRemote {
     private readonly safety: DeskSafety,
     private readonly streams?: DeskBridgeStreams,
     private readonly runner?: DeskRunner,
+    private readonly recorder?: DeskRecorder,
   ) {}
+
+  /** `desk.record.start` (P2-04b): events follow as `desk.record.event`. */
+  async recordStart(payload: unknown) {
+    return recorderOf(this.recorder).start(payload);
+  }
+
+  /** `desk.record.stop` (P2-04b). Stopping takes access away: no consent needed. */
+  async recordStop(payload: unknown) {
+    return recorderOf(this.recorder).stop(payload);
+  }
+
+  /** `desk.pick` (P2-04b): the element the person points at, masked. */
+  async pick(payload: unknown, context?: { signal: AbortSignal }) {
+    return recorderOf(this.recorder).pickElement(payload, context?.signal);
+  }
 
   private scripts(): DeskRunner {
     if (this.runner) return this.runner;
@@ -201,6 +228,7 @@ export class DeskRemote {
     const session = this.safety.current();
     // Only while someone watches, so the answer is unchanged otherwise.
     const viewing = this.streams?.size ?? 0;
+    const recording = this.recorder?.current() ?? null;
     const payload = context?.payload;
     const v3 =
       this.runner && isRecord(payload) && payload["deskContractVersion"] === 3
@@ -215,6 +243,7 @@ export class DeskRemote {
       ...health,
       ...v3,
       ...(viewing > 0 ? { viewing } : {}),
+      ...(recording ? { recording } : {}),
       pauseOnInput: this.safety.pauseOnInput(),
       inControl: session
         ? {

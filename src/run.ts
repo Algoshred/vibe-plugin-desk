@@ -119,7 +119,7 @@ export const RUN_LIMITS = {
 } as const;
 
 /** Desks that mask secret fields in their screenshots, and say when not. */
-const SELF_MASKING_KINDS: ReadonlySet<string> = new Set(["x11"]);
+export const SELF_MASKING_KINDS: ReadonlySet<string> = new Set(["x11"]);
 
 /** Actions that type a secret: not offered until P2-17c. */
 const SECRET_ACTIONS: ReadonlySet<string> = new Set([
@@ -204,6 +204,8 @@ export interface DeskRunnerOptions {
   log?: BoundLogger;
   /** Shorter times for tests. */
   limits?: Partial<Record<keyof typeof RUN_LIMITS, number>>;
+  /** Whether the recorder can record this provider's desk (P2-04b). */
+  canRecord?: (provider: string) => boolean;
 }
 
 /** How a run request arrived. */
@@ -283,7 +285,7 @@ export class DeskRunner {
       selectorPlatforms: [...(desk?.selectorPlatforms ?? [])],
       scriptVersions: [UI_SCRIPT_VERSION],
       scriptSchemaHashes: [DESKTOP_SCRIPT_SCHEMA_HASH],
-      recorder: false,
+      recorder: this.options.canRecord?.(provider) ?? false,
       stream: (desk?.actions ?? []).includes("screenshot"),
       allowShell: shell && this.options.manager.shellSetting,
       sessions: true,

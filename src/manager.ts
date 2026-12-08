@@ -52,6 +52,14 @@ const STREAM_INPUT_ACTIONS: ReadonlySet<DeskActionType> = new Set([
   "key",
 ]);
 
+/** What the recorder and the picker may do to look at a screen (`inspect`). */
+const INSPECT_ACTIONS: ReadonlySet<DeskActionType> = new Set([
+  "find",
+  "screenshot",
+  "highlight",
+  "list_windows",
+]);
+
 /** Agent config keys (`vibe config --set <key>=<value>`). */
 export const DESK_CONFIG = {
   /** Must be "on" before any action runs. Off by default (spec §5.8). */
@@ -96,6 +104,52 @@ export interface DeskAppInfo {
  */
 export interface DeskUserInput {
   kind: "pointer" | "keyboard";
+}
+
+/**
+ * The person's own input in detail, for the recorder (P2-04b). A provider
+ * reports it through {@link DeskSafetyHooks.onRecordInput} only while a
+ * recording listens, and, like {@link DeskUserInput}, never what it or any
+ * other program injected.
+ *
+ * - `pointer`: a button press, in screen pixels. Moves are not reported.
+ * - `key`: a key that types nothing (`Enter`, `Tab`, `F5`) or a combination
+ *   with Ctrl, Alt or the system key (`["ctrl", "s"]`). Printable keys come
+ *   as `text`.
+ * - `text`: what the person typed, a few characters at a time. `secret` is
+ *   true when the field in focus is a password field (UI Automation
+ *   `IsPassword`, a secure text field): the text is then never sent.
+ */
+export type DeskRecordInput =
+  | {
+      kind: "pointer";
+      x: number;
+      y: number;
+      button: "left" | "right" | "middle";
+      count?: 1 | 2;
+    }
+  | { kind: "key"; keys: string[] }
+  | { kind: "text"; text: string; secret?: boolean };
+
+/** A point on the screen, in screen pixels. */
+export interface DeskPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Takeover input from the live view, as the recorder and the picker see it
+ * (P2-04b). Taps hear only input that passed every check of
+ * {@link DeskManager.input}.
+ */
+export interface DeskInputTap {
+  /**
+   * True takes the action, so it never reaches the provider: the picker's
+   * click on the element the person points at.
+   */
+  intercept?(provider: string, action: DeskAction): boolean;
+  /** The provider ran the action and answered ok. */
+  applied?(provider: string, action: DeskAction): void;
 }
 
 /**
@@ -244,6 +298,19 @@ export interface DeskSafetyHooks {
    */
   showViewing?(state: DeskViewingState | null): void;
   onUserInput?(listener: (input: DeskUserInput) => void): () => void;
+  /**
+   * The recorder (P2-04b): report the person's own input in detail
+   * ({@link DeskRecordInput}) until the returned function is called. The
+   * meta subscribes only while a recording on this provider runs.
+   */
+  onRecordInput?(listener: (input: DeskRecordInput) => void): () => void;
+  /**
+   * The picker (P2-04b): let the person point at one element on this screen
+   * and return where they clicked, in screen pixels, without passing the
+   * click on to the app under it. Null when they cancelled or `signal`
+   * aborted.
+   */
+  pickPoint?(signal: AbortSignal): Promise<DeskPoint | null>;
   readonly enforcesAppScope?: boolean;
 }
 
@@ -364,6 +431,8 @@ export class DeskManager {
     (ended: Promise<void>) => void
   >();
   private observer: DeskRunObserver | null = null;
+  // The recorder and the picker listen to takeover input (P2-04b).
+  private readonly inputTaps = new Set<DeskInputTap>();
   // The terms of the `run` request being decided. The guard reads them
   // before its first await, so two requests never see each other's.
   private runTerms: DeskRunTerms | null = null;
@@ -602,6 +671,153 @@ export class DeskManager {
       request.fencingToken,
       request.secretRefs,
     );
+  }
+
+  /** Whether the provider reports the person's own input in detail (P2-04b). */
+  recordsInput(pluginName: string): boolean {
+    return typeof this.hooksOf(pluginName)?.onRecordInput === "function";
+  }
+
+  /** Whether the provider lets the person point at an element itself (P2-04b). */
+  picksPoints(pluginName: string): boolean {
+    return typeof this.hooksOf(pluginName)?.pickPoint === "function";
+  }
+
+  /**
+   * Listen to the person's own input in detail on one provider (P2-04b).
+   * Null when the provider cannot report it. A listener that throws is
+   * ignored, so one bad event cannot stop the provider's reports.
+   */
+  watchRecordInput(
+    pluginName: string,
+    listener: (input: DeskRecordInput) => void,
+  ): (() => void) | null {
+    const hooks = this.hooksOf(pluginName);
+    if (typeof hooks?.onRecordInput !== "function") return null;
+    const stop = hooks.onRecordInput((input) => {
+      try {
+        listener(input);
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk recorder could not take an input event: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+    return () => {
+      try {
+        stop();
+      } catch {
+        // The provider is gone; nothing left to stop.
+      }
+    };
+  }
+
+  /** Ask the provider for the point the person picks (P2-04b); null if it cannot. */
+  async pickPoint(
+    pluginName: string,
+    signal: AbortSignal,
+  ): Promise<DeskPoint | null> {
+    const hooks = this.hooksOf(pluginName);
+    if (typeof hooks?.pickPoint !== "function") return null;
+    const picked = await hooks.pickPoint(
+      AbortSignal.any([signal, this.epoch.signal]),
+    );
+    if (
+      !picked ||
+      !Number.isFinite(picked.x) ||
+      !Number.isFinite(picked.y) ||
+      picked.x < 0 ||
+      picked.y < 0
+    ) {
+      return null;
+    }
+    return { x: Math.round(picked.x), y: Math.round(picked.y) };
+  }
+
+  /** Hear takeover input on the live view (P2-04b). Returns the function that stops. */
+  tapInput(tap: DeskInputTap): () => void {
+    this.inputTaps.add(tap);
+    return () => {
+      this.inputTaps.delete(tap);
+    };
+  }
+
+  /** Whether a script is acting on the desk right now (P2-04a). */
+  scriptActing(pluginName: string, deskId: string): boolean {
+    return this.observer?.acting(pluginName, deskId) ?? false;
+  }
+
+  /**
+   * A read-only look at a provider's screen for the recorder and the picker
+   * (P2-04b): `find`, `screenshot`, `highlight` or `list_windows`. Like a
+   * live-view frame it is not an action of a lease: it neither checks nor
+   * raises the fence, takes no idempotency slot and starts no session. The
+   * kill switch and remote control still hold, and an app scope reaches
+   * only a provider that enforces it.
+   */
+  async inspect(
+    pluginName: string,
+    deskId: string,
+    action: DeskAction,
+    options: {
+      timeoutMs: number;
+      appScope?: DeskAppScope;
+      signal?: AbortSignal;
+    },
+  ): Promise<DeskActResult> {
+    const refuse = (
+      code: NonNullable<DeskActResult["error"]>["code"],
+      message: string,
+    ): DeskActResult => ({
+      ok: false,
+      provenance: "UNTRUSTED",
+      error: { code, message },
+    });
+    if (!INSPECT_ACTIONS.has(action.type)) {
+      return refuse(
+        "UNSUPPORTED_ON_DESK",
+        `${action.type} is not a look at the screen`,
+      );
+    }
+    if (this.stopped)
+      return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+    await this.refreshSafety();
+    if (this.killSwitchEngaged) {
+      return refuse("KILL_SWITCH", "the kill switch was pressed");
+    }
+    if (!this.consent) {
+      return refuse(
+        "LOCAL_CONSENT_OFF",
+        "remote control is off on this machine",
+      );
+    }
+    const backend = this.backendOf(pluginName);
+    if (!backend || !backend.actions.includes(action.type)) {
+      return refuse(
+        "UNSUPPORTED_ON_DESK",
+        `desk provider '${pluginName}' cannot ${action.type}`,
+      );
+    }
+    const call: DeskAction = { ...action };
+    const timeout = AbortSignal.timeout(options.timeoutMs);
+    this.callerSignals.set(
+      call,
+      options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
+    );
+    if (options.appScope) this.appScopes.set(call, options.appScope);
+    try {
+      const result = await this.runCancellable(backend, call, {
+        deskId,
+        signal: timeout,
+        paths: {},
+      });
+      return { ...result, provenance: "UNTRUSTED" };
+    } catch (err) {
+      return refuse(
+        "DESK_OFFLINE",
+        err instanceof Error ? err.message : "the desk did not answer",
+      );
+    }
   }
 
   /**
@@ -1180,6 +1396,17 @@ export class DeskManager {
     if (this.observer?.acting(pluginName, deskId)) {
       return refuse("DESK_UNAVAILABLE", "the robot is pausing; try again");
     }
+    // The picker takes the click the person aimed at an element (P2-04b):
+    // it is answered as done and never reaches the app.
+    for (const tap of this.inputTaps) {
+      let taken = false;
+      try {
+        taken = tap.intercept?.(pluginName, action) === true;
+      } catch {
+        // A picker that fails lets the input through, as if it were not there.
+      }
+      if (taken) return { ok: true, provenance: "UNTRUSTED" };
+    }
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const caller = options.signal
       ? AbortSignal.any([timeout, options.signal])
@@ -1193,6 +1420,15 @@ export class DeskManager {
         signal: caller,
         paths: {},
       });
+      if (result.ok) {
+        for (const tap of this.inputTaps) {
+          try {
+            tap.applied?.(pluginName, action);
+          } catch {
+            // A recorder's failure never fails the person's input.
+          }
+        }
+      }
       return version2Result(result);
     } catch (err) {
       return refuse(

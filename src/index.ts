@@ -49,6 +49,7 @@ import { type CliCommand, registerDeskCommands } from "./cli.js";
 import { ConsentStore, DAEMON_LOCK_WAIT_MS } from "./consent.js";
 import { LOCAL_RUN_DIR, LocalRuns } from "./local-run.js";
 import { DeskManager } from "./manager.js";
+import { DeskRecorder, recordBridge } from "./recorder.js";
 import { DeskRemote } from "./remote.js";
 import { createDeskRoutes } from "./routes.js";
 import { DeskRunner } from "./run.js";
@@ -178,6 +179,14 @@ export const createPlugin: VibePluginFactory = (
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);
   });
+  // The recorder and the element picker (P2-04b).
+  const recorder = new DeskRecorder({
+    manager,
+    safety,
+    bridge: () =>
+      recordBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
+    log,
+  });
   // Whole scripts (P2-04a), from the server or from the person here.
   const runner = new DeskRunner({
     manager,
@@ -185,6 +194,7 @@ export const createPlugin: VibePluginFactory = (
     bridge: () =>
       jobBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
     log,
+    canRecord: (provider) => recorder.canRecord(provider),
   });
   const localRuns = new LocalRuns(
     runner,
@@ -192,7 +202,7 @@ export const createPlugin: VibePluginFactory = (
     joinPath(ctx.dataDir, LOCAL_RUN_DIR),
   );
   safety.onTick(() => localRuns.poll());
-  const remote = new DeskRemote(manager, safety, streams, runner);
+  const remote = new DeskRemote(manager, safety, streams, runner, recorder);
 
   const lifecycle = createLifecycleHooks({
     name: PLUGIN_NAME,
@@ -233,6 +243,7 @@ export const createPlugin: VibePluginFactory = (
     },
     onShutdown: (context?: PluginStopContext) => {
       streams.stopAll("plugin_stopped");
+      recorder.stopAll();
       runner.stop();
       safety.stop();
       manager.stop();
@@ -295,6 +306,17 @@ export {
   parseSteward,
   parseSubject,
 } from "./requester.js";
+export {
+  DeskRecorder,
+  RECORDER_LIMITS,
+  type RecordBridge,
+  type RecordEnvelope,
+  type RecordEvent,
+  recordBridge,
+  type RecordingEndReason,
+  type RecordingSummary,
+} from "./recorder.js";
+export { isSecretField, RecordingMask } from "./record-mask.js";
 export { DeskRunner, RUN_LIMITS } from "./run.js";
 export { type JobBridge, JobOutbox, OUTBOX_LIMITS } from "./run-events.js";
 export type {
@@ -343,6 +365,9 @@ export {
   type DeskAppScope,
   type DeskAppScopedContext,
   type DeskIndicatorState,
+  type DeskInputTap,
+  type DeskPoint,
+  type DeskRecordInput,
   DeskManager,
   DeskManagerError,
   type DeskProviderInfo,
