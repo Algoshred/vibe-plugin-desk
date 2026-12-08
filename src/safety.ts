@@ -1411,6 +1411,131 @@ export class DeskSafety {
     };
   }
 
+  /**
+   * The recorder and the picker (P2-04b): may this requester watch the
+   * screen and the input on it now? The checks of {@link authorize} that do
+   * not depend on an action, in its order: kill switch, remote control,
+   * consent (an unapproved requester is recorded as waiting), another holder
+   * in control. Watching starts no session and moves no fence.
+   */
+  async permitWatch(
+    requester: DeskRequester,
+    provider: string | undefined,
+    lease?: { deskId: string; fencingToken: bigint },
+  ): Promise<
+    | {
+        ok: true;
+        provider: string;
+        revision: string;
+        /** Null: every app. */
+        apps: string[] | null;
+        appScope?: DeskAppScope;
+        /** Ids for the audit trail: never a name. */
+        audit: Record<string, string>;
+      }
+    | Refusal
+  > {
+    const manager = this.options.manager;
+    if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
+      return {
+        ok: false,
+        code: "KILL_SWITCH",
+        message: "the kill switch is engaged",
+      };
+    }
+    if (!(await manager.remoteControlOn())) {
+      return {
+        ok: false,
+        code: "LOCAL_CONSENT_OFF",
+        message: "remote control is off on this machine",
+      };
+    }
+    const consent = this.permitOf(requester);
+    if (!consent.ok) {
+      this.askForConsent(requester, consent.reason);
+      return this.consentRefusal(requester, consent.reason);
+    }
+    const busy = this.busyRefusal(requester, lease);
+    if (busy) return busy;
+    let name: string;
+    try {
+      name = await manager.resolveProviderName(provider);
+    } catch (err) {
+      if (err instanceof DeskManagerError) {
+        return { ok: false, code: "DESK_OFFLINE", message: err.message };
+      }
+      throw err;
+    }
+    const { permit } = consent;
+    const exempt = this.appScopeExempt(name);
+    return {
+      ok: true,
+      provider: name,
+      revision: permit.revision,
+      apps: exempt ? null : permit.apps,
+      ...(!exempt && permit.apps !== null && manager.enforcesAppScope(name)
+        ? { appScope: { apps: [...permit.apps] } }
+        : {}),
+      audit: { ...holderOf(requester).audit },
+    };
+  }
+
+  /**
+   * Why a watch begun under `revision` must end now, or null while it may go
+   * on: the kill switch, remote control turned off, the approval withdrawn or
+   * replaced, or another holder in control of the machine.
+   */
+  async watchEnded(
+    requester: DeskRequester,
+    revision: string,
+  ): Promise<
+    "kill_switch" | "remote_control_off" | "consent_revoked" | "busy" | null
+  > {
+    const manager = this.options.manager;
+    if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
+      return "kill_switch";
+    }
+    const verdict = this.permitOf(requester);
+    if (!verdict.ok || verdict.permit.revision !== revision) {
+      return "consent_revoked";
+    }
+    if (this.busyRefusal(requester, undefined)) return "busy";
+    if (!(await manager.remoteControlOn())) return "remote_control_off";
+    return null;
+  }
+
+  /**
+   * Whether the app in front may be watched under `apps` (null: every app).
+   * A desk whose kind holds no app scope (the managed browser) shows only
+   * its own app; a desk that cannot tell which app is in front shows none.
+   */
+  async appVisible(
+    apps: string[] | null,
+    provider: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (apps === null) return true;
+    let active: DeskAppInfo | null | undefined;
+    try {
+      active = await this.options.manager.activeApp(
+        provider,
+        AbortSignal.any([
+          signal,
+          AbortSignal.timeout(SAFETY_LIMITS.activeAppTimeoutMs),
+        ]),
+      );
+    } catch {
+      return false;
+    }
+    return active ? appAllowed({ apps }, active) : false;
+  }
+
+  /** Whether a provider's kind holds no app scope (the managed browser). */
+  private appScopeExempt(provider: string): boolean {
+    const kind = this.options.manager.kindOf(provider);
+    return kind !== undefined && APP_SCOPE_EXEMPT_KINDS.has(kind);
+  }
+
   /** The app scope for a provider that holds one, else none. */
   private scopeFor(
     approval: Pick<Approval, "apps">,

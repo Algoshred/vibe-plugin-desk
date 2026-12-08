@@ -889,7 +889,8 @@ describe("only the person at the machine decides (DR17)", () => {
     const methods = Object.getOwnPropertyNames(DeskRemote.prototype).sort();
     // The live view (S-16552a) adds streaming and takeover input only, and
     // whole scripts (P2-04a) starting, stopping and handing back a job
-    // (`resume` is a paused job's, never the kill switch's).
+    // (`resume` is a paused job's, never the kill switch's), and the
+    // recorder and the picker (P2-04b) watching the screen.
     expect(methods).toEqual([
       "act",
       "cancel",
@@ -897,6 +898,9 @@ describe("only the person at the machine decides (DR17)", () => {
       "fence",
       "health",
       "input",
+      "pick",
+      "recordStart",
+      "recordStop",
       "resume",
       "run",
       "scripts",
