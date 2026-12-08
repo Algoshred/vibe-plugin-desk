@@ -196,7 +196,7 @@ A FluidGrids desktop script (`@burdenoff/ui-engine`, desktop schema) can run on 
 - **Screenshots** are sent only from a desk that masks secret fields itself and did so: the X11 desk today. On other desks the job logs that none are sent (threat review DR10, BOFF-18783).
 - **Secrets.** A script cannot type a secret yet, so `secret_fill` is not among the capabilities (P2-17c).
 
-`vibe desk run script.json` runs a script for the person at the machine. It asks for consent as `workflow:local.<file name>`, with the script's hash as its version: the first run is refused, `vibe desk status` shows the approve command, and a changed script needs a new approval. Press Ctrl+C to cancel it. Your own mouse or keyboard input ends it while pause on input is on for FluidGrids, because no server can hand it back.
+`vibe desk run script.json` runs a script for the person at the machine. It asks for consent as `workflow:local.<file name>`, with the script's hash as its version: the first run is refused, `vibe desk status` shows the approve command, and a changed script needs a new approval. Subject names that start with `local.` are kept for these scripts: the desk refuses a server request that names one, so approving a local script never lets the server run it. Press Ctrl+C to cancel it. Your own mouse or keyboard input ends it while pause on input is on for FluidGrids, because no server can hand it back.
 
 ## Actions
 
