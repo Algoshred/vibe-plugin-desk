@@ -27,6 +27,8 @@
  *   fields itself and did so (X11 today; threat review DR10, BOFF-18783).
  * - **Secrets.** There is no way to type one from a script until the desk
  *   can redeem one-time references (P2-17c): `secret_fill` is not offered.
+ * - **Terminal steps** that this desk's capabilities do not cover are refused
+ *   `UNSUPPORTED_ON_DESK` before any action runs (`terminal-gate.ts`, TM10).
  */
 import {
   createDeskDriver,
@@ -87,6 +89,7 @@ import type {
   SessionEndReason,
 } from "./safety.js";
 import { pngSize } from "./stream.js";
+import { terminalStepRefusal } from "./terminal-gate.js";
 
 export const RUN_LIMITS = {
   /** An action still running this long after a cancel is aborted. */
@@ -117,6 +120,12 @@ export const RUN_LIMITS = {
 
 /** Desks that mask secret fields in their screenshots, and say when not. */
 const SELF_MASKING_KINDS: ReadonlySet<string> = new Set(["x11"]);
+
+/** Actions that type a secret: not offered until P2-17c. */
+const SECRET_ACTIONS: ReadonlySet<string> = new Set([
+  "secret_fill",
+  "terminal.secret_fill",
+]);
 
 const errorOf = (
   code: DeskActError["code"],
@@ -259,7 +268,8 @@ export class DeskRunner {
 
   /**
    * What a script can use on a provider's desk (contract section 6).
-   * `secret_fill` is left out until a script can redeem a secret (P2-17c).
+   * `secret_fill` and `terminal.secret_fill` are left out until a script can
+   * redeem a secret (P2-17c).
    */
   capabilities(
     provider: string,
@@ -268,7 +278,7 @@ export class DeskRunner {
     const desk = this.options.manager.capabilitiesOf(provider);
     return {
       deskContractVersion: 3,
-      actions: (desk?.actions ?? []).filter((a) => a !== "secret_fill"),
+      actions: (desk?.actions ?? []).filter((a) => !SECRET_ACTIONS.has(a)),
       targetKinds: [...(desk?.targetKinds ?? [])],
       selectorPlatforms: [...(desk?.selectorPlatforms ?? [])],
       scriptVersions: [UI_SCRIPT_VERSION],
@@ -495,6 +505,18 @@ export class DeskRunner {
         "this desk does not accept the script's schema",
         { schemaHash: request.schemaHash.slice(0, 128) },
       );
+    }
+    // Terminal steps first, on the script as it arrived (TM10): a terminal
+    // step this desk cannot run is refused with its own reason, before the
+    // desktop schema, which has no terminal step, sees it.
+    const terminal = terminalStepRefusal(request.script, capabilities);
+    if (terminal) {
+      return errorOf("UNSUPPORTED_ON_DESK", terminal.message, {
+        reason: "terminal_step",
+        step: terminal.path,
+        action: terminal.action,
+        terminalReason: terminal.reason,
+      });
     }
     let script: DesktopUiScript;
     try {

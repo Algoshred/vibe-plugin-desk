@@ -454,6 +454,25 @@ describe("the checks before the first step", () => {
       },
     ]);
     expect((await refusal({}, secret))?.code).toBe("UNSUPPORTED_ON_DESK");
+    // A terminal step this desk cannot run (TM10), even next to valid steps.
+    const terminal = {
+      scriptVersion: 1,
+      surface: "desktop",
+      steps: [
+        write("a", "never typed"),
+        { id: "t", action: "terminal.key", key: "ENTER" },
+      ],
+    };
+    expect(await refusal({ script: terminal })).toMatchObject({
+      code: "UNSUPPORTED_ON_DESK",
+      detail: {
+        reason: "terminal_step",
+        step: "1",
+        action: "terminal.key",
+        terminalReason: "NO_TERMINAL_TARGET",
+      },
+    });
+    expect(t.typed()).toEqual([]);
     expect(await refusal({ provider: "nope" })).toMatchObject({
       code: "DESK_OFFLINE",
     });
