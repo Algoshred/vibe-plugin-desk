@@ -200,6 +200,10 @@ export function parseActBody(
         idempotencyKey,
         timeoutMs,
         action: action.value,
+        // A version 3 caller gets the version 3 error codes.
+        ...(body["deskContractVersion"] === 3
+          ? { deskContractVersion: 3 as const }
+          : {}),
       },
       provider: name,
     },

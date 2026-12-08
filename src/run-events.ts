@@ -14,7 +14,10 @@
  *   and leave a gap in `seq`. The last `checkpoint` and the `finished` event
  *   are always kept;
  * - leaves out what a later event replaces while it still waits: an older
- *   checkpoint, and the start of a step that has already ended.
+ *   checkpoint, and the start of a step that has already ended;
+ * - lets `paused` and `resumed` overtake what waits, because a person sends
+ *   input only after `paused`, and keeps only the newest few events before a
+ *   cancelled job's end, which is due within 10 seconds.
  *
  * There is no acknowledgement per event. An event counts as delivered once
  * the agent sent something later on the same connection and the server
@@ -40,6 +43,8 @@ export const OUTBOX_LIMITS = {
   maxAgeMs: DESK_V3_LIMITS.jobBufferMs,
   /** Once a job finished, how long older events may hold its end back. */
   finishWithinMs: 30_000,
+  /** Events that may still go before a cancelled job's end (2 seconds). */
+  beforeCancelled: 8,
 } as const;
 
 /** What a job hands its events to. */
@@ -88,6 +93,11 @@ export function jobBridge(service: unknown): JobBridge | null {
     },
   };
 }
+
+const OVERTAKING: ReadonlySet<DeskJobEvent["kind"]> = new Set([
+  "paused",
+  "resumed",
+]);
 
 interface Entry {
   event: DeskJobEvent;
@@ -171,8 +181,19 @@ export class JobOutbox implements JobEvents {
       seq: null,
       sent: null,
     };
-    this.entries.push(entry);
-    if (bounded.kind === "finished") this.finished = entry;
+    if (OVERTAKING.has(bounded.kind)) {
+      const at = this.entries.findIndex(
+        ({ seq, event: waiting }) =>
+          seq === null && !OVERTAKING.has(waiting.kind),
+      );
+      this.entries.splice(at < 0 ? this.entries.length : at, 0, entry);
+    } else {
+      this.entries.push(entry);
+    }
+    if (bounded.kind === "finished") {
+      this.finished = entry;
+      if (bounded.status === "cancelled") this.shortenQueue();
+    }
     this.trim();
     this.start();
     this.flush();
@@ -211,6 +232,19 @@ export class JobOutbox implements JobEvents {
     this.entries = this.entries.filter(
       (entry) => entry.seq !== null || !replaced(entry.event),
     );
+  }
+
+  /** Keep the newest few unsent events, the last checkpoint and the end. */
+  private shortenQueue(): void {
+    const waiting = this.entries.filter(
+      (entry) => entry.sent === null && entry.event.kind !== "checkpoint",
+    );
+    const drop = new Set(waiting.slice(0, -OUTBOX_LIMITS.beforeCancelled - 1));
+    this.entries = this.entries.filter((entry) => {
+      if (!drop.has(entry)) return true;
+      if (entry.seq === null) this.nextSeq += 1;
+      return false;
+    });
   }
 
   /** Hold the size and age limits; the last checkpoint and the end stay. */
@@ -292,7 +326,11 @@ export class LocalJobLog implements JobEvents {
     // The images are only for the listener; the log keeps no screen content.
     if (event.kind !== "screenshot") this.events.push(envelope);
     if (this.events.length > 1_000) this.events.shift();
-    this.onEvent?.(envelope);
+    try {
+      this.onEvent?.(envelope);
+    } catch {
+      // A listener that fails (a full disk) must not stop the script's end.
+    }
   }
 
   list(): readonly DeskJobEventEnvelope[] {

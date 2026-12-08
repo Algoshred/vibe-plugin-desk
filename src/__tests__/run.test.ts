@@ -194,10 +194,12 @@ async function setup(options: SetupOptions = {}) {
       .map((e) => e.event)
       .find((e): e is Extract<DeskJobEvent, { kind: K }> => e.kind === kind);
   /** Wait until the job is over on the machine, then for its last event. */
-  const end = async () => {
+  const end = async (jobId = "job-1") => {
+    const last = () =>
+      events.find((e) => e.jobId === jobId && e.event.kind === "finished");
     await until(() => runner.current() === null);
-    await until(() => find("finished") !== undefined, 15_000);
-    return find("finished")!;
+    await until(() => last() !== undefined, 15_000);
+    return last()!.event as Extract<DeskJobEvent, { kind: "finished" }>;
   };
   const typed = () => [...values];
   return {
@@ -295,10 +297,17 @@ describe("a script over the bridge", () => {
     expect(t.memory.calls[0]?.type).toBe("close_app");
 
     const noCleanup = script([write("a", "one")]);
+    const withOutput = {
+      ...noCleanup,
+      outputs: [{ name: "v", value: { var: "v" } }],
+    };
     await t.remote.run(
-      t.request(noCleanup, { startAtStep: 1, fencingToken: "7" }),
+      t.request(withOutput, { startAtStep: 1, fencingToken: "7", checkpoint }),
     );
-    await t.until(() => t.runner.current() === null);
+    expect(await t.end("job-3")).toMatchObject({
+      status: "succeeded",
+      outputs: { v: "kept" },
+    });
     expect(t.typed()).toEqual(["kept"]);
     expect(
       codeOf(
@@ -591,6 +600,25 @@ describe("cancel", () => {
     expect(t.typed()).toEqual(["one"]);
     expect(t.memory.calls.at(-1)?.type).toBe("close_app");
     expect((await t.remote.cancel({ jobId: "job-1" })).cancelled).toBe(false);
+  }, 20_000);
+
+  it("starts no further action of the step it lands in", async () => {
+    const found = Promise.withResolvers<void>();
+    const t = await setup({
+      wrap: (desk) => ({
+        act: async (action, context) => {
+          if (action.type === "find") await found.promise;
+          return desk.act(action, context);
+        },
+      }),
+    });
+    await t.remote.run(t.request(script([write("pay", "one")])));
+    await t.until(() => t.safety.current() !== null);
+    await Bun.sleep(30);
+    await t.remote.cancel({ jobId: "job-1" });
+    found.resolve();
+    expect((await t.end()).status).toBe("cancelled");
+    expect(t.typed()).toEqual([]);
   }, 20_000);
 
   it("does not wait for an action, or a clean-up, that hangs", async () => {
@@ -1027,6 +1055,16 @@ describe("a script started on this machine", () => {
       capabilities: { sessions: true },
     });
     expect((await t.call("GET", "/sessions")).body).toEqual({ sessions: [] });
+    // The person's own input ends a local script: no server hands it back.
+    const waiting = { script: script([wait("w", 10_000)]) };
+    const second = (await t.call("POST", "/run", waiting)).body;
+    await t.until(() => t.runner.current() !== null);
+    await Bun.sleep(30);
+    t.person({ kind: "keyboard" });
+    await t.until(() => t.runner.current() === null);
+    expect(
+      t.runner.localEvents(String(second["jobId"]))?.at(-1)?.event,
+    ).toMatchObject({ error: { code: "LEASE_PREEMPTED" } });
     // Nothing of a local script goes to the server.
     expect(t.events).toEqual([]);
   });
@@ -1130,6 +1168,27 @@ describe("a script started on this machine", () => {
     expect(lines.at(-1)).toContain('"cancelled"');
   }, 20_000);
 
+  it("stops a script whose CLI gave up while it was being checked", async () => {
+    const t = await local({
+      wrap: () => ({
+        sessions: async () => {
+          await Bun.sleep(200);
+          return [{ locked: false, interactive: true }];
+        },
+      }),
+    });
+    const stop = new AbortController();
+    const lines: string[] = [];
+    setTimeout(() => stop.abort(), 60);
+    await runFromCli(
+      t.dir,
+      { script: script([wait("w", 10_000)]) },
+      (line) => lines.push(JSON.stringify(line)),
+      { signal: stop.signal, pollMs: 10 },
+    );
+    expect(lines.at(-1)).toContain('"cancelled"');
+  }, 20_000);
+
   it("says when no agent takes the script", async () => {
     const dir = join(tempDir(), LOCAL_RUN_DIR);
     cleanups.push(() =>
@@ -1158,6 +1217,39 @@ describe("a script started on this machine", () => {
     const robot = cli(t);
     await robot.run("desk kill");
     expect(robot.out[0]).toContain("stays a workspace robot");
+  });
+});
+
+describe("single actions next to a script", () => {
+  it("wait for it, and a version 3 caller gets version 3 codes", async () => {
+    const t = await setup();
+    const { subject } = t.request(script([]));
+    const act = (key: string, over = {}) =>
+      t.remote.act(
+        {
+          deskContractVersion: 3,
+          subject,
+          deskId: "default",
+          fencingToken: "5",
+          idempotencyKey: key,
+          timeoutMs: 1_000,
+          action: { type: "key", keys: ["a"] },
+          ...over,
+        },
+        { signal: new AbortController().signal },
+      );
+    await t.remote.run(t.request(script([wait("w", 300)])));
+    await t.until(() => t.safety.current() !== null);
+    expect(await act("k1")).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+    await t.until(() => t.runner.current() === null);
+    expect(await act("k2")).toMatchObject({ ok: true });
+    const gone = { type: "click", target: { by: "ref", ref: "missing" } };
+    expect(await act("k3", { action: gone })).toMatchObject({
+      error: { code: "TARGET_NOT_FOUND", detail: { matches: 0 } },
+    });
   });
 });
 

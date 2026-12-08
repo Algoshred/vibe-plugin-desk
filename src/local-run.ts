@@ -142,15 +142,22 @@ export class LocalRuns {
     }
     for (const name of names) {
       const id = REQUEST.exec(name)?.[1];
-      if (id) void this.take(id);
+      if (id && !this.starting.has(id)) void this.take(id);
+    }
+    // After the requests, so a cancel finds the one it belongs to.
+    for (const name of names) {
       if (name.endsWith(".cancel")) this.cancel(name.slice(0, -7));
     }
   }
 
   private readonly jobs = new Map<string, string>();
+  /** Requests being checked now, and whether the CLI gave up on them. */
+  private readonly starting = new Map<string, { cancelled: boolean }>();
 
   private cancel(id: string): void {
     rmSync(join(this.dir, `${id}.cancel`), { force: true });
+    const starting = this.starting.get(id);
+    if (starting) starting.cancelled = true;
     const jobId = this.jobs.get(id);
     if (jobId) this.runner.cancel({ jobId });
   }
@@ -172,10 +179,16 @@ export class LocalRuns {
   private async take(id: string): Promise<void> {
     const path = join(this.dir, `${id}.json`);
     const out = join(this.dir, `${id}.jsonl`);
-    const write = (line: LocalRunLine) =>
-      appendFileSync(out, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+    const write = (line: LocalRunLine) => {
+      try {
+        appendFileSync(out, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+      } catch {
+        // The CLI is gone or the disk is full; the script's end still counts.
+      }
+    };
+    const starting = { cancelled: false };
+    this.starting.set(id, starting);
     try {
-      if (!existsSync(path)) return;
       const tooLarge = statSync(path).size > MAX_REQUEST_BYTES;
       const text = tooLarge ? "" : readFileSync(path, "utf8");
       rmSync(path, { force: true });
@@ -185,10 +198,15 @@ export class LocalRuns {
         if (event.event.kind !== "screenshot") write({ event });
         if (event.event.kind === "finished") this.jobs.delete(id);
       });
-      if (ack.accepted) this.jobs.set(id, ack.jobId);
       write({ ack });
+      if (ack.accepted) {
+        this.jobs.set(id, ack.jobId);
+        if (starting.cancelled) this.runner.cancel({ jobId: ack.jobId });
+      }
     } catch (err) {
       write({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      this.starting.delete(id);
     }
   }
 }

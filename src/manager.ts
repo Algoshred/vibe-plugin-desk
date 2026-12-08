@@ -259,8 +259,8 @@ export type FenceReason = "takeover" | "user_input";
 export interface DeskRunObserver {
   /** The desk's fence rose: a running job with a lower token must pause. */
   fenceRaised(provider: string, deskId: string, reason: FenceReason): void;
-  /** True while a script may still be driving this desk. */
-  acting(provider: string, deskId: string): boolean;
+  /** True while a script may still be driving this provider's screen. */
+  acting(provider: string): boolean;
 }
 
 /** What the desk meta decides about one `run` request, asked by the guard. */
@@ -937,6 +937,20 @@ export class DeskManager {
     this.callEpochs.set(call.action, this.epoch.signal);
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
+    // A single action never lands in the middle of a running script.
+    if (this.observer?.acting(pluginName)) {
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: {
+            code: "DESK_UNAVAILABLE",
+            message: "a script is running on this desk",
+          },
+        },
+        request.deskContractVersion,
+      );
+    }
     if (options.signal) this.callerSignals.set(call.action, options.signal);
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
@@ -1155,7 +1169,7 @@ export class DeskManager {
     this.observer?.fenceRaised(pluginName, deskId, "takeover");
     // The person and the robot never drive the screen at the same time
     // (contract section 10): input waits until the script has paused.
-    if (this.observer?.acting(pluginName, deskId)) {
+    if (this.observer?.acting(pluginName)) {
       return refuse("DESK_UNAVAILABLE", "the robot is pausing; try again");
     }
     const timeout = AbortSignal.timeout(options.timeoutMs);

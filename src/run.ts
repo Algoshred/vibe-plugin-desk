@@ -18,7 +18,8 @@
  * - **Pause.** A takeover (a raised fence) or the person's own input aborts
  *   the action in flight and starts no other. `paused` goes out once the
  *   provider's call has ended, or after 1 second. A hand back with a newer
- *   token runs the interrupted work again from its start.
+ *   token runs the interrupted step again from its start. A script the
+ *   person started here has nobody to hand it back, so it ends instead.
  * - **Bridge loss.** For a job from the server: no new action once the last
  *   answered bridge message is 30 seconds old; at 60 seconds the job ends
  *   `DESK_UNAVAILABLE` (`bridge_lost`) without its clean-up steps.
@@ -30,6 +31,7 @@
 import {
   createDeskDriver,
   deskBackendFromAct,
+  type DeskCallContext,
 } from "@burdenoff/ui-engine/desk";
 import {
   realClock,
@@ -90,7 +92,7 @@ export const RUN_LIMITS = {
   /** An action still running this long after a cancel is aborted. */
   cancelActionMs: 3_000,
   /** A cancelled job ends by now, clean-up done or not (contract: 10 s). */
-  cancelMs: 9_000,
+  cancelMs: 7_500,
   /** `paused` waits at most this long for the provider's call to end. */
   quiesceMs: 1_000,
   /** Age of the last answered bridge message: no new action, then the end. */
@@ -158,10 +160,12 @@ interface Job {
   cancel: AbortController;
   /** The action in flight. */
   action: AbortController | null;
+  /** That action belongs to the script's clean-up. */
+  cleaningUp: boolean;
   /** Provider calls that have not ended. */
   calls: Set<Promise<void>>;
   state: "running" | "pausing" | "paused" | "ended";
-  /** An action was cut off by a pause; its driver call runs again. */
+  /** An action was cut off by a pause; its step runs again. */
   interrupted: boolean;
   stepId: string;
   /** Resolves when the state leaves `pausing`. */
@@ -172,7 +176,7 @@ interface Job {
   force: PromiseWithResolvers<DeskRunOutcome>;
   context: DeskRunContext | null;
   /** Gives the session back; null while the job is not in control. */
-  release: (() => void) | null;
+  release: ((leave?: boolean) => void) | null;
   timers: Array<ReturnType<typeof setTimeout>>;
   shots: Map<string, { mime: "image/jpeg"; dataBase64: string }>;
   lastError: DeskJobError | null;
@@ -215,8 +219,8 @@ export class DeskRunner {
     options.manager.observeRuns({
       fenceRaised: (provider, deskId, reason) =>
         this.fenceRaised(provider, deskId, reason),
-      acting: (provider, deskId) =>
-        this.onDesk(provider, deskId) && this.job?.state !== "paused",
+      acting: (provider) =>
+        this.job?.provider === provider && this.job.state !== "paused",
     });
     options.safety.onSessionEvent((event) => {
       if (event.event === "ended" && event.reason) {
@@ -290,10 +294,7 @@ export class DeskRunner {
   async sessions(requested?: string): Promise<DeskSession[]> {
     const provider = await this.resolve(requested);
     if (typeof provider !== "string") return [];
-    const sessions = await this.options.manager.sessionsOf(
-      provider,
-      AbortSignal.timeout(this.limits.sessionsMs),
-    );
+    const sessions = await this.askSessions(provider);
     const job = this.job;
     const holder = this.options.safety.current();
     const busy = job
@@ -426,22 +427,33 @@ export class DeskRunner {
     return ack;
   }
 
-  /** Why the provider's session cannot run a script; null when it can. */
-  private async unusable(provider: string): Promise<DeskActError | null> {
-    let sessions: DeskSession[] | undefined;
+  /** The provider's sessions, within our time even if it ignores its signal. */
+  private async askSessions(
+    provider: string,
+  ): Promise<DeskSession[] | undefined> {
+    const late = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => late.reject(new Error("no answer in time")),
+      this.limits.sessionsMs,
+    );
     try {
-      sessions = await Promise.race([
+      return await Promise.race([
         this.options.manager.sessionsOf(
           provider,
           AbortSignal.timeout(this.limits.sessionsMs),
         ),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error("no answer in time")),
-            this.limits.sessionsMs,
-          ),
-        ),
+        late.promise,
       ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Why the provider's session cannot run a script; null when it can. */
+  private async unusable(provider: string): Promise<DeskActError | null> {
+    let sessions: DeskSession[] | undefined;
+    try {
+      sessions = await this.askSessions(provider);
     } catch (err) {
       this.options.log?.warn(
         `desk provider ${provider} did not report its session: ${err instanceof Error ? err.message : String(err)}`,
@@ -547,6 +559,7 @@ export class DeskRunner {
       clock: new PausableClock(),
       cancel: new AbortController(),
       action: null,
+      cleaningUp: false,
       calls: new Set(),
       state: "running",
       interrupted: false,
@@ -619,20 +632,33 @@ export class DeskRunner {
     const { request, script } = job;
     const start = request.startAtStep ?? 0;
     const pastTheEnd = start >= script.steps.length && start > 0;
-    if (pastTheEnd && !script.cleanup?.length) {
-      return { status: "succeeded", outputs: {}, stepCount: 0 };
-    }
-    const result = await runDesktopUiScript(script, this.driver(job), {
+    const nothingLeft = pastTheEnd && !script.cleanup?.length;
+    // Only the outputs are left: evaluate them from the checkpoint, behind a
+    // step that does nothing (a script needs one).
+    const body: DesktopUiScript = nothingLeft
+      ? { ...script, steps: [{ id: "resumed", action: "log", message: "" }] }
+      : script;
+    const result = await runDesktopUiScript(body, this.driver(job), {
       ...(request.inputs ? { inputs: request.inputs } : {}),
-      ...(start > 0
+      ...(start > 0 && !nothingLeft
         ? { startAt: pastTheEnd ? "cleanup.0" : String(start) }
         : {}),
       ...(request.checkpoint ? { variables: request.checkpoint.vars } : {}),
       allowShell: job.allowShell,
       schemaHash: request.schemaHash,
       signal: job.cancel.signal,
-      onEvent: (event) => this.report(job, event),
+      onEvent: (event) => {
+        if (!nothingLeft) this.report(job, event);
+      },
+      // A step a pause cut off runs again from its start after the hand back.
+      restartStep: async () => {
+        if (!job.interrupted) return false;
+        job.interrupted = false;
+        await this.handedBack(job);
+        return job.state === "running";
+      },
       onCheckpoint: ({ stepIndex, variables }) => {
+        if (nothingLeft) return;
         const bytes = Buffer.byteLength(JSON.stringify(variables), "utf8");
         if (bytes > this.limits.checkpointBytes) return;
         job.events.push({ kind: "checkpoint", stepIndex, vars: variables });
@@ -667,6 +693,7 @@ export class DeskRunner {
     switch (event.kind) {
       case "STEP_STARTED":
         job.stepId = stepId;
+        job.interrupted = false;
         job.steps += 1;
         job.events.push({
           kind: "step_started",
@@ -744,13 +771,11 @@ export class DeskRunner {
     });
   }
 
-  /** The engine's desk driver, with every call repeated after a pause. */
   private driver(job: Job): UiDeskDriver {
-    const driver = createDeskDriver(
+    return createDeskDriver(
       deskBackendFromAct({
         capabilities: () => job.capabilities,
-        act: (action, { stepId, timeoutMs }) =>
-          this.act(job, action, stepId, timeoutMs),
+        act: (action, call) => this.act(job, action, call),
       }),
       {
         clock: job.clock,
@@ -760,53 +785,13 @@ export class DeskRunner {
           : { storeScreenshot: (png) => this.keepShot(job, png) }),
       },
     );
-    /**
-     * Run one driver call; when a pause cut it off, wait for the hand back
-     * and run it again from its start (it finds its element anew).
-     */
-    const again =
-      <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
-      async (...args: A): Promise<R> => {
-        for (;;) {
-          job.interrupted = false;
-          const attempt = call(...args);
-          await attempt.catch(() => undefined);
-          if (!job.interrupted) return attempt;
-          await this.handedBack(job);
-          if (job.state === "ended") return attempt;
-        }
-      };
-    const screenshot = driver.screenshot?.bind(driver);
-    return {
-      ...driver,
-      resolve: again(driver.resolve),
-      act: again(driver.act),
-      read: again(driver.read),
-      readAll: again(driver.readAll),
-      pressKeys: again(driver.pressKeys),
-      navigate: again(driver.navigate),
-      pageText: again(driver.pageText),
-      containsText: again(driver.containsText),
-      scrollPage: again(driver.scrollPage),
-      focusWindow: again(driver.focusWindow),
-      openApp: again(driver.openApp),
-      closeApp: again(driver.closeApp),
-      windowState: again(driver.windowState),
-      listWindows: again(driver.listWindows),
-      pattern: again(driver.pattern),
-      runCommand: again(driver.runCommand),
-      readFile: again(driver.readFile),
-      writeFile: again(driver.writeFile),
-      ...(screenshot ? { screenshot: again(screenshot) } : {}),
-    };
   }
 
   /** One action of the script, through the safety checks and the guard. */
   private async act(
     job: Job,
     action: DeskAction,
-    stepId: string,
-    timeoutMs: number | undefined,
+    { stepId, timeoutMs, signal }: DeskCallContext,
   ): Promise<DeskRemoteResult> {
     const over = (): DeskRemoteResult => ({
       ok: false,
@@ -819,7 +804,9 @@ export class DeskRunner {
     };
     await this.inContact(job);
     const context = job.context;
-    if (job.state === "ended" || !context) return over();
+    // The engine passes the cancel signal for every step but the clean-up:
+    // one step can need several actions, and none starts after a cancel.
+    if (job.state === "ended" || !context || signal?.aborted) return over();
     if (job.state === "running" && context.fenced()) {
       this.pause(job, "takeover");
     }
@@ -827,6 +814,7 @@ export class DeskRunner {
 
     const stop = new AbortController();
     job.action = stop;
+    job.cleaningUp = signal === undefined;
     const result = await this.options.safety.runInJob(
       job.requester,
       job.provider,
@@ -927,6 +915,18 @@ export class DeskRunner {
     // The clean-up steps of a cancelled script do not wait for a hand back.
     if (job.cancel.signal.aborted) {
       job.force.resolve({ status: "cancelled", stepCount: job.steps });
+      return;
+    }
+    // No server hands a local script back, so it ends here.
+    if (!job.contact) {
+      this.end(
+        errorOf(
+          "LEASE_PREEMPTED",
+          reason === "user_input"
+            ? "you used the mouse or keyboard; start the script again, or first run 'vibe desk pause-on-input off --for workflow'"
+            : "someone took over the desk",
+        ),
+      );
       return;
     }
     job.state = "pausing";
@@ -1030,9 +1030,10 @@ export class DeskRunner {
       // A person has the desk: the clean-up steps could not act.
       cancelled();
     } else {
-      const running = job.action;
       job.timers.push(
-        setTimeout(() => running?.abort(), this.limits.cancelActionMs),
+        setTimeout(() => {
+          if (!job.cleaningUp) job.action?.abort();
+        }, this.limits.cancelActionMs),
         setTimeout(cancelled, this.limits.cancelMs),
       );
     }
@@ -1106,8 +1107,10 @@ export class DeskRunner {
     for (const timer of job.timers) clearTimeout(timer);
     job.cancel.abort();
     job.action?.abort();
-    job.release?.();
+    const release = job.release;
     job.release = null;
+    // Nothing follows a local script, so its holder leaves at once.
+    release?.(job.contact === null);
     this.wake(job);
     if (this.job === job) this.job = null;
     const outcome = {

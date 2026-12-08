@@ -34,7 +34,7 @@
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1203.2",
-    "@burdenoff/ui-engine": "2026.1207.1",
+    "@burdenoff/ui-engine": "2026.1207.2",
     "@types/bun": "^1.4.4",
     "elysia": "^1.4.29",
     "eslint": "^9.39.5",

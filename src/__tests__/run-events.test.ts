@@ -158,6 +158,24 @@ describe("JobOutbox", () => {
     expect(sent.at(-1)?.event.kind).toBe("finished");
   });
 
+  it("lets a pause overtake the backlog and ends a cancelled job soon", () => {
+    const { outbox, sent, pass } = setup();
+    for (let i = 0; i < 100; i += 1) outbox.push(succeeded(String(i)));
+    outbox.push({ kind: "paused", reason: "takeover", stepId: "a", at: "t" });
+    outbox.push({ kind: "resumed", at: "t" });
+    pass(600);
+    expect(kinds(sent).slice(0, 3)).toEqual([
+      "1:step_succeeded",
+      "2:paused",
+      "3:resumed",
+    ]);
+    outbox.push({ ...finished, status: "cancelled" });
+    pass(2_500);
+    expect(sent.at(-1)?.event.kind).toBe("finished");
+    // The newest events before the end are kept.
+    expect(sent.at(-2)?.event).toMatchObject({ stepPath: "99" });
+  });
+
   it("sends the end again when asked, and nothing for a job without one", () => {
     const { outbox, sent, pass } = setup();
     outbox.resendFinished();
@@ -246,6 +264,11 @@ describe("LocalJobLog", () => {
     local.push(log("late"));
     local.resendFinished();
     local.close();
+    const failing = new LocalJobLog("j", () => {
+      throw new Error("disk full");
+    });
+    failing.push(finished);
+    expect(failing.list()).toHaveLength(1);
     expect(heard).toEqual(["screenshot", "finished"]);
     expect(local.list()).toEqual([{ jobId: "j", seq: 2, event: finished }]);
   });

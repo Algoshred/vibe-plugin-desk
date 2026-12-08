@@ -1639,13 +1639,15 @@ export class DeskSafety {
 
   /**
    * A script starts, or gets the desk back after a pause: its holder is in
-   * control until the returned function is called. False when the approval
-   * was withdrawn meanwhile.
+   * control until the returned function is called. With `leave` that ends
+   * the session too; without it the session stays until it is idle, so a
+   * live view can go on after a robot's script. False when the approval was
+   * withdrawn meanwhile.
    */
   beginScript(
     requester: DeskRequester,
     lease: { deskId: string; provider: string; fencingToken: bigint },
-  ): (() => void) | false {
+  ): ((leave?: boolean) => void) | false {
     const verdict = this.permitOf(requester);
     if (!verdict.ok) return false;
     this.startOrTouch(
@@ -1658,14 +1660,16 @@ export class DeskSafety {
     );
     this.runningScripts += 1;
     let open = true;
-    return () => {
+    return (leave = false) => {
       if (!open) return;
       open = false;
       this.runningScripts -= 1;
-      // The idle time counts from the script's end, not its last action.
-      if (this.session && sameHolder(this.session.requester, requester)) {
-        this.session.lastActionAt = this.now();
+      if (!this.session || !sameHolder(this.session.requester, requester)) {
+        return;
       }
+      // The idle time counts from the script's end, not its last action.
+      this.session.lastActionAt = this.now();
+      if (leave) this.endSession("idle");
     };
   }
 
