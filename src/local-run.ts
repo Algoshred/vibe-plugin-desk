@@ -37,7 +37,7 @@ import type {
 } from "@vibecontrols/plugin-sdk/desk";
 
 import type { DeskManager } from "./manager.js";
-import { parseRequester } from "./requester.js";
+import { LOCAL_SUBJECT_PREFIX, parseRequester } from "./requester.js";
 import { DeskRunBadRequest, type DeskRunner } from "./run.js";
 
 export const LOCAL_RUN_DIR = "desk-runs";
@@ -56,7 +56,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 
 /** A subject-safe form of a script's name. */
 const refOf = (name: unknown) =>
-  `local.${
+  `${LOCAL_SUBJECT_PREFIX}${
     (typeof name === "string" ? name : "")
       .replaceAll(/[^A-Za-z0-9._-]+/g, "-")
       .slice(0, 100) || "script"
@@ -111,7 +111,7 @@ export class LocalRuns {
       ...(provider === undefined ? {} : { provider }),
       ...(screenshots === undefined ? {} : { screenshots }),
     };
-    return this.runner.start(payload, parseRequester(payload), {
+    return this.runner.start(payload, parseRequester(payload, "local"), {
       kind: "local",
       ...(onEvent ? { onEvent } : {}),
     });
@@ -188,6 +188,12 @@ export class LocalRuns {
     };
     const starting = { cancelled: false };
     this.starting.set(id, starting);
+    // The CLI removes its request when it gives up; then nobody waits here.
+    if (!existsSync(path)) {
+      this.starting.delete(id);
+      return;
+    }
+    let over = false;
     try {
       const tooLarge = statSync(path).size > MAX_REQUEST_BYTES;
       const text = tooLarge ? "" : readFileSync(path, "utf8");
@@ -196,8 +202,14 @@ export class LocalRuns {
       const ack = await this.start(JSON.parse(text), (event) => {
         // The image of a failed step stays out of the file.
         if (event.event.kind !== "screenshot") write({ event });
-        if (event.event.kind === "finished") this.jobs.delete(id);
+        if (event.event.kind === "finished") {
+          over = true;
+          this.jobs.delete(id);
+        }
       });
+      // A script that already ended has been followed to its end: the CLI
+      // is gone and its file removed, so nothing more is written or kept.
+      if (over) return;
       write({ ack });
       if (ack.accepted) {
         this.jobs.set(id, ack.jobId);

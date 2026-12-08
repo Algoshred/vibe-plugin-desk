@@ -91,8 +91,11 @@ import { pngSize } from "./stream.js";
 export const RUN_LIMITS = {
   /** An action still running this long after a cancel is aborted. */
   cancelActionMs: 3_000,
-  /** A cancelled job ends by now, clean-up done or not (contract: 10 s). */
-  cancelMs: 7_500,
+  /**
+   * A cancelled job ends by now, clean-up done or not. The contract allows
+   * 10 s; the rest is for the events still queued before the end.
+   */
+  cancelMs: 7_000,
   /** `paused` waits at most this long for the provider's call to end. */
   quiesceMs: 1_000,
   /** Age of the last answered bridge message: no new action, then the end. */
@@ -219,8 +222,10 @@ export class DeskRunner {
     options.manager.observeRuns({
       fenceRaised: (provider, deskId, reason) =>
         this.fenceRaised(provider, deskId, reason),
-      acting: (provider) =>
-        this.job?.provider === provider && this.job.state !== "paused",
+      acting: (provider, deskId) =>
+        this.onDesk(provider, deskId) &&
+        this.job?.state !== "paused" &&
+        this.job?.state !== "ended",
     });
     options.safety.onSessionEvent((event) => {
       if (event.event === "ended" && event.reason) {
@@ -917,7 +922,8 @@ export class DeskRunner {
       job.force.resolve({ status: "cancelled", stepCount: job.steps });
       return;
     }
-    // No server hands a local script back, so it ends here.
+    // No server hands a local script back, so it ends here, and nothing it
+    // started, or would start, reaches the screen.
     if (!job.contact) {
       this.end(
         errorOf(
@@ -927,6 +933,9 @@ export class DeskRunner {
             : "someone took over the desk",
         ),
       );
+      job.state = "ended";
+      job.cancel.abort();
+      job.action?.abort();
       return;
     }
     job.state = "pausing";

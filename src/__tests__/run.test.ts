@@ -366,6 +366,12 @@ describe("a script over the bridge", () => {
     await expect(t.remote.resume({})).rejects.toMatchObject({
       code: "BAD_REQUEST",
     });
+    // A local script's approval never admits a request from the server.
+    const posing = t.request(script([]));
+    posing.subject = { ...posing.subject, subjectRef: "local.report" };
+    await expect(t.remote.run(posing)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
     await expect(t.remote.cancel({})).rejects.toMatchObject({
       code: "BAD_REQUEST",
     });
@@ -1025,6 +1031,10 @@ describe("a script started on this machine", () => {
 
   it("runs through the route from this machine only (DR17)", async () => {
     const t = await local();
+    const ended: string[] = [];
+    t.safety.onSessionEvent((event) => {
+      if (event.event === "ended" && event.reason) ended.push(event.reason);
+    });
     expect((await t.call("POST", "/run", body, { "cf-ray": "x" })).status).toBe(
       403,
     );
@@ -1047,6 +1057,8 @@ describe("a script started on this machine", () => {
       kind: "finished",
       status: "succeeded",
     });
+    // Nothing follows a local script, so its session ends with it.
+    expect(ended).toEqual(["script_ended"]);
     expect((await t.call("GET", "/run/other")).status).toBe(404);
     expect((await t.call("POST", `/run/${jobId}/cancel`)).body).toMatchObject({
       cancelled: false,
@@ -1243,6 +1255,10 @@ describe("single actions next to a script", () => {
     expect(await act("k1")).toMatchObject({
       ok: false,
       error: { code: "DESK_UNAVAILABLE" },
+    });
+    // The script holds its own desk only.
+    expect(await act("k0", { deskId: "other" })).not.toMatchObject({
+      error: { message: "a script is running on this desk" },
     });
     await t.until(() => t.runner.current() === null);
     expect(await act("k2")).toMatchObject({ ok: true });

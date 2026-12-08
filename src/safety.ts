@@ -211,7 +211,9 @@ export type SessionEndReason =
   | "stopped"
   | "preempted"
   /** FluidGrids only: another workflow, or version, got a newer lease. */
-  | "superseded";
+  | "superseded"
+  /** A script started on this machine ended; nothing follows it. */
+  | "script_ended";
 
 /**
  * `desk.session` as the server receives it. A Steward session has exactly the
@@ -1669,7 +1671,7 @@ export class DeskSafety {
       }
       // The idle time counts from the script's end, not its last action.
       this.session.lastActionAt = this.now();
-      if (leave) this.endSession("idle");
+      if (leave) this.endSession("script_ended");
     };
   }
 

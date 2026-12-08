@@ -43,8 +43,12 @@ export const OUTBOX_LIMITS = {
   maxAgeMs: DESK_V3_LIMITS.jobBufferMs,
   /** Once a job finished, how long older events may hold its end back. */
   finishWithinMs: 30_000,
-  /** Events that may still go before a cancelled job's end (2 seconds). */
-  beforeCancelled: 8,
+  /**
+   * Events that may still go before a cancelled job's end. With the last
+   * checkpoint and the end itself that is at most 7 sends, under 2 seconds,
+   * so the end leaves within the contract's 10 seconds of the cancel.
+   */
+  beforeCancelled: 5,
 } as const;
 
 /** What a job hands its events to. */

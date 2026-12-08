@@ -93,8 +93,21 @@ function parseAppNames(rawApps: unknown, field: string): string[] {
   return apps;
 }
 
+/**
+ * Subject names that only a script started on this machine carries. The
+ * person's approval of a local script must never admit a request from the
+ * server that names the same subject.
+ */
+export const LOCAL_SUBJECT_PREFIX = "local.";
+
+/** Where a request comes from: the server (the default) or this machine. */
+export type RequestOrigin = "remote" | "local";
+
 /** Parse a FluidGrids `subject` block (not a `steward` subject). */
-export function parseSubject(value: Record<string, unknown>): SubjectRef {
+export function parseSubject(
+  value: Record<string, unknown>,
+  origin: RequestOrigin = "remote",
+): SubjectRef {
   const bad = (message: string) => new DeskRemoteError("BAD_REQUEST", message);
   const kind = value["subjectKind"];
   const ref = value["subjectRef"];
@@ -103,6 +116,11 @@ export function parseSubject(value: Record<string, unknown>): SubjectRef {
   const grantVersion = value["grantVersion"];
   if (!isSubjectKind(kind)) throw bad("subject.subjectKind is invalid");
   if (!isSubjectId(ref)) throw bad("subject.subjectRef is invalid");
+  if (origin === "remote" && ref.startsWith(LOCAL_SUBJECT_PREFIX)) {
+    throw bad(
+      `subject.subjectRef '${LOCAL_SUBJECT_PREFIX}…' is kept for scripts started on this machine`,
+    );
+  }
   if (kind === "workflow" && !isSubjectVersion(version)) {
     throw bad("subject.subjectVersion is required for a workflow");
   }
@@ -126,7 +144,10 @@ export function parseSubject(value: Record<string, unknown>): SubjectRef {
 }
 
 /** Who a remote request acts for. */
-export function parseRequester(payload: unknown): DeskRequester {
+export function parseRequester(
+  payload: unknown,
+  origin: RequestOrigin = "remote",
+): DeskRequester {
   const body = isRecord(payload) ? payload : {};
   const steward = body["steward"];
   const subject = body["subject"];
@@ -165,5 +186,5 @@ export function parseRequester(payload: unknown): DeskRequester {
       "a FluidGrids subject needs deskContractVersion 3",
     );
   }
-  return parseSubject(subject);
+  return parseSubject(subject, origin);
 }
