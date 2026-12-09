@@ -1527,17 +1527,21 @@ export class DeskSafety {
 
   /**
    * Synchronous check for whether a watch begun under `revision` may still
-   * proceed right now (kill switch, consent revision, busy). Does not re-read
-   * async host config; pair with {@link watchEnded} for full checks.
+   * proceed right now (kill switch, remote control master switch, consent
+   * revision, busy). Does not re-read async host config; pair with
+   * {@link watchEnded} for full async refresh checks.
    */
   watchEndedSync(
     requester: DeskRequester,
     revision: string,
-  ): "kill_switch" | "consent_revoked" | "busy" | null {
+  ): "kill_switch" | "remote_control_off" | "consent_revoked" | "busy" | null {
     const manager = this.options.manager;
     try {
       if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
         return "kill_switch";
+      }
+      if (!manager.remoteControlCached) {
+        return "remote_control_off";
       }
       const verdict = this.permitOf(requester);
       if (!verdict.ok || verdict.permit.revision !== revision) {

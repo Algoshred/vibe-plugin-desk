@@ -2701,6 +2701,7 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
       capabilities: () => memory.capabilities!(),
       enforcesAppScope: true,
       activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      showRecording: () => undefined,
       onRecordInput: (listener) => {
         recordListeners.add(listener);
         return () => void recordListeners.delete(listener);

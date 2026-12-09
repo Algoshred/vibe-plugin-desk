@@ -405,7 +405,21 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
       at: "2026-12-09T12:00:05.000Z",
     });
 
-    // 6. Click editor again, type with fieldSecret: "unknown" into named field -> allowed!
+    // 6. Click editor again, type native text with fieldSecret: "unknown" -> MUST STILL MASK (Finding #3)!
+    t.emitLocal({
+      kind: "pointer",
+      x: EDITOR.x,
+      y: EDITOR.y,
+      button: "left",
+    });
+    t.emitLocal({
+      kind: "text",
+      text: "UnknownInEditorSecret99",
+      fieldSecret: "unknown",
+    });
+    t.emitLocal({ kind: "key", keys: ["Tab"] });
+
+    // 7. Click editor and type native text with affirmative fieldSecret: "plain" -> allowed!
     t.emitLocal({
       kind: "pointer",
       x: EDITOR.x,
@@ -415,22 +429,23 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     t.emitLocal({
       kind: "text",
       text: "visible note",
-      fieldSecret: "unknown",
+      fieldSecret: "plain",
     });
 
     const summary = await t.stop();
-    expect(summary).toMatchObject({ ok: true, reason: "stopped", masked: 2 });
+    expect(summary).toMatchObject({ ok: true, reason: "stopped", masked: 3 });
 
     const serialized = JSON.stringify(t.events);
     expect(serialized).not.toContain("UnnamedSecret42");
     expect(serialized).not.toContain("TopSecretPass!77");
+    expect(serialized).not.toContain("UnknownInEditorSecret99");
     expect(serialized).not.toContain("JobSecretToken#99");
     expect(serialized).not.toContain("NEVER_LEAK_MATCH_VALUE");
 
     const textEvents = t.events
       .map((e) => e.event)
       .filter((e) => e.kind === "text");
-    expect(textEvents).toHaveLength(4);
+    expect(textEvents).toHaveLength(5);
     expect(textEvents[0]).toEqual({
       kind: "text",
       at: "2026-12-09T12:00:01.000Z",
@@ -450,6 +465,12 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     expect("text" in textEvents[2]!).toBe(false);
     expect(textEvents[3]).toMatchObject({
       kind: "text",
+      masked: true,
+      target: { role: "Edit", name: "Text editor" },
+    });
+    expect("text" in textEvents[3]!).toBe(false);
+    expect(textEvents[4]).toMatchObject({
+      kind: "text",
       text: "visible note",
       target: { role: "Edit", name: "Text editor" },
     });
@@ -457,7 +478,7 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     const pointerEvents = t.events
       .map((e) => e.event)
       .filter((e) => e.kind === "pointer");
-    expect(pointerEvents.length).toBe(2);
+    expect(pointerEvents.length).toBe(3);
     for (const pe of pointerEvents) {
       expect(pe.target?.value).toBeUndefined();
     }
@@ -514,7 +535,9 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     });
     t.emitLocal(getterEvent);
 
-    // Valid event after malformed ones still works cleanly.
+    // Valid allowed window re-establishes scope after malformed window boundary,
+    // and valid key event still works cleanly (Finding #2).
+    t.emitLocal({ kind: "window", app: APP, title: "Untitled - Notepad" });
     t.emitLocal({ kind: "key", keys: ["F5"] });
     const summary = await t.stop();
     expect(summary).toMatchObject({ ok: true, reason: "stopped" });
@@ -1392,6 +1415,53 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     };
     const caps = t.runner.capabilities("desk-native");
     expect(caps.enforcesExpectedWindow).toBeUndefined();
+  });
+
+  it("Finding #1 & #2: refuses silent local recording without showRecording and closes scoped capture on malformed window event", async () => {
+    // 1. Provider with onRecordInput but NO showRecording must NEVER subscribe to local input
+    //    (falls back to takeover-only when screenshot is available and nativeRecordInput isn't advertised).
+    const tNoInd = await setupNative({
+      capabilities: { nativeRecordInput: false, recordingIndicator: false },
+    });
+    delete (tNoInd.backend as { showRecording?: unknown }).showRecording;
+    const started = await tNoInd.start();
+    expect(started).toMatchObject({ ok: true, sources: ["takeover"] });
+    expect(tNoInd.hasLocal()).toBe(false);
+    await tNoInd.stop();
+
+    // 2. Malformed window event on scoped recording closes local ingress until a valid allowed window arrives.
+    const tMalWin = await setupNative();
+    await tMalWin.start();
+    tMalWin.emitLocal({ kind: "window", app: "bad\u0007window" });
+    tMalWin.emitLocal({
+      kind: "text",
+      text: "ShouldNotEscapeAfterBadWindow",
+      fieldSecret: "plain",
+    });
+    const summary = await tMalWin.stop();
+    expect(JSON.stringify(tMalWin.events)).not.toContain(
+      "ShouldNotEscapeAfterBadWindow",
+    );
+    expect(summary["dropped"]).toBeGreaterThanOrEqual(1);
+    expect(summary["outside"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("Finding #8: graceful stop detaches hook & indicator immediately even if activeApp stalls", async () => {
+    const t = await setupNative({ limits: { lookMs: 60 } });
+    await t.start();
+    t.emitLocal({ kind: "text", text: "pending", fieldSecret: "plain" });
+    await Bun.sleep(20);
+    // Simulate a stalled activeApp hook that ignores AbortSignal.
+    t.backend.activeApp = () =>
+      new Promise<DeskAppInfo | null>(() => undefined);
+    const startedStop = Date.now();
+    const stopPromise = t.stop();
+    // Synchronously detached BEFORE await completes!
+    expect(t.hasLocal()).toBe(false);
+    expect(t.indicatorHistory.at(-1)).toBeNull();
+    const summary = await stopPromise;
+    expect(summary).toMatchObject({ ok: true, reason: "stopped" });
+    expect(Date.now() - startedStop).toBeLessThan(1_000);
   });
 });
 

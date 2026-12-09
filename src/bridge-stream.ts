@@ -949,9 +949,18 @@ export class DeskBridgeStreams {
       actions.push(parsed.value);
     }
     stream.input = state;
+    const armedPickIds = actions.map((action) =>
+      this.manager.capturePickId(
+        stream.provider,
+        action,
+        stream.start.sessionKey,
+      ),
+    );
     const stop = AbortSignal.any([signal, stream.abort.signal]);
     let applied = 0;
-    for (const action of actions) {
+    for (let i = 0; i < actions.length; i += 1) {
+      const action = actions[i]!;
+      const armedPickId = armedPickIds[i] ?? null;
       if (stream.closed || stream.abort.signal.aborted) {
         throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
       }
@@ -977,6 +986,7 @@ export class DeskBridgeStreams {
             provider: stream.provider,
             timeoutMs: this.limits.inputTimeoutMs,
             signal: stop,
+            ...(armedPickId !== null ? { armedPickId } : {}),
             ...(stream.appScope ? { appScope: stream.appScope } : {}),
             admit: () => {
               if (stream.closed || stream.abort.signal.aborted) {

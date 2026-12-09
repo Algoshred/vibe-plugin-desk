@@ -250,7 +250,16 @@ function pickOwnStringArray<T extends string>(
   if (!obj) return [];
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   if (!desc || !("value" in desc) || !Array.isArray(desc.value)) return [];
-  return [...(desc.value as T[])];
+  const arr = desc.value as unknown[];
+  const len = Math.min(arr.length, 256);
+  const out: T[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const elDesc = Object.getOwnPropertyDescriptor(arr, i);
+    if (elDesc && "value" in elDesc && typeof elDesc.value === "string") {
+      out.push(elDesc.value as T);
+    }
+  }
+  return out;
 }
 
 /**

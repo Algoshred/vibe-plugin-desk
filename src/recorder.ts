@@ -238,6 +238,11 @@ interface Recording {
   lastWindowTitle: string | null;
   /** Set synchronously when a native `window` event names a disallowed app. */
   inDisallowedWindow: boolean;
+  /** Coalesce chain invalidations so drops never grow the chain unboundedly (Low #9). */
+  targetResetQueued: boolean;
+  fullResetQueued: boolean;
+  /** Aborted when a hard stop preempts a graceful stop wait (Finding #8). */
+  stopAbort: AbortController;
   queue: Array<{ envelope: RecordEnvelope; bytes: number }>;
   queueBytes: number;
   mask: RecordingMask;
@@ -407,8 +412,6 @@ function keysOf(
 
 /** Max age for reusing a clicked target on subsequent `unknown` text (H3). */
 const LAST_TARGET_MAX_AGE_MS = 5_000;
-/** Recently settled pick generations kept to swallow losing pick-intended clicks (M9). */
-const MAX_SETTLED_PICKS = 32;
 
 function ownBool(
   obj: object | null | undefined,
@@ -443,7 +446,6 @@ export class DeskRecorder {
   private readonly ended = new Map<string, RecordingSummary>();
   private pick: Pick | null = null;
   private nextPickId = 1;
-  private readonly settledPicks = new Set<number>();
   private pickAbort: AbortController | null = null;
   private picking = false;
   private untap: (() => void) | null = null;
@@ -475,11 +477,19 @@ export class DeskRecorder {
       : null;
   }
 
+  /** Whether a provider can safely record local user input (hook + indicator, Finding #1). */
+  private canRecordLocal(provider: string): boolean {
+    return (
+      this.options.manager.recordsInput(provider) &&
+      this.options.manager.hasRecordingIndicator(provider)
+    );
+  }
+
   /** Whether a provider's desk can be recorded through this agent. */
   canRecord(provider: string): boolean {
     const { manager } = this.options;
     if (!this.options.bridge()) return false;
-    if (manager.recordsInput(provider)) return true;
+    if (this.canRecordLocal(provider)) return true;
     const desk = manager.capabilitiesOf(provider);
     return (desk?.actions ?? []).includes("screenshot");
   }
@@ -580,18 +590,32 @@ export class DeskRecorder {
     const now = this.now();
     const sources: InputSource[] = [];
     const desk = this.options.manager.capabilitiesOf(provider);
-    if ((desk?.actions ?? []).includes("screenshot")) sources.push("takeover");
-    if (this.options.manager.recordsInput(provider)) sources.push("local");
-    const requiresIndicator =
-      ownBool(desk, "recordingIndicator") === true ||
-      this.options.manager.hasRecordingIndicator(provider);
+    const hasLocalHook =
+      typeof (backend as { onRecordInput?: unknown }).onRecordInput ===
+      "function";
+    const hasIndicator = this.options.manager.hasRecordingIndicator(
+      provider,
+      backend,
+    );
     if (
-      ownBool(desk, "recordingIndicator") === true &&
-      !this.options.manager.hasRecordingIndicator(provider)
+      (ownBool(desk, "nativeRecordInput") === true ||
+        ownBool(desk, "recordingIndicator") === true) &&
+      !hasIndicator
     ) {
       return refuse(
         "DESK_UNAVAILABLE",
-        "the desk advertises a recording indicator but cannot display it",
+        "the desk advertises native recording or indicator support without showRecording",
+      );
+    }
+    if ((desk?.actions ?? []).includes("screenshot")) sources.push("takeover");
+    // Require a visible recording indicator on the same backend before enabling
+    // native local input recording (BOFF-19528 / Finding #1). Takeover-only
+    // recording stays available for older providers.
+    if (hasLocalHook && hasIndicator) sources.push("local");
+    if (sources.length === 0) {
+      return refuse(
+        "UNSUPPORTED_ON_DESK",
+        `the desk '${provider}' cannot be recorded without a recording indicator`,
       );
     }
 
@@ -626,6 +650,9 @@ export class DeskRecorder {
       lastApp: null,
       lastWindowTitle: null,
       inDisallowedWindow: false,
+      targetResetQueued: false,
+      fullResetQueued: false,
+      stopAbort: new AbortController(),
       queue: [],
       queueBytes: 0,
       mask: new RecordingMask({
@@ -651,28 +678,51 @@ export class DeskRecorder {
           // Ignore rollback cleanup failure.
         }
       }
-      this.options.manager.showRecording(provider, null);
+      this.options.manager.showRecording(provider, null, backend);
       if (this.recording === recording) this.recording = null;
       this.syncTap();
     };
 
+    const killSignal = this.options.manager.killSignal();
+    if (killSignal.aborted) {
+      rollbackStart();
+      return refuse("KILL_SWITCH", "the kill switch is engaged");
+    }
+    // Show the recording indicator on the exact backend instance BEFORE
+    // subscribing to local user input (Finding #1).
+    if (hasIndicator) {
+      const indicatorShown = this.options.manager.showRecording(
+        provider,
+        recordingIndicatorState(recording),
+        backend,
+      );
+      if (!indicatorShown) {
+        rollbackStart();
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "the desk could not display the recording indicator",
+        );
+      }
+    }
     if (sources.includes("local")) {
       let stop: (() => void) | null;
       try {
         stop = this.options.manager.watchRecordInput(
           provider,
           (input) => this.takeLocal(recording, input),
-          () => {
+          (boundaryLost) => {
             if (!recording.accepting || recording.ended) return;
             recording.dropped += 1;
-            // Clear focus target in chain order after any previously accepted
-            // events so a malformed event breaks focus continuity going forward
-            // without discarding valid text already buffered before it.
-            recording.chain = recording.chain.then(() => {
-              recording.lastTarget = null;
-              recording.lastTargetSource = null;
-            });
+            if (boundaryLost && recording.apps !== null) {
+              // Rejected or uninspectable window boundary on a scoped recording:
+              // fail closed until a valid allowed window event arrives (Finding #2).
+              recording.inDisallowedWindow = true;
+              this.queueReset(recording, "full");
+              return;
+            }
+            this.queueReset(recording, "target");
           },
+          backend,
         );
       } catch (err) {
         rollbackStart();
@@ -681,23 +731,14 @@ export class DeskRecorder {
           `the desk could not start watching the person's input: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      if (stop) recording.unsubscribe.push(stop);
-    }
-    const killSignal = this.options.manager.killSignal();
-    if (killSignal.aborted) {
-      rollbackStart();
-      return refuse("KILL_SWITCH", "the kill switch is engaged");
-    }
-    const indicatorShown = this.options.manager.showRecording(
-      provider,
-      recordingIndicatorState(recording),
-    );
-    if (requiresIndicator && !indicatorShown) {
-      rollbackStart();
-      return refuse(
-        "DESK_UNAVAILABLE",
-        "the desk could not display the recording indicator",
-      );
+      if (!stop) {
+        rollbackStart();
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "the desk could not start watching the person's input",
+        );
+      }
+      recording.unsubscribe.push(stop);
     }
     this.recording = recording;
     this.syncTap();
@@ -861,6 +902,35 @@ export class DeskRecorder {
     return () => this.appliedTo(r, action);
   }
 
+  /**
+   * Coalesce focus/scope resets on `r.chain` so bursts of dropped, malformed,
+   * or disallowed inputs never grow the promise chain unboundedly (Low #9).
+   */
+  private queueReset(r: Recording, mode: "target" | "full"): void {
+    if (mode === "full") {
+      if (r.fullResetQueued) return;
+      r.fullResetQueued = true;
+      r.targetResetQueued = true;
+      r.chain = r.chain.then(() => {
+        r.fullResetQueued = false;
+        r.targetResetQueued = false;
+        r.pending = null;
+        r.lastTarget = null;
+        r.lastTargetSource = null;
+        r.lastApp = null;
+        r.lastWindowTitle = null;
+      });
+      return;
+    }
+    if (r.targetResetQueued) return;
+    r.targetResetQueued = true;
+    r.chain = r.chain.then(() => {
+      r.targetResetQueued = false;
+      r.lastTarget = null;
+      r.lastTargetSource = null;
+    });
+  }
+
   /** Process one already-validated native local user input event from `onRecordInput`. */
   private takeLocal(r: Recording, input: DeskProviderRecordInput): void {
     if (!r.accepting || r.ended || r.closing) return;
@@ -883,23 +953,13 @@ export class DeskRecorder {
       ) {
         r.inDisallowedWindow = true;
         r.outside += 1;
-        r.chain = r.chain.then(() => {
-          r.pending = null;
-          r.lastTarget = null;
-          r.lastTargetSource = null;
-          r.lastApp = null;
-          r.lastWindowTitle = null;
-        });
+        this.queueReset(r, "full");
         return;
       }
       r.inDisallowedWindow = false;
     } else if (r.apps !== null && r.inDisallowedWindow) {
       r.outside += 1;
-      r.chain = r.chain.then(() => {
-        r.pending = null;
-        r.lastTarget = null;
-        r.lastTargetSource = null;
-      });
+      this.queueReset(r, "full");
       return;
     }
     this.take(r, input, "local");
@@ -948,14 +1008,10 @@ export class DeskRecorder {
     if (!r.accepting || r.ended) return;
     if (r.backlog >= this.limits.backlog) {
       r.dropped += 1;
-      // Dropping an event loses focus/scope ordering going forward: clear
-      // pending text and target in chain order after already-queued items
-      // finish so later input cannot inherit pre-drop context (H1, H3).
-      r.chain = r.chain.then(() => {
-        r.pending = null;
-        r.lastTarget = null;
-        r.lastTargetSource = null;
-      });
+      if (r.apps !== null && input.kind === "window") {
+        r.inDisallowedWindow = true;
+      }
+      this.queueReset(r, "full");
       return;
     }
     r.backlog += 1;
@@ -1030,13 +1086,14 @@ export class DeskRecorder {
       return;
     }
     if (input.kind === "text") {
-      await this.addText(
-        r,
-        input.text,
-        resolveDeskFieldSecret(input),
-        source,
-        input.at,
-      );
+      const resolved = resolveDeskFieldSecret(input);
+      // Native provider `text` events carry authoritative OS field sensitivity:
+      // only an affirmative `plain` classification at input time may release
+      // text; `secret` and `unknown` are both masked fail-closed rather than
+      // trusting a prior click on a generic editable role (DR10 / Finding #3).
+      const field: TypedField =
+        source === "local" && resolved !== "plain" ? "secret" : resolved;
+      await this.addText(r, input.text, field, source, input.at);
       return;
     }
     if (input.kind === "key") {
@@ -1482,6 +1539,13 @@ export class DeskRecorder {
         if (!r.ended) void this.end(r, "plugin_stopped");
         return;
       }
+      if (this.now() >= r.deadline) {
+        r.dropped += r.queue.length;
+        r.queue = [];
+        r.queueBytes = 0;
+        if (!r.ended) void this.end(r, "time_limit");
+        return;
+      }
       const revoked = this.options.safety.watchEndedSync(
         r.requester,
         r.revision,
@@ -1544,11 +1608,56 @@ export class DeskRecorder {
     }
   }
 
-  /** End a recording once; the summary is kept for a repeated stop. */
+  /** Synchronously detach hooks, timers, taps, and the recording indicator (Finding #8). */
+  private detachRecording(r: Recording): void {
+    r.accepting = false;
+    if (r.timer) clearInterval(r.timer);
+    r.timer = null;
+    for (const stop of r.unsubscribe.splice(0)) {
+      try {
+        stop();
+      } catch {
+        // Ignore individual unsubscribe failures so remaining cleanups run.
+      }
+    }
+    this.options.manager.showRecording(r.provider, null, r.backend);
+    if (this.recording === r) this.recording = null;
+    this.syncTap();
+  }
+
+  /** Wait up to `ms`, settling immediately if `signal` aborts. */
+  private waitOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** End a recording once; a hard stop immediately preempts any in-flight graceful stop. */
   private end(
     r: Recording,
     reason: RecordingEndReason,
   ): Promise<RecordingSummary> {
+    if (r.ending && reason !== "stopped") {
+      // Preempt an in-flight graceful stop immediately on kill/revoke/disposal (Finding #8).
+      r.closing = true;
+      r.ended = true;
+      r.pending = null;
+      r.dropped += r.queue.length;
+      r.queue = [];
+      r.queueBytes = 0;
+      r.stopAbort.abort();
+      this.detachRecording(r);
+      return r.ending;
+    }
     r.ending ??= this.finish(r, reason);
     return r.ending;
   }
@@ -1557,53 +1666,68 @@ export class DeskRecorder {
     r: Recording,
     reason: RecordingEndReason,
   ): Promise<RecordingSummary> {
-    // Close ingress synchronously at the cutoff: no new input enters `r.chain`
-    // after stop/kill/revocation/disposal begins (H5).
-    r.accepting = false;
+    // Detach ingress, native hook, and indicator SYNCHRONOUSLY at the cutoff
+    // so a slow foreground lookup can never delay hook/indicator cleanup (Finding #8).
+    const snapshotChain = r.chain;
+    this.detachRecording(r);
     if (reason !== "stopped") {
       r.closing = true;
+      r.stopAbort.abort();
     }
-    const snapshotChain = r.chain;
     try {
       if (reason === "stopped") {
-        // A stop asked for keeps only the snapshot accepted before the cutoff,
-        // waiting at most one look's time for captures already in flight.
+        // Keep only the snapshot accepted before the cutoff, bounded by lookMs
+        // and interruptible immediately by a hard stop.
         await Promise.race([
           snapshotChain.catch(() => undefined),
-          Bun.sleep(this.limits.lookMs),
+          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
         ]);
       }
       r.closing = true;
       if (
         reason === "stopped" &&
+        !r.stopAbort.signal.aborted &&
         !this.stopped &&
+        this.now() < r.deadline &&
         this.options.safety.watchEndedSync(r.requester, r.revision) === null
       ) {
-        await this.flushText(r).catch(() => undefined);
+        await Promise.race([
+          this.flushText(r).catch(() => undefined),
+          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
+        ]);
+      }
+      if (
+        reason === "stopped" &&
+        !r.stopAbort.signal.aborted &&
+        !this.stopped &&
+        this.now() < r.deadline
+      ) {
+        // Refresh async remote-control master switch before final drain (Finding #7).
+        const asyncStop = await Promise.race([
+          this.options.safety
+            .watchEnded(r.requester, r.revision)
+            .catch(() => "kill_switch" as const),
+          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
+            () => "kill_switch" as const,
+          ),
+        ]);
+        if (asyncStop !== null) {
+          r.stopAbort.abort();
+        }
       }
     } finally {
-      r.accepting = false;
       r.closing = true;
       r.ended = true;
       r.pending = null;
-      if (r.timer) clearInterval(r.timer);
-      r.timer = null;
-      for (const stop of r.unsubscribe.splice(0)) {
-        try {
-          stop();
-        } catch {
-          // Ignore individual unsubscribe failures so remaining cleanups run.
-        }
-      }
-      this.options.manager.showRecording(r.provider, null);
-      if (this.recording === r) this.recording = null;
-      this.syncTap();
+      this.detachRecording(r);
     }
     // Only drain remaining queued envelopes on graceful stop while still
-    // authorized; hard stops (kill/revocation/disposal) discard unsent data (H5).
+    // authorized and within deadline; hard stops discard unsent data (Finding #7/#8).
     if (
       reason === "stopped" &&
+      !r.stopAbort.signal.aborted &&
       !this.stopped &&
+      this.now() < r.deadline &&
       this.options.safety.watchEndedSync(r.requester, r.revision) === null
     ) {
       this.drain(r);
@@ -1824,25 +1948,42 @@ export class DeskRecorder {
       ) {
         answer["cropPngBase64"] = crop;
       }
-      // Final authorization & cancellation gate before returning match data (M10).
+      // Final authorization & cancellation gate: await full async refresh FIRST,
+      // then synchronously recheck kill, disposal, deadline/opSignal, and
+      // approval revision immediately before returning match data (Finding #6).
+      const finalCheck = await this.options.safety.watchEnded(
+        requester,
+        permit.revision,
+      );
       if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
         return refuse("KILL_SWITCH", "the kill switch is engaged");
       }
       if (this.stopped) {
         return refuse("DESK_OFFLINE", "the desk plugin is stopping");
       }
-      if (signal?.aborted) {
-        return refuse("TIMEOUT", "the pick was cancelled");
-      }
-      const finalCheck = await this.options.safety.watchEnded(
-        requester,
-        permit.revision,
-      );
       if (finalCheck) {
         if (finalCheck === "kill_switch") {
           return refuse("KILL_SWITCH", "the kill switch is engaged");
         }
         return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${finalCheck}`);
+      }
+      if (deadline.aborted || signal?.aborted || opSignal.aborted) {
+        return refuse(
+          "TIMEOUT",
+          signal?.aborted
+            ? "the pick was cancelled"
+            : "the pick timed out before finishing",
+        );
+      }
+      const syncStill = this.options.safety.watchEndedSync(
+        requester,
+        permit.revision,
+      );
+      if (syncStill) {
+        if (syncStill === "kill_switch") {
+          return refuse("KILL_SWITCH", "the kill switch is engaged");
+        }
+        return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${syncStill}`);
       }
       this.options.manager.audit("desk.pick", {
         ...permit.audit,
@@ -1958,10 +2099,6 @@ export class DeskRecorder {
       const done = (point: DeskPoint | null) => {
         if (this.pick !== entry) return;
         this.pick = null;
-        this.settledPicks.add(id);
-        while (this.settledPicks.size > MAX_SETTLED_PICKS) {
-          this.settledPicks.delete(this.settledPicks.values().next().value!);
-        }
         signal.removeEventListener("abort", onAbort);
         this.syncTap();
         resolve(point);
@@ -1997,17 +2134,23 @@ export class DeskRecorder {
   ): boolean {
     if (action.type !== "click" || action.target.by !== "point") return false;
     const pick = this.pick;
-    if (pick && pick.provider === provider && pick.deskId === deskId) {
-      pick.resolve({ x: action.target.x, y: action.target.y });
+    // When pick intent was captured at ingress/receipt, bind strictly to its
+    // original pick generation so a stale click never satisfies a newer pick
+    // AND is still swallowed if its original pick already settled (Finding #5).
+    if (armedPickId !== undefined && armedPickId !== null) {
+      if (
+        pick &&
+        pick.id === armedPickId &&
+        pick.provider === provider &&
+        pick.deskId === deskId
+      ) {
+        pick.resolve({ x: action.target.x, y: action.target.y });
+        return true;
+      }
       return true;
     }
-    // A click that arrived while a pick was armed and settled during preflight
-    // is still swallowed so it never leaks to the target application (M9).
-    if (
-      armedPickId !== undefined &&
-      armedPickId !== null &&
-      this.settledPicks.has(armedPickId)
-    ) {
+    if (pick && pick.provider === provider && pick.deskId === deskId) {
+      pick.resolve({ x: action.target.x, y: action.target.y });
       return true;
     }
     return false;

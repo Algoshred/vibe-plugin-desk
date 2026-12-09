@@ -1584,8 +1584,25 @@ export class DeskRunner {
         }
 
         const providerCaps = this.options.manager.capabilitiesOf(job.provider);
-        const enforcesExpectedWindow =
+        // Once a job is admitted on an atomic `enforcesExpectedWindow` desk,
+        // never silently downgrade to an unbound `type` if the provider
+        // reloads or fails its capability check (H6).
+        const jobRequiresAtomic =
+          ownBool(job.capabilities, "enforcesExpectedWindow") === true;
+        const liveEnforcesAtomic =
           ownBool(providerCaps, "enforcesExpectedWindow") === true;
+        if (jobRequiresAtomic && !liveEnforcesAtomic) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "UNSUPPORTED_ON_DESK",
+              message:
+                "the desk provider changed and no longer enforces expectedWindow on type",
+            },
+          };
+        }
+        const enforcesExpectedWindow = jobRequiresAtomic || liveEnforcesAtomic;
         const typeAction: DeskAction = {
           type: "type",
           target: action.target,

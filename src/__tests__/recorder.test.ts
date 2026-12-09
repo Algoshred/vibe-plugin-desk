@@ -120,7 +120,7 @@ async function setup(options: SetupOptions = {}) {
         }
       : {}),
     ...(options.pickPoint ? { pickPoint: options.pickPoint } : {}),
-    ...(options.showRecording ? { showRecording: options.showRecording } : {}),
+    showRecording: options.showRecording ?? (() => undefined),
   };
   const desk: DeskBackend = {
     kind: memory.kind,

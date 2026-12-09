@@ -541,7 +541,11 @@ export class DeskManager {
    * indicator updated (or the provider has no `showRecording` hook), and
    * `false` if the state was invalid or the provider threw while showing it.
    */
-  showRecording(pluginName: string, state: DeskRecordingState | null): boolean {
+  showRecording(
+    pluginName: string,
+    state: DeskRecordingState | null,
+    targetBackend?: DeskBackend,
+  ): boolean {
     if (state !== null) {
       const parsed = parseDeskRecordingState(state);
       if (!parsed.ok) {
@@ -550,9 +554,9 @@ export class DeskManager {
         );
         return false;
       }
-      const backend = this.backendOf(pluginName) as
+      const backend = (targetBackend ?? this.backendOf(pluginName)) as
         (DeskBackend & DeskSafetyHooks) | undefined;
-      if (typeof backend?.showRecording !== "function") return true;
+      if (typeof backend?.showRecording !== "function") return false;
       try {
         backend.showRecording(parsed.value);
         this.activeRecordingIndicators.set(pluginName, backend);
@@ -574,6 +578,8 @@ export class DeskManager {
     const current = this.backendOf(pluginName) as
       (DeskBackend & DeskSafetyHooks) | undefined;
     const targets = new Set<DeskBackend & DeskSafetyHooks>();
+    if (targetBackend)
+      targets.add(targetBackend as DeskBackend & DeskSafetyHooks);
     if (tracked) targets.add(tracked);
     if (current) targets.add(current);
     let ok = true;
@@ -591,9 +597,14 @@ export class DeskManager {
     return ok;
   }
 
-  /** True when the provider implements the native recording indicator hook. */
-  hasRecordingIndicator(pluginName: string): boolean {
-    return typeof this.hooksOf(pluginName)?.showRecording === "function";
+  /** True when the provider (or pinned backend) implements `showRecording`. */
+  hasRecordingIndicator(
+    pluginName: string,
+    targetBackend?: DeskBackend,
+  ): boolean {
+    const backend = (targetBackend ?? this.backendOf(pluginName)) as
+      (DeskBackend & DeskSafetyHooks) | undefined;
+    return typeof backend?.showRecording === "function";
   }
 
   /** The currently registered raw backend object for identity comparison. */
@@ -743,7 +754,19 @@ export class DeskManager {
   ): Promise<DeskAppInfo | null | undefined> {
     const hooks = this.hooksOf(pluginName);
     if (typeof hooks?.activeApp !== "function") return undefined;
-    return hooks.activeApp(signal);
+    if (signal.aborted) {
+      throw new Error("activeApp lookup aborted");
+    }
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new Error("activeApp lookup aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([hooks.activeApp(signal), aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   /** True when the provider reports the frontmost app (`activeApp` hook). */
@@ -1001,10 +1024,26 @@ export class DeskManager {
   watchRecordInput(
     pluginName: string,
     listener: (input: DeskProviderRecordInput) => void,
-    onMalformed?: () => void,
+    onMalformed?: (boundaryLost: boolean) => void,
+    targetBackend?: DeskBackend,
   ): (() => void) | null {
-    const hooks = this.hooksOf(pluginName);
+    const hooks = (targetBackend ?? this.backendOf(pluginName)) as
+      (DeskBackend & DeskSafetyHooks) | undefined;
     if (typeof hooks?.onRecordInput !== "function") return null;
+    const isWindowOrUnknownKind = (raw: unknown): boolean => {
+      if (typeof raw !== "object" || raw === null) return true;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(raw, "kind");
+        if (!desc || !("value" in desc)) return true;
+        return (
+          desc.value !== "pointer" &&
+          desc.value !== "key" &&
+          desc.value !== "text"
+        );
+      } catch {
+        return true;
+      }
+    };
     const stop = hooks.onRecordInput((rawInput: unknown) => {
       let parsed: ReturnType<typeof parseDeskProviderRecordInput>;
       try {
@@ -1014,7 +1053,7 @@ export class DeskManager {
           `desk provider ${pluginName} emitted malformed record input`,
         );
         try {
-          onMalformed?.();
+          onMalformed?.(true);
         } catch {
           // Ignore malformed-counter failure.
         }
@@ -1025,7 +1064,7 @@ export class DeskManager {
           `desk provider ${pluginName} emitted malformed record input`,
         );
         try {
-          onMalformed?.();
+          onMalformed?.(isWindowOrUnknownKind(rawInput));
         } catch {
           // Ignore malformed-counter failure.
         }
@@ -1161,6 +1200,27 @@ export class DeskManager {
     return () => {
       this.inputTaps.delete(tap);
     };
+  }
+
+  /**
+   * Snapshot the armed pick generation at live-view socket/bridge ingress so a
+   * pick-intended click queued behind earlier inputs is still swallowed if a
+   * racing native pick settles before `input()` runs (M9).
+   */
+  capturePickId(
+    provider: string | undefined,
+    action: DeskAction,
+    deskId: string,
+  ): number | null {
+    for (const tap of this.inputTaps) {
+      try {
+        const id = tap.capturePickId?.(provider, action, deskId);
+        if (id !== undefined && id !== null) return id;
+      } catch {
+        // Ignore tap failure at ingress.
+      }
+    }
+    return null;
   }
 
   /** Whether a script is acting on the desk right now (P2-04a). */
@@ -1347,6 +1407,11 @@ export class DeskManager {
    */
   async remoteControlOn(): Promise<boolean> {
     await this.refreshSafety();
+    return this.consent;
+  }
+
+  /** Cached value of `desk.remote-control` from the most recent refresh (H5). */
+  get remoteControlCached(): boolean {
     return this.consent;
   }
 
@@ -2261,6 +2326,8 @@ export class DeskManager {
       appScope?: DeskAppScope;
       /** Checked synchronously after async preflight and right before dispatch. */
       admit?: () => string | null;
+      /** Pick generation captured at socket/bridge ingress before queueing (M9). */
+      armedPickId?: number | null;
     },
   ): Promise<DeskActResult> {
     const refuse = (
@@ -2282,13 +2349,15 @@ export class DeskManager {
     if (options.signal?.aborted) {
       return refuse("TIMEOUT", "the input request was cancelled");
     }
-    // Capture any armed pick generation at receipt (before async preflight) so
-    // a pick-intended click is still swallowed if a racing native pick settles
-    // while preflight awaits.
+    // Capture any armed pick generation at receipt (or preserve one already
+    // captured at WebSocket/bridge ingress before queueing, M9).
     const armedPickIds = new Map<DeskInputTap, number | null>();
+    const preCapturedPickId = options.armedPickId ?? null;
     for (const tap of this.inputTaps) {
       try {
-        const id = tap.capturePickId?.(options.provider, action, deskId);
+        const id =
+          preCapturedPickId ??
+          tap.capturePickId?.(options.provider, action, deskId);
         if (id !== undefined && id !== null) armedPickIds.set(tap, id);
       } catch {
         // Ignore tap failure at capture time.
@@ -2352,7 +2421,7 @@ export class DeskManager {
             pluginName,
             action,
             deskId,
-            armedPickIds.get(tap) ?? null,
+            armedPickIds.get(tap) ?? preCapturedPickId,
           ) === true;
       } catch {
         // A picker that fails lets the input through, as if it were not there.
