@@ -61,6 +61,7 @@ import {
   type DecodedCaptureCheck,
   type DeskVisionProvider,
   isDeskVisionProvider,
+  projectProviderCapabilities,
   supportsVisionCaptureCheck,
   wrapWithVision,
 } from "./vision.js";
@@ -198,6 +199,8 @@ interface CallMeta {
   appScope?: DeskAppScope;
   expectedWindow?: DesktopWindowBinding;
   pinnedBackend?: DeskBackend;
+  pinnedWrapperGeneration?: number;
+  requireAtomicExpectedWindow?: boolean;
   admit?: () => string | null;
   tracker?: (ended: Promise<void>) => void;
   leaseGeneration?: string;
@@ -329,9 +332,11 @@ export interface DeskSafetyHooks {
   showViewing?(state: DeskViewingState | null): void;
   /**
    * Show or hide the "being recorded" indicator (BOFF-19528, contract §17.5),
-   * independent of `showIndicator` and `showViewing`.
+   * independent of `showIndicator` and `showViewing`. May return a Promise for
+   * IPC-backed providers so the recorder waits for visibility acknowledgement
+   * before subscribing to local input (H4).
    */
-  showRecording?(state: DeskRecordingState | null): void;
+  showRecording?(state: DeskRecordingState | null): void | Promise<void>;
   onUserInput?(listener: (input: DeskUserInput) => void): () => void;
   /**
    * The recorder (P2-04b / BOFF-19528): report the person's own input in
@@ -486,6 +491,10 @@ export class DeskManager {
     string,
     { backend: DeskBackend & DeskSafetyHooks; recordingId: string }
   >();
+  // Backends whose `showRecording(null)` failed transiently; retried on stop() (H4).
+  private readonly pendingIndicatorClears = new Set<
+    DeskBackend & DeskSafetyHooks
+  >();
   // Shared capture suppression state (P2-17c / DR4): prevents both job
   // screenshots and live-view frames from capturing during secret steps.
   private readonly captureSuppressionCounts = new Map<string, number>();
@@ -542,6 +551,129 @@ export class DeskManager {
    * indicator updated (or the provider has no `showRecording` hook), and
    * `false` if the state was invalid or the provider threw while showing it.
    */
+  /**
+   * Show or hide the "being recorded" indicator on a provider (BOFF-19528),
+   * awaiting any Promise returned by IPC-backed providers with a bounded
+   * timeout and fail-closed rollback before local input recording begins (H4).
+   */
+  async showRecordingAsync(
+    pluginName: string,
+    state: DeskRecordingState,
+    options: {
+      targetBackend?: DeskBackend;
+      timeoutMs: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<boolean> {
+    const parsed = parseDeskRecordingState(state);
+    if (!parsed.ok) {
+      this.options.logger?.warn(
+        `refusing malformed recording indicator state for ${pluginName}`,
+      );
+      return false;
+    }
+    const backend = (options.targetBackend ?? this.backendOf(pluginName)) as
+      (DeskBackend & DeskSafetyHooks) | undefined;
+    if (typeof backend?.showRecording !== "function") return false;
+    const timeout = AbortSignal.timeout(options.timeoutMs);
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, this.epoch.signal, timeout])
+      : AbortSignal.any([this.epoch.signal, timeout]);
+    if (signal.aborted) return false;
+    let rawReturn: void | Promise<void>;
+    try {
+      rawReturn = backend.showRecording(parsed.value);
+    } catch (err) {
+      this.options.logger?.warn(
+        `desk provider ${pluginName} could not show the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.tryClearIndicatorBackend(pluginName, backend);
+      return false;
+    }
+    const isThenable =
+      rawReturn !== null &&
+      rawReturn !== undefined &&
+      typeof (rawReturn as PromiseLike<unknown>).then === "function";
+    if (!isThenable) {
+      if (signal.aborted) {
+        this.tryClearIndicatorBackend(pluginName, backend);
+        return false;
+      }
+      this.pendingIndicatorClears.delete(backend);
+      this.activeRecordingIndicators.set(pluginName, {
+        backend,
+        recordingId: parsed.value.recordingId,
+      });
+      return true;
+    }
+    let onAbort: (() => void) | undefined;
+    const outcome = await new Promise<"ok" | "aborted" | "rejected">(
+      (resolve) => {
+        onAbort = () => resolve("aborted");
+        if (signal.aborted) {
+          resolve("aborted");
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        Promise.resolve(rawReturn).then(
+          () => resolve("ok"),
+          () => resolve("rejected"),
+        );
+      },
+    ).finally(() => {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    });
+    if (outcome !== "ok" || signal.aborted) {
+      this.options.logger?.warn(
+        `desk provider ${pluginName} did not confirm the recording indicator (${outcome})`,
+      );
+      this.tryClearIndicatorBackend(pluginName, backend);
+      return false;
+    }
+    this.pendingIndicatorClears.delete(backend);
+    this.activeRecordingIndicators.set(pluginName, {
+      backend,
+      recordingId: parsed.value.recordingId,
+    });
+    return true;
+  }
+
+  private tryClearIndicatorBackend(
+    pluginName: string,
+    target: DeskBackend & DeskSafetyHooks,
+  ): boolean {
+    if (typeof target.showRecording !== "function") return true;
+    try {
+      const ret = target.showRecording(null);
+      if (
+        ret !== null &&
+        ret !== undefined &&
+        typeof (ret as PromiseLike<unknown>).then === "function"
+      ) {
+        this.pendingIndicatorClears.add(target);
+        void Promise.resolve(ret).then(
+          () => {
+            this.pendingIndicatorClears.delete(target);
+          },
+          () => {
+            this.options.logger?.warn(
+              `desk provider ${pluginName} failed to clear the recording indicator asynchronously`,
+            );
+          },
+        );
+      } else {
+        this.pendingIndicatorClears.delete(target);
+      }
+      return true;
+    } catch (err) {
+      this.pendingIndicatorClears.add(target);
+      this.options.logger?.warn(
+        `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
   showRecording(
     pluginName: string,
     state: DeskRecordingState | null,
@@ -560,7 +692,17 @@ export class DeskManager {
         (DeskBackend & DeskSafetyHooks) | undefined;
       if (typeof backend?.showRecording !== "function") return false;
       try {
-        backend.showRecording(parsed.value);
+        const ret = backend.showRecording(parsed.value);
+        if (
+          ret !== null &&
+          ret !== undefined &&
+          typeof (ret as PromiseLike<unknown>).then === "function"
+        ) {
+          void Promise.resolve(ret).catch(() => {
+            this.tryClearIndicatorBackend(pluginName, backend);
+          });
+        }
+        this.pendingIndicatorClears.delete(backend);
         this.activeRecordingIndicators.set(pluginName, {
           backend,
           recordingId: parsed.value.recordingId,
@@ -570,11 +712,7 @@ export class DeskManager {
         this.options.logger?.warn(
           `desk provider ${pluginName} could not show the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
         );
-        try {
-          backend.showRecording(null);
-        } catch {
-          // Best-effort cleanup after partial failure.
-        }
+        this.tryClearIndicatorBackend(pluginName, backend);
         return false;
       }
     }
@@ -586,17 +724,11 @@ export class DeskManager {
     ) {
       // A newer recording owns the indicator on this provider: never clear its
       // active overlay; only clean up a distinct stale backend instance if given.
-      if (
-        targetBackend &&
-        targetBackend !== tracked.backend &&
-        typeof (targetBackend as DeskBackend & DeskSafetyHooks)
-          .showRecording === "function"
-      ) {
-        try {
-          (targetBackend as DeskBackend & DeskSafetyHooks).showRecording!(null);
-        } catch {
-          // Best-effort cleanup of stale backend only.
-        }
+      if (targetBackend && targetBackend !== tracked.backend) {
+        this.tryClearIndicatorBackend(
+          pluginName,
+          targetBackend as DeskBackend & DeskSafetyHooks,
+        );
       }
       return true;
     }
@@ -610,15 +742,7 @@ export class DeskManager {
     if (current) targets.add(current);
     let ok = true;
     for (const target of targets) {
-      if (typeof target.showRecording !== "function") continue;
-      try {
-        target.showRecording(null);
-      } catch (err) {
-        ok = false;
-        this.options.logger?.warn(
-          `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      if (!this.tryClearIndicatorBackend(pluginName, target)) ok = false;
     }
     return ok;
   }
@@ -638,6 +762,26 @@ export class DeskManager {
     return this.backendOf(pluginName);
   }
 
+  /**
+   * Snapshot the exact active (possibly vision-wrapped) backend, raw backend,
+   * and wrapper generation for `pluginName` before window verification so
+   * secret_fill dispatch refuses any mid-flight provider reload (H5).
+   */
+  backendPinOf(pluginName: string): {
+    activeBackend: DeskBackend;
+    rawBackend: DeskBackend;
+    wrapperGeneration: number;
+  } | null {
+    const rawBackend = this.backendOf(pluginName);
+    const activeBackend = this.activeBackendOf(pluginName);
+    if (!rawBackend || !activeBackend) return null;
+    return {
+      activeBackend,
+      rawBackend,
+      wrapperGeneration: this.wrapperGenerationOf(pluginName),
+    };
+  }
+
   /** Signal aborted immediately whenever the kill switch is engaged. */
   killSignal(): AbortSignal {
     return this.epoch.signal;
@@ -646,17 +790,29 @@ export class DeskManager {
   /** Forget every guard. In-flight actions finish; new ones are refused. */
   stop(): void {
     this.stopped = true;
-    for (const [pluginName, { backend }] of this.activeRecordingIndicators) {
+    const toClear = new Set<DeskBackend & DeskSafetyHooks>(
+      this.pendingIndicatorClears,
+    );
+    for (const { backend } of this.activeRecordingIndicators.values()) {
+      toClear.add(backend);
+    }
+    for (const backend of toClear) {
       if (typeof backend.showRecording !== "function") continue;
       try {
-        backend.showRecording(null);
-      } catch (err) {
-        this.options.logger?.warn(
-          `desk provider ${pluginName} could not clear the recording indicator on stop: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const ret = backend.showRecording(null);
+        if (
+          ret !== null &&
+          ret !== undefined &&
+          typeof (ret as PromiseLike<unknown>).then === "function"
+        ) {
+          void Promise.resolve(ret).catch(() => undefined);
+        }
+      } catch {
+        // Best-effort cleanup on stop.
       }
     }
     this.activeRecordingIndicators.clear();
+    this.pendingIndicatorClears.clear();
     this.guards.clear();
     for (const entry of this.wrappedBackends.values()) {
       entry.controller.abort();
@@ -900,7 +1056,7 @@ export class DeskManager {
     if (!backend) return null;
     try {
       const reported = backend.capabilities?.();
-      if (reported) return reported;
+      if (reported) return projectProviderCapabilities(reported);
     } catch (err) {
       this.options.logger?.warn(
         `desk provider ${pluginName} did not report its capabilities: ${err instanceof Error ? err.message : String(err)}`,
@@ -967,15 +1123,36 @@ export class DeskManager {
       signal: AbortSignal;
       appScope?: DeskAppScope;
       expectedWindow?: DesktopWindowBinding;
+      pinnedBackend?: DeskBackend;
+      pinnedWrapperGeneration?: number;
+      requireAtomicExpectedWindow?: boolean;
       admit?: () => string | null;
       track: (ended: Promise<void>) => void;
     },
   ): Promise<DeskActResult> {
     const leaseGen = this.leaseGenerationOf(pluginName, run.request.deskId);
     // Resolve active backend first so wrapperGeneration reflects any reload,
-    // and pin the exact backend instance for expectedWindow-bound calls.
+    // and enforce any caller-supplied pin captured before window verification (H5).
     const activeBackend = this.activeBackendOf(pluginName);
     const wrapperGen = this.wrapperGenerationOf(pluginName);
+    if (
+      (options.pinnedBackend && activeBackend !== options.pinnedBackend) ||
+      (options.pinnedWrapperGeneration !== undefined &&
+        wrapperGen !== options.pinnedWrapperGeneration)
+    ) {
+      return {
+        ok: false,
+        provenance: "UNTRUSTED",
+        error: {
+          code: "DESK_OFFLINE",
+          message:
+            "the desk provider changed between window verification and secret typing; refusing action",
+        },
+      };
+    }
+    const pinnedBackend =
+      options.pinnedBackend ??
+      (options.expectedWindow ? activeBackend : undefined);
     const call = attachCallMeta(action, {
       epoch: this.epoch.signal,
       callerSignal: options.signal,
@@ -984,10 +1161,14 @@ export class DeskManager {
       wrapperGeneration: wrapperGen,
       ...(options.appScope ? { appScope: options.appScope } : {}),
       ...(options.expectedWindow
-        ? {
-            expectedWindow: options.expectedWindow,
-            ...(activeBackend ? { pinnedBackend: activeBackend } : {}),
-          }
+        ? { expectedWindow: options.expectedWindow }
+        : {}),
+      ...(pinnedBackend ? { pinnedBackend } : {}),
+      ...(options.pinnedWrapperGeneration !== undefined
+        ? { pinnedWrapperGeneration: options.pinnedWrapperGeneration }
+        : {}),
+      ...(options.requireAtomicExpectedWindow !== undefined
+        ? { requireAtomicExpectedWindow: options.requireAtomicExpectedWindow }
         : {}),
       ...(options.admit ? { admit: options.admit } : {}),
     });
@@ -1288,9 +1469,35 @@ export class DeskManager {
     }
     if (this.stopped)
       return refuse("DESK_OFFLINE", "the desk plugin is stopping");
-    await this.refreshSafety();
+    const timeout = AbortSignal.timeout(options.timeoutMs);
+    const opSignal = options.signal
+      ? AbortSignal.any([timeout, options.signal, this.epoch.signal])
+      : AbortSignal.any([timeout, this.epoch.signal]);
+    if (this.localKill) {
+      return refuse("KILL_SWITCH", "the kill switch was pressed");
+    }
+    if (opSignal.aborted) {
+      return refuse("TIMEOUT", "the inspect request was cancelled");
+    }
+    const refreshed = await new Promise<boolean>((resolve) => {
+      const onAbort = () => resolve(false);
+      opSignal.addEventListener("abort", onAbort, { once: true });
+      this.refreshSafety().then(
+        () => {
+          opSignal.removeEventListener("abort", onAbort);
+          resolve(!opSignal.aborted);
+        },
+        () => {
+          opSignal.removeEventListener("abort", onAbort);
+          resolve(false);
+        },
+      );
+    });
     if (this.killSwitchEngaged) {
       return refuse("KILL_SWITCH", "the kill switch was pressed");
+    }
+    if (!refreshed || opSignal.aborted) {
+      return refuse("TIMEOUT", "the inspect request timed out");
     }
     if (!this.consent) {
       return refuse(
@@ -1323,11 +1530,8 @@ export class DeskManager {
         `desk provider '${pluginName}' cannot ${action.type}`,
       );
     }
-    const timeout = AbortSignal.timeout(options.timeoutMs);
     const call = attachCallMeta(action, {
-      callerSignal: options.signal
-        ? AbortSignal.any([timeout, options.signal])
-        : timeout,
+      callerSignal: opSignal,
       ...(options.appScope ? { appScope: options.appScope } : {}),
     });
     try {
@@ -1736,7 +1940,7 @@ export class DeskManager {
       });
     }
     // Pin the exact backend instance and synchronously re-verify atomic
-    // `expectedWindow` enforcement right before dispatch (H6).
+    // `expectedWindow` enforcement right before dispatch (H5 / H6).
     if (meta?.pinnedBackend && backend !== meta.pinnedBackend) {
       return Promise.resolve({
         ok: false,
@@ -1748,8 +1952,22 @@ export class DeskManager {
       });
     }
     if (
+      meta?.requireAtomicExpectedWindow === true &&
+      (cleanAction.type !== "type" || cleanAction.expectedWindow === undefined)
+    ) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "UNSUPPORTED_ON_DESK",
+          message:
+            "atomic expectedWindow binding was missing on type action; refusing",
+        },
+      });
+    }
+    if (
       cleanAction.type === "type" &&
-      cleanAction.expectedWindow !== undefined
+      (cleanAction.expectedWindow !== undefined ||
+        meta?.requireAtomicExpectedWindow === true)
     ) {
       let liveCaps: DeskProviderCapabilities | undefined;
       try {

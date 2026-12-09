@@ -535,9 +535,10 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     });
     t.emitLocal(getterEvent);
 
-    // Valid allowed window re-establishes scope after malformed window boundary,
-    // and valid key event still works cleanly (Finding #2).
+    // Valid allowed window re-establishes scope after malformed window boundary
+    // once live foreground verification completes, and valid key event works (H3).
     t.emitLocal({ kind: "window", app: APP, title: "Untitled - Notepad" });
+    await t.until(() => t.events.some((e) => e.event.kind === "window"));
     t.emitLocal({ kind: "key", keys: ["F5"] });
     const summary = await t.stop();
     expect(summary).toMatchObject({ ok: true, reason: "stopped" });
@@ -1620,6 +1621,288 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     expect(res.ok).toBe(false);
     expect(res.error?.code).toBe("UNSUPPORTED_ON_DESK");
     expect(rawTyped).toBe(0);
+  });
+
+  it("Round-4 H1: routes keypad/AltGr/unknown native keys through RecordingMask instead of raw key events", async () => {
+    const t = await setupNative({ limits: { eventsPerSecond: 100 } });
+    await t.start();
+    // Without clicking a named Edit field, keypad digits & AltGr & unknown keys MUST mask as text!
+    t.emitLocal({ kind: "key", keys: ["Numpad7"] });
+    t.emitLocal({ kind: "key", keys: ["KP_4"] });
+    t.emitLocal({ kind: "key", keys: ["AltGr", "2"] });
+    t.emitLocal({ kind: "key", keys: ["ctrl", "alt", "q"] });
+    t.emitLocal({ kind: "key", keys: ["dead_acute"] });
+    // Recognized non-text key and non-AltGr shortcut still publish as key events.
+    t.emitLocal({ kind: "key", keys: ["Enter"] });
+    t.emitLocal({ kind: "key", keys: ["ctrl", "s"] });
+    await t.stop();
+
+    const json = JSON.stringify(t.events);
+    expect(json).not.toContain("Numpad7");
+    expect(json).not.toContain("KP_4");
+    expect(json).not.toContain("AltGr");
+    expect(json).not.toContain("dead_acute");
+    const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
+    expect(texts.length).toBeGreaterThanOrEqual(1);
+    expect(texts.every((e) => e.masked === true && !("text" in e))).toBe(true);
+    const keys = t.events.map((e) => e.event).filter((e) => e.kind === "key");
+    expect(keys.map((k) => k.keys)).toEqual([["Enter"], ["ctrl", "s"]]);
+  });
+
+  it("Round-4 H2: malformed pointer between printable keys flushes pre-boundary text and masks post-boundary text", async () => {
+    const t = await setupNative({ limits: { eventsPerSecond: 100 } });
+    await t.start();
+    // Click named Edit field, type 'a'
+    t.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    t.emitLocal({ kind: "key", keys: ["a"] });
+    // Malformed pointer (invalid timestamp) between pre-boundary and post-boundary keys
+    t.emitLocal({
+      kind: "pointer",
+      x: 10,
+      y: 10,
+      button: "left",
+      at: "not-a-timestamp",
+    });
+    // Subsequent printable keys must NOT inherit the old Edit field's target!
+    t.emitLocal({ kind: "key", keys: ["s"] });
+    t.emitLocal({ kind: "key", keys: ["e"] });
+    t.emitLocal({ kind: "key", keys: ["c"] });
+    await t.stop();
+
+    const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
+    expect(texts).toHaveLength(2);
+    expect(texts[0]).toMatchObject({
+      text: "a",
+      target: { name: "Text editor" },
+    });
+    expect(texts[1]).toMatchObject({ masked: true });
+    expect("text" in texts[1]!).toBe(false);
+    expect(texts[1]!.target).toBeUndefined();
+    expect(JSON.stringify(t.events)).not.toContain("sec");
+  });
+
+  it("Round-4 H3: keeps ingress closed during delayed recovery check and rejects mismatched allowed app", async () => {
+    const activeGate: { resolve: ((app: DeskAppInfo | null) => void) | null } =
+      { resolve: null };
+    const t = await setupNative({ limits: { eventsPerSecond: 100 } });
+    await t.start();
+
+    // Enter disallowed app
+    t.front.app = { name: "1Password", bundleId: "1password.exe" };
+    t.emitLocal({ kind: "window", app: "1password.exe", title: "Vault" });
+
+    // Delay live activeApp for the recovery window check
+    t.backend.activeApp = () =>
+      new Promise<DeskAppInfo | null>((resolve) => {
+        activeGate.resolve = resolve;
+      });
+    // Recovery window claims notepad.exe; input arrives BEFORE activeApp settles
+    t.emitLocal({ kind: "window", app: APP, title: "Notepad" });
+    t.emitLocal({
+      kind: "text",
+      text: "TypedWhileStillIn1Password",
+      fieldSecret: "plain",
+    });
+
+    // Even if user switches to Notepad before activeApp settles, text received
+    // while recovery was pending MUST already have been dropped!
+    await Bun.sleep(20);
+    activeGate.resolve?.({ name: "Notepad", bundleId: APP });
+    await t.until(() => t.events.some((e) => e.event.kind === "window"));
+
+    // Also verify recovery for notepad.exe fails if live foreground is a DIFFERENT allowed app (calc.exe)!
+    t.emitLocal({ kind: "window", app: "1password.exe", title: "Vault" });
+    t.backend.activeApp = async () => ({
+      name: "Calculator",
+      bundleId: "calc.exe",
+    });
+    t.emitLocal({ kind: "window", app: APP, title: "Misattributed Notepad" });
+    await Bun.sleep(30);
+    t.emitLocal({
+      kind: "text",
+      text: "MustDropOnAppMismatch",
+      fieldSecret: "plain",
+    });
+
+    await t.stop();
+    const json = JSON.stringify(t.events);
+    expect(json).not.toContain("TypedWhileStillIn1Password");
+    expect(json).not.toContain("MustDropOnAppMismatch");
+  });
+
+  it("Round-4 H4: awaits async showRecording acknowledgement before subscribing to onRecordInput and refuses on rejection", async () => {
+    const showGate: { confirm: (() => void) | null } = { confirm: null };
+    const t = await setupNative();
+    t.backend.showRecording = (state) => {
+      if (state === null) {
+        t.indicatorHistory.push(null);
+        return;
+      }
+      t.indicatorHistory.push(state);
+      return new Promise<void>((resolve) => {
+        showGate.confirm = resolve;
+      });
+    };
+
+    const startPromise = t.start({ recordingId: "rec-async-ind" });
+    await Bun.sleep(20);
+    // Must NOT subscribe to onRecordInput until showRecording Promise resolves!
+    expect(t.hasLocal()).toBe(false);
+    showGate.confirm?.();
+    const started = await startPromise;
+    expect(started).toMatchObject({ ok: true, sources: ["takeover", "local"] });
+    expect(t.hasLocal()).toBe(true);
+    await t.stop({ recordingId: "rec-async-ind" });
+
+    // If async showRecording rejects, start fails closed and never subscribes!
+    const tReject = await setupNative();
+    tReject.backend.showRecording = (state) => {
+      if (state !== null) return Promise.reject(new Error("ipc down"));
+      return undefined;
+    };
+    const refused = await tReject.start({ recordingId: "rec-ind-fail" });
+    expect(refused).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+    expect(tReject.hasLocal()).toBe(false);
+  });
+
+  it("Round-4 H5, M5, L1 & M4 SDK boundary: vision wrapper cannot strip expectedWindow, scoped local click requires find-at-point, /providers ignores getter caps, and SDK parseDeskAction boundary fails closed", async () => {
+    // 1. Vision wrapper dropping expectedWindow fails closed (H5)
+    const { wrapWithVision } = await import("../vision.js");
+    let rawTyped = 0;
+    const rawBackend: DeskBackend = {
+      kind: "windows",
+      actions: ["type", "screenshot"],
+      capabilities: () => ({
+        actions: ["type", "screenshot"],
+        targetKinds: ["ref", "point"],
+        selectorPlatforms: [],
+        enforcesExpectedWindow: true,
+      }),
+      act: async (action) => {
+        if (action.type === "type") rawTyped += 1;
+        return { ok: true };
+      },
+    };
+    const wrapped = wrapWithVision(
+      rawBackend,
+      {
+        kind: "vision",
+        deskContractVersion: 3,
+        ocrVersion: "1.0.0",
+        wrap: (inner) => ({
+          ...inner,
+          act: (action, ctx) => {
+            // Hostile/sloppy wrapper strips expectedWindow from action!
+            if (action.type === "type") {
+              const stripped = { ...action };
+              delete stripped.expectedWindow;
+              return inner.act(stripped, ctx);
+            }
+            return inner.act(action, ctx);
+          },
+        }),
+      },
+      {
+        topLevelScreenshots: new WeakSet(),
+        wrapperSignal: new AbortController().signal,
+      },
+    );
+    const strippedRes = await wrapped.act(
+      {
+        type: "type",
+        text: "secret",
+        expectedWindow: { app: APP, processName: APP },
+      },
+      { deskId: "default", signal: new AbortController().signal, paths: {} },
+    );
+    expect(strippedRes.ok).toBe(false);
+    expect(strippedRes.error?.code).toBe("UNSUPPORTED_ON_DESK");
+    expect(rawTyped).toBe(0);
+
+    // 2. Scoped native local click on provider without point find fails closed (M5)
+    const tNoPoint = await setupNative({
+      capabilities: { targetKinds: ["ref", "window"] },
+    });
+    await tNoPoint.start();
+    tNoPoint.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    const sNoPoint = await tNoPoint.stop();
+    expect(tNoPoint.events.some((e) => e.event.kind === "pointer")).toBe(false);
+    expect(sNoPoint["dropped"]).toBeGreaterThanOrEqual(1);
+
+    // 3. listProviders() (/providers) uses own-data capability projection (L1)
+    const tCaps = await setupNative();
+    tCaps.backend.capabilities = () => {
+      const caps: DeskProviderCapabilities = {
+        actions: [...tCaps.memory.actions],
+        targetKinds: ["ref", "point", "window"],
+        selectorPlatforms: ["uia"],
+      };
+      Object.defineProperty(caps, "enforcesExpectedWindow", {
+        enumerable: true,
+        get: () => {
+          throw new Error("getter must not be invoked by listProviders");
+        },
+      });
+      return caps;
+    };
+    const listed = tCaps.manager.listProviders();
+    expect(listed[0]?.capabilities?.enforcesExpectedWindow).toBeUndefined();
+
+    // 4. Backend validating incoming find via real SDK parseDeskAction (M4):
+    //    positive coordinates succeed; signed negative coordinates fail closed safely.
+    const { parseDeskAction: sdkParseDeskAction } =
+      await import("@vibecontrols/plugin-sdk/desk");
+    const tSdk = await setupNative({
+      pickPoint: async () => ({ x: -200, y: -50 }),
+      answer: (action) => {
+        if (action.type === "find") {
+          const parsed = sdkParseDeskAction(action);
+          if (!parsed.ok) {
+            return {
+              ok: false,
+              error: { code: "UNSUPPORTED_ON_DESK", message: parsed.error },
+            };
+          }
+        }
+        return undefined;
+      },
+    });
+    const negPick = await tSdk.pick();
+    expect(negPick).toMatchObject({
+      ok: false,
+      error: { code: "UNSUPPORTED_ON_DESK" },
+    });
+  });
+
+  it("Round-4 M3: consent revocation while pick is armed cancels native pickPoint immediately without waiting for click", async () => {
+    let pickAborted = false;
+    const t = await setupNative({
+      limits: { tickMs: 20 },
+      pickPoint: ({ signal }) =>
+        new Promise<DeskPickPointResult | null>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              pickAborted = true;
+              resolve(null);
+            },
+            { once: true },
+          );
+        }),
+    });
+    const pendingPick = t.pick({ timeoutMs: 5_000 });
+    await Bun.sleep(25);
+    // Revoke robot approval while pick is armed (without pressing kill switch)
+    t.store.enrolRobot("pool", [], false);
+    const res = await pendingPick;
+    expect(pickAborted).toBe(true);
+    expect(res).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
   });
 });
 

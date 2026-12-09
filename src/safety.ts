@@ -79,6 +79,7 @@ import type {
   DeskAction,
   DeskActRequest,
   DeskActResult,
+  DeskBackend,
   DeskErrorCode,
   DeskRunContext,
   DeskRunStep,
@@ -1779,6 +1780,12 @@ export class DeskSafety {
       narrowApps?: readonly string[];
       /** Desktop window binding forwarded to providers that enforce it at input time. */
       expectedWindow?: DesktopWindowBinding;
+      /** Exact backend instance pinned before window verification (H5). */
+      pinnedBackend?: DeskBackend;
+      /** Exact wrapper generation pinned before window verification (H5). */
+      pinnedWrapperGeneration?: number;
+      /** True when the verified backend must enforce atomic expectedWindow on type (H5). */
+      requireAtomicExpectedWindow?: boolean;
       /** Scrubber applied to any provider refusal text before logging. */
       scrubText?: (text: string) => string;
     },
@@ -1830,6 +1837,17 @@ export class DeskSafety {
           ...(appScope ? { appScope } : {}),
           ...(extra?.expectedWindow
             ? { expectedWindow: extra.expectedWindow }
+            : {}),
+          ...(extra?.pinnedBackend
+            ? { pinnedBackend: extra.pinnedBackend }
+            : {}),
+          ...(extra?.pinnedWrapperGeneration !== undefined
+            ? { pinnedWrapperGeneration: extra.pinnedWrapperGeneration }
+            : {}),
+          ...(extra?.requireAtomicExpectedWindow !== undefined
+            ? {
+                requireAtomicExpectedWindow: extra.requireAtomicExpectedWindow,
+              }
             : {}),
           admit: () => options.admit() ?? extra?.extraAdmit?.() ?? null,
           track,

@@ -43,7 +43,9 @@ import type {
   DeskBackend,
   DeskBackendResult,
   DeskMatch,
+  DeskProviderCapabilities,
   DeskSession,
+  DeskWindowBinding,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -273,6 +275,30 @@ function pickOwnStringArray<T extends string>(
 }
 
 /**
+ * Project a provider's capabilities object through own-data-property reads
+ * (never invoking enumerable getters) so every surface (`/providers`, v3
+ * health, `DeskRunner`, `DeskRecorder`, `wrapWithVision`) sees the exact same
+ * sanitized descriptor (L1).
+ */
+export function projectProviderCapabilities(
+  rawCaps: DeskProviderCapabilities | undefined,
+): DeskProviderCapabilities {
+  return mergeAdditiveCapabilities(undefined, rawCaps);
+}
+
+function sameWindowBinding(
+  a: DeskWindowBinding | undefined,
+  b: DeskWindowBinding | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.app === b.app &&
+    a.processName === b.processName &&
+    a.windowTitle === b.windowTitle
+  );
+}
+
+/**
  * Project validated capability fields without spreading arbitrary objects
  * (avoids invoking enumerable getters). Native hook flags always come from the
  * underlying raw backend that implements those hooks; `enforcesExpectedWindow`
@@ -280,21 +306,19 @@ function pickOwnStringArray<T extends string>(
  * explicitly disable it.
  */
 function mergeAdditiveCapabilities(
-  innerCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined,
-  rawCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined,
-): ReturnType<NonNullable<DeskBackend["capabilities"]>> {
+  innerCaps: DeskProviderCapabilities | undefined,
+  rawCaps: DeskProviderCapabilities | undefined,
+): DeskProviderCapabilities {
   const base = innerCaps ?? rawCaps;
   const actions = pickOwnStringArray<DeskBackend["actions"][number]>(
     base,
     "actions",
   );
   const targetKinds = pickOwnStringArray<
-    ReturnType<NonNullable<DeskBackend["capabilities"]>>["targetKinds"][number]
+    DeskProviderCapabilities["targetKinds"][number]
   >(base, "targetKinds");
   const selectorPlatforms = pickOwnStringArray<
-    ReturnType<
-      NonNullable<DeskBackend["capabilities"]>
-    >["selectorPlatforms"][number]
+    DeskProviderCapabilities["selectorPlatforms"][number]
   >(base, "selectorPlatforms");
   const nativeRecordInput = pickOwnBool(rawCaps, "nativeRecordInput");
   const nativePickPoint = pickOwnBool(rawCaps, "nativePickPoint");
@@ -578,6 +602,29 @@ export function wrapWithVision(
 ): DeskBackend {
   const extras = rawBackend as DeskBackend & ProviderExtras;
   const eligible = supportsVisionCaptureCheck(rawBackend);
+  const activeAtomicWindows = new Map<string, DeskWindowBinding[]>();
+  const withTrackedAtomicWindow = async <T>(
+    deskKey: string,
+    action: DeskAction,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const expectedBinding =
+      action.type === "type" ? action.expectedWindow : undefined;
+    if (expectedBinding === undefined) return run();
+    const stack = activeAtomicWindows.get(deskKey) ?? [];
+    stack.push(expectedBinding);
+    activeAtomicWindows.set(deskKey, stack);
+    try {
+      return await run();
+    } finally {
+      const current = activeAtomicWindows.get(deskKey);
+      if (current) {
+        const idx = current.lastIndexOf(expectedBinding);
+        if (idx >= 0) current.splice(idx, 1);
+        if (current.length === 0) activeAtomicWindows.delete(deskKey);
+      }
+    }
+  };
   const generation = ++nextWrapperGeneration;
   const genPrefix = `${VISION_REF_PREFIX}g${generation}:`;
 
@@ -671,9 +718,29 @@ export function wrapWithVision(
         action.type !== "screenshot" ||
         options.topLevelScreenshots?.has(action)
       ) {
-        if (action.type === "type" && action.expectedWindow !== undefined) {
-          let liveRawCaps:
-            ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined;
+        const requiredBindings = activeAtomicWindows.get(context.deskId);
+        const requiredBinding =
+          requiredBindings && requiredBindings.length > 0
+            ? requiredBindings[requiredBindings.length - 1]
+            : undefined;
+        if (
+          action.type === "type" &&
+          (requiredBinding !== undefined || action.expectedWindow !== undefined)
+        ) {
+          if (
+            requiredBinding !== undefined &&
+            !sameWindowBinding(action.expectedWindow, requiredBinding)
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_ON_DESK",
+                message:
+                  "the vision wrapper dropped or altered expectedWindow on type",
+              },
+            };
+          }
+          let liveRawCaps: DeskProviderCapabilities | undefined;
           try {
             liveRawCaps = rawBackend.capabilities?.();
           } catch {
@@ -829,12 +896,6 @@ export function wrapWithVision(
 
   if (!eligible) {
     const wrapped = vision.wrap(adapter);
-    if (
-      typeof wrapped.capabilities !== "function" &&
-      typeof rawBackend.capabilities !== "function"
-    ) {
-      return wrapped;
-    }
     const forwarded: DeskBackend & { readonly enforcesAppScope: boolean } = {
       get kind() {
         return wrapped.kind;
@@ -845,12 +906,20 @@ export function wrapWithVision(
       get enforcesAppScope() {
         return backendEnforcesAppScope(wrapped);
       },
-      capabilities: () =>
-        mergeAdditiveCapabilities(
-          wrapped.capabilities?.(),
-          rawBackend.capabilities?.(),
+      ...(typeof wrapped.capabilities === "function" ||
+      typeof rawBackend.capabilities === "function"
+        ? {
+            capabilities: () =>
+              mergeAdditiveCapabilities(
+                wrapped.capabilities?.(),
+                rawBackend.capabilities?.(),
+              ),
+          }
+        : {}),
+      act: (action, context) =>
+        withTrackedAtomicWindow(context.deskId, action, () =>
+          wrapped.act(action, context),
         ),
-      act: (action, context) => wrapped.act(action, context),
     };
     return forwarded;
   }
@@ -988,11 +1057,13 @@ export function wrapWithVision(
       const signal = options.wrapperSignal
         ? AbortSignal.any([context.signal, options.wrapperSignal])
         : context.signal;
-      const result = await inner.act(rewritten.action, {
-        ...context,
-        deskId: scopedDeskId,
-        signal,
-      });
+      const result = await withTrackedAtomicWindow(scopedDeskId, action, () =>
+        inner.act(rewritten.action, {
+          ...context,
+          deskId: scopedDeskId,
+          signal,
+        }),
+      );
       if (
         options.wrapperSignal?.aborted ||
         options.isWrapperCurrent?.() === false

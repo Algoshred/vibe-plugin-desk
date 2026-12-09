@@ -1533,6 +1533,23 @@ export class DeskRunner {
         const fillTimerSignal = AbortSignal.timeout(remainingBeforeInspect);
         const fillSignal = AbortSignal.any([combinedSignal, fillTimerSignal]);
 
+        // Pin the exact active backend and wrapper generation BEFORE inspecting
+        // the live desktop window so a same-name provider reload between window
+        // verification and secret typing can never receive plaintext (H5).
+        const pinnedBeforeInspect = this.options.manager.backendPinOf(
+          job.provider,
+        );
+        if (!pinnedBeforeInspect) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_OFFLINE",
+              message: `desk provider '${job.provider}' is not available`,
+            },
+          };
+        }
+
         const live = await this.inspectLiveDesktopWindow(
           job,
           context,
@@ -1546,6 +1563,27 @@ export class DeskRunner {
         if (context.fenced()) {
           this.pause(job, "takeover");
           return cutOff();
+        }
+        const pinnedAfterInspect = this.options.manager.backendPinOf(
+          job.provider,
+        );
+        if (
+          !pinnedAfterInspect ||
+          pinnedAfterInspect.activeBackend !==
+            pinnedBeforeInspect.activeBackend ||
+          pinnedAfterInspect.rawBackend !== pinnedBeforeInspect.rawBackend ||
+          pinnedAfterInspect.wrapperGeneration !==
+            pinnedBeforeInspect.wrapperGeneration
+        ) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_OFFLINE",
+              message:
+                "the desk provider changed while verifying the desktop window; refusing secret typing",
+            },
+          };
         }
 
         const os = desktopOsOf(kind);
@@ -1636,6 +1674,9 @@ export class DeskRunner {
             },
             narrowApps: [...narrowAppCandidates],
             expectedWindow: mergedBinding.value,
+            pinnedBackend: pinnedBeforeInspect.activeBackend,
+            pinnedWrapperGeneration: pinnedBeforeInspect.wrapperGeneration,
+            requireAtomicExpectedWindow: enforcesExpectedWindow,
             scrubText: (text) => job.scrubber.scrubText(text),
           },
         );
