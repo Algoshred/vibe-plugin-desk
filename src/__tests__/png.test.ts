@@ -9,6 +9,7 @@ import {
   cropRaster,
   decodePng,
   encodePng,
+  estimateDecodedBytes,
   PngError,
   type Raster,
   SCREEN_PNG_LIMITS,
@@ -71,6 +72,125 @@ describe("PNG round trip", () => {
     expect(decoded.width).toBe(37);
     expect(decoded.height).toBe(23);
     expect(Buffer.from(decoded.rgb).equals(Buffer.from(image.rgb))).toBe(true);
+    const fastDecoded = decodePng(
+      encodePng(image, { level: 1 }),
+      SCREEN_PNG_LIMITS,
+    );
+    expect(Buffer.from(fastDecoded.rgb).equals(Buffer.from(image.rgb))).toBe(
+      true,
+    );
+  });
+
+  it("enforces maxBytes and maxDecodedBytes budgets before allocating", () => {
+    const png = encodePng(gradient(16, 16));
+    expect(() =>
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxBytes: png.byteLength - 1 }),
+    ).toThrow("too large");
+    const budget = estimateDecodedBytes(16, 16, 2, 8);
+    expect(budget).toBeGreaterThan(16 * 16 * 3);
+    expect(() =>
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxDecodedBytes: budget - 1 }),
+    ).toThrow("memory budget");
+    expect(
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxDecodedBytes: budget }).width,
+    ).toBe(16);
+  });
+
+  it("enforces strict PNG structure, CRCs, chunk caps, and bounded encode output", () => {
+    const valid = encodePng(gradient(8, 8));
+    expect(
+      decodePng(valid, { ...SCREEN_PNG_LIMITS, strict: true, maxChunks: 10 })
+        .width,
+    ).toBe(8);
+    expect(() =>
+      decodePng(valid, { ...SCREEN_PNG_LIMITS, maxChunks: 2 }),
+    ).toThrow("too many chunks");
+
+    // Corrupt a CRC byte in the IHDR chunk -> rejected under strict mode.
+    const badCrc = valid.slice();
+    badCrc[32] = (badCrc[32]! ^ 0xff) & 0xff;
+    expect(() =>
+      decodePng(badCrc, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("checksum");
+
+    // Trailing data after IEND -> rejected under strict mode.
+    const trailing = new Uint8Array(
+      Buffer.concat([valid, Buffer.from("JUNK")]),
+    );
+    expect(() =>
+      decodePng(trailing, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("trailing data");
+
+    // Missing IEND terminator -> rejected under strict mode.
+    const truncated = valid.subarray(0, valid.length - 12);
+    expect(() =>
+      decodePng(truncated, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("IEND");
+
+    // Bounded encode output refuses when compressed output exceeds maxOutputLength.
+    expect(() =>
+      encodePng(gradient(32, 32), { level: 1, maxOutputLength: 8 }),
+    ).toThrow("size budget");
+
+    // Non-zero IHDR compression/filter method and unknown critical chunks are
+    // refused under strict mode.
+    const badMethod = valid.slice();
+    badMethod[26] = 1; // compression method byte inside IHDR
+    expect(() =>
+      decodePng(badMethod, { ...SCREEN_PNG_LIMITS, strict: false }),
+    ).not.toThrow();
+    // Recompute valid IHDR CRC so we specifically hit the compression-method check.
+    const ihdrBad = new Uint8Array(13);
+    const ihdrView = new DataView(ihdrBad.buffer);
+    ihdrView.setUint32(0, 1);
+    ihdrView.setUint32(4, 1);
+    ihdrBad.set([8, 2, 1, 0, 0], 8);
+    const crcTable = Array.from({ length: 256 }, (_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k += 1)
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      return c >>> 0;
+    });
+    const crcOf = (bytes: Uint8Array) => {
+      let c = 0xffffffff;
+      for (const b of bytes) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const mk = (type: string, data: Uint8Array) => {
+      const out = new Uint8Array(12 + data.length);
+      const v = new DataView(out.buffer);
+      v.setUint32(0, data.length);
+      out.set(new TextEncoder().encode(type), 4);
+      out.set(data, 8);
+      v.setUint32(8 + data.length, crcOf(out.subarray(4, 8 + data.length)));
+      return out;
+    };
+    const withBadMethod = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mk("IHDR", ihdrBad),
+        mk("IDAT", new Uint8Array(deflateSync(Uint8Array.from([0, 1, 2, 3])))),
+        mk("IEND", new Uint8Array()),
+      ]),
+    );
+    expect(() =>
+      decodePng(withBadMethod, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("compression or filter");
+
+    const ihdrOk = ihdrBad.slice();
+    ihdrOk[10] = 0;
+    const withUnknownCritical = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mk("IHDR", ihdrOk),
+        mk("CRIT", Uint8Array.from([1, 2, 3])),
+        mk("IDAT", new Uint8Array(deflateSync(Uint8Array.from([0, 1, 2, 3])))),
+        mk("IEND", new Uint8Array()),
+      ]),
+    );
+    expect(() =>
+      decodePng(withUnknownCritical, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("unknown critical");
   });
 
   it("decodes greyscale as RGB", () => {
