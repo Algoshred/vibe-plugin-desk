@@ -79,6 +79,7 @@ import type {
   DeskAction,
   DeskActRequest,
   DeskActResult,
+  DeskBackend,
   DeskErrorCode,
   DeskRunContext,
   DeskRunStep,
@@ -1526,6 +1527,35 @@ export class DeskSafety {
   }
 
   /**
+   * Synchronous check for whether a watch begun under `revision` may still
+   * proceed right now (kill switch, remote control master switch, consent
+   * revision, busy). Does not re-read async host config; pair with
+   * {@link watchEnded} for full async refresh checks.
+   */
+  watchEndedSync(
+    requester: DeskRequester,
+    revision: string,
+  ): "kill_switch" | "remote_control_off" | "consent_revoked" | "busy" | null {
+    const manager = this.options.manager;
+    try {
+      if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
+        return "kill_switch";
+      }
+      if (!manager.remoteControlCached) {
+        return "remote_control_off";
+      }
+      const verdict = this.permitOf(requester);
+      if (!verdict.ok || verdict.permit.revision !== revision) {
+        return "consent_revoked";
+      }
+      if (this.busyRefusal(requester, undefined)) return "busy";
+      return null;
+    } catch {
+      return "kill_switch";
+    }
+  }
+
+  /**
    * Why a watch begun under `revision` must end now, or null while it may go
    * on: the kill switch, remote control turned off, the approval withdrawn or
    * replaced, or another holder in control of the machine.
@@ -1536,16 +1566,11 @@ export class DeskSafety {
   ): Promise<
     "kill_switch" | "remote_control_off" | "consent_revoked" | "busy" | null
   > {
-    const manager = this.options.manager;
-    if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
-      return "kill_switch";
+    const syncReason = this.watchEndedSync(requester, revision);
+    if (syncReason) return syncReason;
+    if (!(await this.options.manager.remoteControlOn())) {
+      return "remote_control_off";
     }
-    const verdict = this.permitOf(requester);
-    if (!verdict.ok || verdict.permit.revision !== revision) {
-      return "consent_revoked";
-    }
-    if (this.busyRefusal(requester, undefined)) return "busy";
-    if (!(await manager.remoteControlOn())) return "remote_control_off";
     return null;
   }
 
@@ -1755,6 +1780,12 @@ export class DeskSafety {
       narrowApps?: readonly string[];
       /** Desktop window binding forwarded to providers that enforce it at input time. */
       expectedWindow?: DesktopWindowBinding;
+      /** Exact backend instance pinned before window verification (H5). */
+      pinnedBackend?: DeskBackend;
+      /** Exact wrapper generation pinned before window verification (H5). */
+      pinnedWrapperGeneration?: number;
+      /** True when the verified backend must enforce atomic expectedWindow on type (H5). */
+      requireAtomicExpectedWindow?: boolean;
       /** Scrubber applied to any provider refusal text before logging. */
       scrubText?: (text: string) => string;
     },
@@ -1806,6 +1837,17 @@ export class DeskSafety {
           ...(appScope ? { appScope } : {}),
           ...(extra?.expectedWindow
             ? { expectedWindow: extra.expectedWindow }
+            : {}),
+          ...(extra?.pinnedBackend
+            ? { pinnedBackend: extra.pinnedBackend }
+            : {}),
+          ...(extra?.pinnedWrapperGeneration !== undefined
+            ? { pinnedWrapperGeneration: extra.pinnedWrapperGeneration }
+            : {}),
+          ...(extra?.requireAtomicExpectedWindow !== undefined
+            ? {
+                requireAtomicExpectedWindow: extra.requireAtomicExpectedWindow,
+              }
             : {}),
           admit: () => options.admit() ?? extra?.extraAdmit?.() ?? null,
           track,

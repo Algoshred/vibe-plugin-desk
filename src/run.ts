@@ -488,6 +488,10 @@ export class DeskRunner {
     if (canRedeemSecrets && providerSupportsSecretFill) {
       actions.push("secret_fill");
     }
+    const nativeRecordInput = ownBool(desk, "nativeRecordInput");
+    const nativePickPoint = ownBool(desk, "nativePickPoint");
+    const recordingIndicator = ownBool(desk, "recordingIndicator");
+    const enforcesExpectedWindow = ownBool(desk, "enforcesExpectedWindow");
     return {
       deskContractVersion: 3,
       actions,
@@ -499,6 +503,12 @@ export class DeskRunner {
       stream: rawActions.includes("screenshot"),
       allowShell: shell && this.options.manager.shellSetting,
       sessions: true,
+      ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
+      ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
+      ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
+      ...(enforcesExpectedWindow !== undefined
+        ? { enforcesExpectedWindow }
+        : {}),
     };
   }
 
@@ -1523,6 +1533,23 @@ export class DeskRunner {
         const fillTimerSignal = AbortSignal.timeout(remainingBeforeInspect);
         const fillSignal = AbortSignal.any([combinedSignal, fillTimerSignal]);
 
+        // Pin the exact active backend and wrapper generation BEFORE inspecting
+        // the live desktop window so a same-name provider reload between window
+        // verification and secret typing can never receive plaintext (H5).
+        const pinnedBeforeInspect = this.options.manager.backendPinOf(
+          job.provider,
+        );
+        if (!pinnedBeforeInspect) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_OFFLINE",
+              message: `desk provider '${job.provider}' is not available`,
+            },
+          };
+        }
+
         const live = await this.inspectLiveDesktopWindow(
           job,
           context,
@@ -1536,6 +1563,27 @@ export class DeskRunner {
         if (context.fenced()) {
           this.pause(job, "takeover");
           return cutOff();
+        }
+        const pinnedAfterInspect = this.options.manager.backendPinOf(
+          job.provider,
+        );
+        if (
+          !pinnedAfterInspect ||
+          pinnedAfterInspect.activeBackend !==
+            pinnedBeforeInspect.activeBackend ||
+          pinnedAfterInspect.rawBackend !== pinnedBeforeInspect.rawBackend ||
+          pinnedAfterInspect.wrapperGeneration !==
+            pinnedBeforeInspect.wrapperGeneration
+        ) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_OFFLINE",
+              message:
+                "the desk provider changed while verifying the desktop window; refusing secret typing",
+            },
+          };
         }
 
         const os = desktopOsOf(kind);
@@ -1573,10 +1621,33 @@ export class DeskRunner {
           );
         }
 
+        const providerCaps = this.options.manager.capabilitiesOf(job.provider);
+        // Once a job is admitted on an atomic `enforcesExpectedWindow` desk,
+        // never silently downgrade to an unbound `type` if the provider
+        // reloads or fails its capability check (H6).
+        const jobRequiresAtomic =
+          ownBool(job.capabilities, "enforcesExpectedWindow") === true;
+        const liveEnforcesAtomic =
+          ownBool(providerCaps, "enforcesExpectedWindow") === true;
+        if (jobRequiresAtomic && !liveEnforcesAtomic) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "UNSUPPORTED_ON_DESK",
+              message:
+                "the desk provider changed and no longer enforces expectedWindow on type",
+            },
+          };
+        }
+        const enforcesExpectedWindow = jobRequiresAtomic || liveEnforcesAtomic;
         const typeAction: DeskAction = {
           type: "type",
           target: action.target,
           text: secretDecoder.decode(redeemed.bytes),
+          ...(enforcesExpectedWindow
+            ? { expectedWindow: mergedBinding.value }
+            : {}),
         };
         let expiredAtDispatch = false;
         const typeResult = await this.options.safety.runInJob(
@@ -1603,6 +1674,9 @@ export class DeskRunner {
             },
             narrowApps: [...narrowAppCandidates],
             expectedWindow: mergedBinding.value,
+            pinnedBackend: pinnedBeforeInspect.activeBackend,
+            pinnedWrapperGeneration: pinnedBeforeInspect.wrapperGeneration,
+            requireAtomicExpectedWindow: enforcesExpectedWindow,
             scrubText: (text) => job.scrubber.scrubText(text),
           },
         );
@@ -2125,4 +2199,18 @@ export class DeskRunner {
       this.ended.delete(oldest);
     }
   }
+}
+
+/** Read an own boolean data property fail-closed (never inherited or getter). */
+function ownBool(
+  obj: object | null | undefined,
+  key: string,
+): boolean | undefined {
+  if (!obj) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined &&
+    "value" in desc &&
+    typeof desc.value === "boolean"
+    ? desc.value
+    : undefined;
 }

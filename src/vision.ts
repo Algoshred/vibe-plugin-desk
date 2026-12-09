@@ -43,7 +43,9 @@ import type {
   DeskBackend,
   DeskBackendResult,
   DeskMatch,
+  DeskProviderCapabilities,
   DeskSession,
+  DeskWindowBinding,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -228,6 +230,128 @@ function readAppScope(context: object): ValidatedAppScope | undefined | null {
     if (trimmed) names.push(trimmed);
   }
   return { apps: names };
+}
+
+function pickOwnBool(
+  obj: object | undefined,
+  key: string,
+): boolean | undefined {
+  if (!obj) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined &&
+    "value" in desc &&
+    typeof desc.value === "boolean"
+    ? desc.value
+    : undefined;
+}
+
+function pickOwnStringArray<T extends string>(
+  obj: object | undefined,
+  key: string,
+): T[] {
+  if (!obj) return [];
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc || !("value" in desc) || !Array.isArray(desc.value)) return [];
+  const arr = desc.value as unknown[];
+  const lenDesc = Object.getOwnPropertyDescriptor(arr, "length");
+  if (
+    !lenDesc ||
+    !("value" in lenDesc) ||
+    typeof lenDesc.value !== "number" ||
+    !Number.isInteger(lenDesc.value) ||
+    lenDesc.value <= 0
+  ) {
+    return [];
+  }
+  const len = Math.min(lenDesc.value, 256);
+  const out: T[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const elDesc = Object.getOwnPropertyDescriptor(arr, i);
+    if (elDesc && "value" in elDesc && typeof elDesc.value === "string") {
+      out.push(elDesc.value as T);
+    }
+  }
+  return out;
+}
+
+/**
+ * Project a provider's capabilities object through own-data-property reads
+ * (never invoking enumerable getters) so every surface (`/providers`, v3
+ * health, `DeskRunner`, `DeskRecorder`, `wrapWithVision`) sees the exact same
+ * sanitized descriptor (L1).
+ */
+export function projectProviderCapabilities(
+  rawCaps: DeskProviderCapabilities | undefined,
+): DeskProviderCapabilities {
+  return mergeAdditiveCapabilities(undefined, rawCaps);
+}
+
+function cloneWindowBinding(
+  binding: DeskWindowBinding,
+): Readonly<DeskWindowBinding> {
+  return Object.freeze({
+    app: binding.app,
+    processName: binding.processName,
+    ...(binding.windowTitle !== undefined
+      ? { windowTitle: binding.windowTitle }
+      : {}),
+  });
+}
+
+function sameWindowBinding(
+  a: DeskWindowBinding | undefined,
+  b: DeskWindowBinding | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.app === b.app &&
+    a.processName === b.processName &&
+    a.windowTitle === b.windowTitle
+  );
+}
+
+/**
+ * Project validated capability fields without spreading arbitrary objects
+ * (avoids invoking enumerable getters). Native hook flags always come from the
+ * underlying raw backend that implements those hooks; `enforcesExpectedWindow`
+ * is advertised only when the raw backend enforces it and the wrapper did not
+ * explicitly disable it.
+ */
+function mergeAdditiveCapabilities(
+  innerCaps: DeskProviderCapabilities | undefined,
+  rawCaps: DeskProviderCapabilities | undefined,
+): DeskProviderCapabilities {
+  const base = innerCaps ?? rawCaps;
+  const actions = pickOwnStringArray<DeskBackend["actions"][number]>(
+    base,
+    "actions",
+  );
+  const targetKinds = pickOwnStringArray<
+    DeskProviderCapabilities["targetKinds"][number]
+  >(base, "targetKinds");
+  const selectorPlatforms = pickOwnStringArray<
+    DeskProviderCapabilities["selectorPlatforms"][number]
+  >(base, "selectorPlatforms");
+  const nativeRecordInput = pickOwnBool(rawCaps, "nativeRecordInput");
+  const nativePickPoint = pickOwnBool(rawCaps, "nativePickPoint");
+  const recordingIndicator = pickOwnBool(rawCaps, "recordingIndicator");
+  const rawEnforces = pickOwnBool(rawCaps, "enforcesExpectedWindow");
+  const innerEnforces = pickOwnBool(innerCaps, "enforcesExpectedWindow");
+  const enforcesExpectedWindow =
+    rawEnforces === true && innerEnforces !== false
+      ? true
+      : rawEnforces === false || innerEnforces === false
+        ? false
+        : undefined;
+  return {
+    actions,
+    targetKinds,
+    selectorPlatforms,
+    ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
+    ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
+    ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
+    ...(enforcesExpectedWindow !== undefined ? { enforcesExpectedWindow } : {}),
+  };
 }
 
 function backendEnforcesAppScope(backend: DeskBackend): boolean {
@@ -490,6 +614,41 @@ export function wrapWithVision(
 ): DeskBackend {
   const extras = rawBackend as DeskBackend & ProviderExtras;
   const eligible = supportsVisionCaptureCheck(rawBackend);
+  const activeAtomicWindows = new Map<
+    string,
+    Array<Readonly<DeskWindowBinding>>
+  >();
+  const withTrackedAtomicWindow = async <T>(
+    deskKey: string,
+    action: DeskAction,
+    run: (safeAction: DeskAction) => Promise<T>,
+  ): Promise<T> => {
+    if (action.type !== "type" || action.expectedWindow === undefined) {
+      return run(action);
+    }
+    const expectedBinding = action.expectedWindow;
+    // Freeze a private immutable snapshot so an in-place mutation of
+    // `action.expectedWindow` inside `desk-vision` can never alter what the
+    // adapter validates against or forwards to `rawBackend.act` (HIGH-3).
+    const snapshot = cloneWindowBinding(expectedBinding);
+    const isolatedAction: DeskAction = {
+      ...action,
+      expectedWindow: { ...snapshot },
+    };
+    const stack = activeAtomicWindows.get(deskKey) ?? [];
+    stack.push(snapshot);
+    activeAtomicWindows.set(deskKey, stack);
+    try {
+      return await run(isolatedAction);
+    } finally {
+      const current = activeAtomicWindows.get(deskKey);
+      if (current) {
+        const idx = current.lastIndexOf(snapshot);
+        if (idx >= 0) current.splice(idx, 1);
+        if (current.length === 0) activeAtomicWindows.delete(deskKey);
+      }
+    }
+  };
   const generation = ++nextWrapperGeneration;
   const genPrefix = `${VISION_REF_PREFIX}g${generation}:`;
 
@@ -514,7 +673,10 @@ export function wrapWithVision(
       return backendEnforcesAppScope(rawBackend);
     },
     ...(typeof rawBackend.capabilities === "function"
-      ? { capabilities: () => rawBackend.capabilities!() }
+      ? {
+          capabilities: () =>
+            mergeAdditiveCapabilities(undefined, rawBackend.capabilities!()),
+        }
       : {}),
     ...(typeof extras.sessions === "function"
       ? { sessions: (signal?: AbortSignal) => extras.sessions!(signal) }
@@ -573,11 +735,65 @@ export function wrapWithVision(
       }
 
       // Every non-screenshot action and every direct (top-level) screenshot
-      // passes straight through untouched with the real deskId.
+      // passes straight through untouched with the real deskId. For atomic
+      // `expectedWindow`-bound `type` actions, re-verify atomic enforcement
+      // synchronously right before `rawBackend.act` after the admission await (Finding #3).
       if (
         action.type !== "screenshot" ||
         options.topLevelScreenshots?.has(action)
       ) {
+        const requiredBindings = activeAtomicWindows.get(context.deskId);
+        const requiredBinding =
+          requiredBindings && requiredBindings.length > 0
+            ? requiredBindings[requiredBindings.length - 1]
+            : undefined;
+        if (
+          action.type === "type" &&
+          (requiredBinding !== undefined || action.expectedWindow !== undefined)
+        ) {
+          if (
+            requiredBinding !== undefined &&
+            !sameWindowBinding(action.expectedWindow, requiredBinding)
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_ON_DESK",
+                message:
+                  "the vision wrapper dropped or altered expectedWindow on type",
+              },
+            };
+          }
+          let liveRawCaps: DeskProviderCapabilities | undefined;
+          try {
+            liveRawCaps = rawBackend.capabilities?.();
+          } catch {
+            liveRawCaps = undefined;
+          }
+          if (pickOwnBool(liveRawCaps, "enforcesExpectedWindow") !== true) {
+            return {
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_ON_DESK",
+                message:
+                  "the desk provider changed and cannot enforce expectedWindow on type",
+              },
+            };
+          }
+          if (requiredBinding !== undefined) {
+            // Forward fresh copies of the verified immutable snapshot on BOTH
+            // action and context so rawBackend never observes a mutated object (HIGH-3).
+            const verifiedAction: DeskAction = {
+              ...action,
+              expectedWindow: { ...requiredBinding },
+            };
+            const verifiedContext = {
+              ...rawContext,
+              expectedWindow: { ...requiredBinding },
+            };
+            return rawBackend.act(verifiedAction, verifiedContext);
+          }
+        }
         return rawBackend.act(action, rawContext);
       }
 
@@ -716,7 +932,33 @@ export function wrapWithVision(
   };
 
   if (!eligible) {
-    return vision.wrap(adapter);
+    const wrapped = vision.wrap(adapter);
+    const forwarded: DeskBackend & { readonly enforcesAppScope: boolean } = {
+      get kind() {
+        return wrapped.kind;
+      },
+      get actions() {
+        return wrapped.actions;
+      },
+      get enforcesAppScope() {
+        return backendEnforcesAppScope(wrapped);
+      },
+      ...(typeof wrapped.capabilities === "function" ||
+      typeof rawBackend.capabilities === "function"
+        ? {
+            capabilities: () =>
+              mergeAdditiveCapabilities(
+                wrapped.capabilities?.(),
+                rawBackend.capabilities?.(),
+              ),
+          }
+        : {}),
+      act: (action, context) =>
+        withTrackedAtomicWindow(context.deskId, action, (safeAction) =>
+          wrapped.act(safeAction, context),
+        ),
+    };
+    return forwarded;
   }
 
   const captureCheck: VisionCaptureCheck = async (png, { deskId, signal }) => {
@@ -800,8 +1042,15 @@ export function wrapWithVision(
     get enforcesAppScope() {
       return backendEnforcesAppScope(inner);
     },
-    ...(typeof inner.capabilities === "function"
-      ? { capabilities: () => inner.capabilities!() }
+    ...(typeof inner.capabilities === "function" ||
+    typeof rawBackend.capabilities === "function"
+      ? {
+          capabilities: () =>
+            mergeAdditiveCapabilities(
+              inner.capabilities?.(),
+              rawBackend.capabilities?.(),
+            ),
+        }
       : {}),
     async act(action, context): Promise<DeskBackendResult> {
       if (
@@ -845,11 +1094,16 @@ export function wrapWithVision(
       const signal = options.wrapperSignal
         ? AbortSignal.any([context.signal, options.wrapperSignal])
         : context.signal;
-      const result = await inner.act(rewritten.action, {
-        ...context,
-        deskId: scopedDeskId,
-        signal,
-      });
+      const result = await withTrackedAtomicWindow(
+        scopedDeskId,
+        rewritten.action,
+        (safeAction) =>
+          inner.act(safeAction, {
+            ...context,
+            deskId: scopedDeskId,
+            signal,
+          }),
+      );
       if (
         options.wrapperSignal?.aborted ||
         options.isWrapperCurrent?.() === false

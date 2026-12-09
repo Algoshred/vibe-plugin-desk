@@ -30,7 +30,7 @@
     "audit": "bun audit --audit-level=high"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.1205.1"
+    "@vibecontrols/plugin-sdk": "2026.1209.1"
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1203.2",

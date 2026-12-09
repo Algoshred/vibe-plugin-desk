@@ -11,6 +11,9 @@ import type {
   DeskBackend,
   DeskBackendResult,
   DeskMatch,
+  DeskPickPointOptions,
+  DeskPickPointResult,
+  DeskRecordingState,
 } from "@vibecontrols/plugin-sdk/desk";
 import { createMemoryDeskBackend } from "@vibecontrols/plugin-sdk/desk/testing";
 
@@ -74,7 +77,10 @@ interface SetupOptions {
   limits?: Partial<RecorderLimits>;
   bridge?: "none" | "closed";
   front?: DeskAppInfo | null;
-  pickPoint?: (signal: AbortSignal) => Promise<DeskPoint | null>;
+  pickPoint?: (
+    options: DeskPickPointOptions,
+  ) => Promise<DeskPickPointResult | null>;
+  showRecording?: (state: DeskRecordingState | null) => void;
   enforcesAppScope?: boolean;
   /** Override one action's answer. */
   answer?: (action: DeskAction) => DeskBackendResult | undefined;
@@ -114,6 +120,7 @@ async function setup(options: SetupOptions = {}) {
         }
       : {}),
     ...(options.pickPoint ? { pickPoint: options.pickPoint } : {}),
+    showRecording: options.showRecording ?? (() => undefined),
   };
   const desk: DeskBackend = {
     kind: memory.kind,
@@ -746,10 +753,13 @@ describe("recording the person at the machine", () => {
     expect(json).not.toContain("cropPngBase64");
     const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
     expect(texts[0]).toMatchObject({ masked: true });
+    // Native `onRecordInput` `key` events carry no `fieldSecret` metadata and
+    // therefore mask fail-closed even after clicking a named Edit field (DR10).
     expect(texts[1]).toMatchObject({
-      text: "A ",
+      masked: true,
       target: { name: "Text editor" },
     });
+    expect("text" in texts[1]!).toBe(false);
     expect(t.hasLocal()).toBe(false);
   });
 });
@@ -897,7 +907,7 @@ describe("picking an element", () => {
   });
 
   it("uses the provider's own picker when it has one", async () => {
-    const t = await setup({ pickPoint: async () => ({ x: 100.4, y: 99.6 }) });
+    const t = await setup({ pickPoint: async () => ({ x: 100, y: 100 }) });
     expect(await t.pick()).toMatchObject({ ok: true, point: EDITOR });
     const nobody = await setup({ pickPoint: async () => null });
     expect(await nobody.pick()).toMatchObject({
@@ -907,7 +917,14 @@ describe("picking an element", () => {
     const broken = await setup({
       pickPoint: async () => ({ x: Number.NaN, y: 1 }),
     });
-    expect(await broken.pick()).toMatchObject({
+    expect(await broken.pick({ timeoutMs: 1_000 })).toMatchObject({
+      ok: false,
+      error: { code: "TIMEOUT" },
+    });
+    const fractional = await setup({
+      pickPoint: async () => ({ x: 100.4, y: 99.6 }),
+    });
+    expect(await fractional.pick({ timeoutMs: 1_000 })).toMatchObject({
       ok: false,
       error: { code: "TIMEOUT" },
     });

@@ -34,11 +34,32 @@ import type {
 /** Roles and classes of password fields on the desktop platforms. */
 const SECRET_ROLE = /password|secure\s*text/i;
 
+/** Roles that represent editable text-entry controls (non-secret). */
+const TEXT_ENTRY_ROLE =
+  /^(?:ax)?(?:edit|text(?:\s*field|\s*area|\s*box)?|entry|document|combo\s*box|search\s*(?:box|field)|spin\s*button|input)$/i;
+
 /** At most this many masked values are remembered per recording. */
 const MAX_REMEMBERED = 256;
 
 /** Masked values shorter than this are not searched for in later text. */
 const MIN_REMEMBERED_LENGTH = 3;
+
+function ownString(obj: object, key: string): string | undefined {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && "value" in desc && typeof desc.value === "string"
+    ? desc.value
+    : undefined;
+}
+
+function ownFiniteNumber(obj: object, key: string): number {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined &&
+    "value" in desc &&
+    typeof desc.value === "number" &&
+    Number.isFinite(desc.value)
+    ? desc.value
+    : 0;
+}
 
 /** Whether an element is a field whose content must never be recorded. */
 export function isSecretField(match: DeskMatch | null | undefined): boolean {
@@ -47,6 +68,12 @@ export function isSecretField(match: DeskMatch | null | undefined): boolean {
     SECRET_ROLE.test(match.role) ||
     (match.className !== undefined && SECRET_ROLE.test(match.className))
   );
+}
+
+/** Whether an element is an editable non-secret text-entry control. */
+export function isTextEntryField(match: DeskMatch | null | undefined): boolean {
+  if (!match || isSecretField(match)) return false;
+  return TEXT_ENTRY_ROLE.test(match.role.trim());
 }
 
 /** What the provider says about the field text was typed into. */
@@ -153,12 +180,19 @@ export class RecordingMask {
     text: string,
     target: DeskMatch | null | undefined,
     field: TypedField = "unknown",
+    extraRemember: readonly string[] = [],
   ): MaskedText {
     const secret = field === "secret" || isSecretField(target);
     const name = target?.name?.trim() || target?.automationId?.trim() || "";
     const known =
       field === "plain" ||
-      (target !== null && target !== undefined && name.length > 0);
+      (target !== null &&
+        target !== undefined &&
+        isTextEntryField(target) &&
+        name.length > 0);
+    const rememberMasked = () => {
+      this.remember([text, ...extraRemember]);
+    };
     try {
       const result = captureRecording([
         {
@@ -178,18 +212,18 @@ export class RecordingMask {
       this.remember(result.capturedSecrets);
       const step = result.recording.steps[0];
       if (step?.action !== "type" || step.masked || step.text === undefined) {
-        if (!result.capturedSecrets.includes(text)) this.remember([text]);
+        rememberMasked();
         return { masked: true };
       }
       if (secret || !known) {
         // The engine keeps text without a secret-looking field name; the
         // desktop knows better, or cannot tell.
-        this.remember([text]);
+        rememberMasked();
         return { masked: true };
       }
       return { text: this.scrub(step.text), masked: false };
     } catch {
-      this.remember([text]);
+      rememberMasked();
       return { masked: true };
     }
   }
@@ -197,12 +231,18 @@ export class RecordingMask {
   /** A matched element as it may leave the machine: labels masked, no value. */
   match(match: DeskMatch): DeskMatch {
     const name = this.label(match.role, match.name);
+    const rawBounds = match.bounds;
     const out: DeskMatch = {
       ref: match.ref,
       role: this.scrub(match.role),
       enabled: match.enabled,
       visible: match.visible,
-      bounds: { ...match.bounds },
+      bounds: {
+        x: ownFiniteNumber(rawBounds, "x"),
+        y: ownFiniteNumber(rawBounds, "y"),
+        w: ownFiniteNumber(rawBounds, "w"),
+        h: ownFiniteNumber(rawBounds, "h"),
+      },
       ...(name !== undefined ? { name } : {}),
       ...(match.automationId !== undefined
         ? { automationId: this.scrub(match.automationId) }
@@ -212,6 +252,22 @@ export class RecordingMask {
         : {}),
     };
     if (match.selector) out.selector = this.selector(match.selector);
+    if (match.window && typeof match.window === "object") {
+      const app = ownString(match.window, "app");
+      const title = ownString(match.window, "title");
+      const processName = ownString(match.window, "processName");
+      const className = ownString(match.window, "className");
+      out.window = {
+        ...(app !== undefined ? { app: this.scrub(app) } : {}),
+        ...(title !== undefined ? { title: this.scrub(title) } : {}),
+        ...(processName !== undefined
+          ? { processName: this.scrub(processName) }
+          : {}),
+        ...(className !== undefined
+          ? { className: this.scrub(className) }
+          : {}),
+      };
+    }
     return out;
   }
 
