@@ -115,11 +115,13 @@ import {
   type DeskUserInput,
   notOnAllowList,
 } from "./manager.js";
+import type { DesktopWindowBinding } from "./secret.js";
 import {
   firstSystemShortcut,
   printableCombo,
   shortcutPlatform,
 } from "./shortcuts.js";
+import { intersectApps, normalizeApps } from "./subjects.js";
 
 export const SAFETY_LIMITS = {
   /** How often the daemon re-reads the kill switch and consent file. */
@@ -487,7 +489,7 @@ export class DeskSafety {
   // The approvals behind the live-view terms handed out (BOFF-19310).
   private readonly viewConsents = new WeakMap<
     LiveViewConsent,
-    { requester: DeskRequester; revision: string }
+    { requester: DeskRequester; revision: string; apps: string[] | null }
   >();
   // Takeover streams that outlive their session listen to the person's input.
   private readonly takeovers = new Set<TakeoverWatcher>();
@@ -552,13 +554,16 @@ export class DeskSafety {
       return null;
     }
     const consent: LiveViewConsent = { holderKind: session.holder.kind };
+    const effectiveApps =
+      verdict.permit.apps === null ? null : [...verdict.permit.apps];
     this.viewConsents.set(consent, {
       requester: session.requester,
       revision: session.revision,
+      apps: effectiveApps,
     });
     return {
       key: `session-${session.seq}`,
-      apps: verdict.permit.apps,
+      apps: effectiveApps,
       consent,
     };
   }
@@ -575,7 +580,10 @@ export class DeskSafety {
     const known = this.viewConsents.get(consent);
     if (!known) return false;
     const verdict = this.permitOf(known.requester);
-    return verdict.ok && verdict.permit.revision === known.revision;
+    if (!verdict.ok || verdict.permit.revision !== known.revision) {
+      return false;
+    }
+    return JSON.stringify(verdict.permit.apps) === JSON.stringify(known.apps);
   }
 
   /**
@@ -1032,6 +1040,22 @@ export class DeskSafety {
     // new session, with the name and permissions the person approved now.
     if (this.session && this.session.revision !== approved.revision) {
       this.endSession("consent_revoked");
+    }
+    // If the effective app intersection changed (e.g. a later request narrowed
+    // `subject.apps` under the same approval revision), end the old session so
+    // any live view opened under the broader scope is invalidated (BOFF-19880).
+    if (this.session) {
+      const prevPermit = this.permitOf(this.session.requester);
+      const nextPermit = this.permitOf(requester);
+      const prevApps = prevPermit.ok
+        ? JSON.stringify(prevPermit.permit.apps)
+        : null;
+      const nextApps = nextPermit.ok
+        ? JSON.stringify(nextPermit.permit.apps)
+        : null;
+      if (prevApps !== nextApps) {
+        this.endSession("consent_revoked");
+      }
     }
     if (this.session) {
       this.session.lastActionAt = this.now();
@@ -1724,6 +1748,16 @@ export class DeskSafety {
     step: DeskRunStep,
     signal: AbortSignal,
     track: (ended: Promise<void>) => void,
+    extra?: {
+      /** Checked synchronously right before backend dispatch (e.g. secret expiry). */
+      extraAdmit?: () => string | null;
+      /** Narrow the provider `appScope` to these apps (never widens). */
+      narrowApps?: readonly string[];
+      /** Desktop window binding forwarded to providers that enforce it at input time. */
+      expectedWindow?: DesktopWindowBinding;
+      /** Scrubber applied to any provider refusal text before logging. */
+      scrubText?: (text: string) => string;
+    },
   ): Promise<DeskRemoteResult> {
     const request = {
       deskId: job.request.deskId,
@@ -1735,11 +1769,32 @@ export class DeskSafety {
       provider,
       request,
       signal,
-      (name, options) =>
-        this.options.manager.actInRun(name, job, action, step, {
+      (name, options) => {
+        let appScope = options.appScope;
+        if (
+          extra?.narrowApps &&
+          extra.narrowApps.length > 0 &&
+          this.options.manager.enforcesAppScope(name)
+        ) {
+          const narrow = normalizeApps(extra.narrowApps);
+          if (appScope) {
+            const intersected = intersectApps(appScope.apps, narrow);
+            appScope = { apps: intersected };
+          } else {
+            appScope = { apps: narrow };
+          }
+        }
+        return this.options.manager.actInRun(name, job, action, step, {
           ...options,
+          ...(appScope ? { appScope } : {}),
+          ...(extra?.expectedWindow
+            ? { expectedWindow: extra.expectedWindow }
+            : {}),
+          admit: () => options.admit() ?? extra?.extraAdmit?.() ?? null,
           track,
-        }),
+        });
+      },
+      extra?.scrubText,
     );
     if (action.type !== "list_windows" || !result.windows) return result;
     // A window title of an app outside the list stays on this machine.
@@ -1834,6 +1889,7 @@ export class DeskSafety {
         admit: () => string | null;
       },
     ) => Promise<DeskActResult>,
+    scrubText?: (text: string) => string,
   ): Promise<DeskRemoteResult> {
     const holder = holderOf(requester);
     const token = BigInt(request.fencingToken);
@@ -1921,9 +1977,15 @@ export class DeskSafety {
       // The provider refused: the input would have reached an app outside
       // the list. Logged like the meta's own refusals. Other LOCAL_CONSENT_OFF
       // answers (the guard's remote-control switch) are not app refusals.
-      const app = refused[1]!.slice(0, MAX_AUDIT_APP);
+      const cleanMessage = scrubText
+        ? scrubText(result.error.message)
+        : result.error.message;
+      const app = (scrubText ? scrubText(refused[1]!) : refused[1]!).slice(
+        0,
+        MAX_AUDIT_APP,
+      );
       this.options.logger?.warn(
-        `desk action refused for ${labelOf(requester)}: ${result.error.message}`,
+        `desk action refused for ${labelOf(requester)}: ${cleanMessage}`,
       );
       this.host?.audit?.emit("desk.app.refused", {
         ...holder.audit,

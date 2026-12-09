@@ -42,6 +42,7 @@ import {
 } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
+import type { DesktopWindowBinding } from "./secret.js";
 import {
   DESK_VISION_PLUGIN_NAME,
   DESK_VISION_PROVIDER_TYPE,
@@ -262,6 +263,8 @@ export interface DeskAppScope {
 /** What a scope-aware provider receives in `act`'s context. */
 export interface DeskAppScopedContext {
   appScope?: DeskAppScope;
+  /** Desktop window binding enforced at input time for secret typing (P2-17c). */
+  expectedWindow?: DesktopWindowBinding;
 }
 
 /**
@@ -472,6 +475,15 @@ export class DeskManager {
   private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
   // The own-machine app scope of a call (BOFF-18156), keyed the same way.
   private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
+  // Optional desktop window binding attached to secret-typing calls (P2-17c).
+  private readonly expectedWindows = new WeakMap<
+    DeskAction,
+    DesktopWindowBinding
+  >();
+  // Shared capture suppression state (P2-17c / DR4): prevents both job
+  // screenshots and live-view frames from capturing during secret steps.
+  private readonly captureSuppressionCounts = new Map<string, number>();
+  private readonly captureEpochs = new Map<string, number>();
   // A last check right before the provider runs a call (the safety layer's
   // "is this Steward's approval still the one that allowed it").
   private readonly admissions = new WeakMap<DeskAction, () => string | null>();
@@ -703,6 +715,40 @@ export class DeskManager {
     for (const guard of this.guards.values()) guard.killRuns();
   }
 
+  /** Mark screenshots & live-view frames suppressed on `(pluginName, deskId)` (DR4). */
+  suppressCapture(pluginName: string, deskId: string): void {
+    const key = `${pluginName}\0${deskId}`;
+    this.captureSuppressionCounts.set(
+      key,
+      (this.captureSuppressionCounts.get(key) ?? 0) + 1,
+    );
+    this.captureEpochs.set(key, (this.captureEpochs.get(key) ?? 0) + 1);
+  }
+
+  /** Release one capture suppression hold on `(pluginName, deskId)`. */
+  releaseCaptureSuppression(pluginName: string, deskId: string): void {
+    const key = `${pluginName}\0${deskId}`;
+    const current = this.captureSuppressionCounts.get(key) ?? 0;
+    if (current <= 1) {
+      this.captureSuppressionCounts.delete(key);
+    } else {
+      this.captureSuppressionCounts.set(key, current - 1);
+    }
+    this.captureEpochs.set(key, (this.captureEpochs.get(key) ?? 0) + 1);
+  }
+
+  /** True while screenshots & live-view frames are suppressed (e.g. secret step). */
+  isCaptureSuppressed(pluginName: string, deskId: string): boolean {
+    const key = `${pluginName}\0${deskId}`;
+    return (this.captureSuppressionCounts.get(key) ?? 0) > 0;
+  }
+
+  /** Monotonic epoch that increments whenever capture suppression toggles. */
+  captureEpochOf(pluginName: string, deskId: string): number {
+    const key = `${pluginName}\0${deskId}`;
+    return this.captureEpochs.get(key) ?? 0;
+  }
+
   /** The script runner, which hears of every raised fence. */
   observeRuns(observer: DeskRunObserver): void {
     this.observer = observer;
@@ -780,6 +826,7 @@ export class DeskManager {
     options: {
       signal: AbortSignal;
       appScope?: DeskAppScope;
+      expectedWindow?: DesktopWindowBinding;
       admit?: () => string | null;
       track: (ended: Promise<void>) => void;
     },
@@ -795,6 +842,9 @@ export class DeskManager {
     this.callLeaseGenerations.set(call, leaseGen);
     this.callWrapperGenerations.set(call, wrapperGen);
     if (options.appScope) this.appScopes.set(call, options.appScope);
+    if (options.expectedWindow) {
+      this.expectedWindows.set(call, options.expectedWindow);
+    }
     if (options.admit) this.admissions.set(call, options.admit);
     const guarded = await run.act(call, step);
     const result =
@@ -1298,6 +1348,7 @@ export class DeskManager {
     const caller = this.callerSignals.get(action);
     const fenceSignal = this.standaloneFenceSignals.get(action);
     const appScope = this.appScopes.get(action);
+    const expectedWindow = this.expectedWindows.get(action);
     const admit = this.admissions.get(action);
     const signals = [
       context.signal,
@@ -1381,6 +1432,7 @@ export class DeskManager {
       ...context,
       signal,
       ...(appScope ? { appScope } : {}),
+      ...(expectedWindow ? { expectedWindow } : {}),
       ...(admit ? { [ADMIT_TAG]: admit } : {}),
     };
     // Tagged with the scope, lease, and wrapper generation it ran under, so
@@ -1739,6 +1791,18 @@ export class DeskManager {
         `fencing token ${fencingToken} is below the desk's fence`,
       );
     }
+    if (this.isCaptureSuppressed(pluginName, deskId)) {
+      return {
+        ok: false,
+        provenance: "UNTRUSTED",
+        error: {
+          code: "DESK_UNAVAILABLE",
+          message: "capture is suppressed during a secret step",
+          detail: { reason: "secret_capture_suppressed" },
+        },
+      };
+    }
+    const captureEpochBefore = this.captureEpochOf(pluginName, deskId);
     const backend = this.backendOf(pluginName);
     if (!backend || !backend.actions.includes("screenshot")) {
       return refuse(
@@ -1759,6 +1823,20 @@ export class DeskManager {
         signal: timeout,
         paths: {},
       });
+      if (
+        this.isCaptureSuppressed(pluginName, deskId) ||
+        this.captureEpochOf(pluginName, deskId) !== captureEpochBefore
+      ) {
+        return {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: {
+            code: "DESK_UNAVAILABLE",
+            message: "capture was suppressed during a secret step",
+            detail: { reason: "secret_capture_suppressed" },
+          },
+        };
+      }
       // The fence may have moved while the screenshot was taken (a takeover):
       // the image may then show what happened after this lease ended.
       const after = this.guardFor(pluginName).fenceOf(deskId);

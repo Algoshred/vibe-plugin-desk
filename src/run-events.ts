@@ -180,6 +180,8 @@ interface Entry {
   bytes: number;
   queuedAt: number;
   seq: number | null;
+  /** Monotonic token for `step_started` events so older starts never satisfy newer waiters. */
+  startToken?: number;
   /** When and on which connection it was last sent; null: not yet. */
   sent: { at: number; epoch: number } | null;
 }
@@ -231,8 +233,12 @@ export class JobOutbox implements JobEvents {
   private closed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
-  private readonly emittedStepStarts = new Set<string>();
-  private readonly sentStepStarts = new Map<string, number>();
+  private readonly emittedStepStarts = new Map<string, number>();
+  private readonly sentStepStarts = new Map<
+    string,
+    { token: number; epoch: number }
+  >();
+  private startTokenSeq = 0;
   private readonly flushWaiters = new Set<() => void>();
 
   constructor(
@@ -257,8 +263,19 @@ export class JobOutbox implements JobEvents {
       return;
     }
     this.dropReplaced(bounded);
+    let startToken: number | undefined;
     if (bounded.kind === "step_started") {
-      this.emittedStepStarts.add(bounded.stepId);
+      startToken = ++this.startTokenSeq;
+      // Drop any earlier queued/unproven `step_started` for the same stepId so
+      // a reconnect replay of an older attempt can never satisfy a newer waiter.
+      this.entries = this.entries.filter(
+        (existing) =>
+          !(
+            existing.event.kind === "step_started" &&
+            existing.event.stepId === bounded.stepId
+          ),
+      );
+      this.emittedStepStarts.set(bounded.stepId, startToken);
       // A repeated start for the same step (retry or hand back) must flush fresh.
       this.sentStepStarts.delete(bounded.stepId);
     }
@@ -267,6 +284,7 @@ export class JobOutbox implements JobEvents {
       bytes: bytesOf(bounded),
       queuedAt: this.now(),
       seq: null,
+      ...(startToken !== undefined ? { startToken } : {}),
       sent: null,
     };
     if (OVERTAKING.has(bounded.kind)) {
@@ -292,7 +310,8 @@ export class JobOutbox implements JobEvents {
     stepId: string,
     signal?: AbortSignal,
   ): Promise<StepStartedFlushResult> {
-    if (!this.emittedStepStarts.has(stepId)) {
+    const expectedToken = this.emittedStepStarts.get(stepId);
+    if (expectedToken === undefined) {
       return Promise.resolve({
         flushed: false,
         reason: "step_started_not_emitted",
@@ -302,14 +321,19 @@ export class JobOutbox implements JobEvents {
       if (signal?.aborted) {
         return { flushed: false, reason: "aborted" };
       }
+      // If a newer `step_started` superseded this attempt, fail closed.
+      if (this.emittedStepStarts.get(stepId) !== expectedToken) {
+        return { flushed: false, reason: "step_started_not_flushed" };
+      }
       const bridge = this.options.bridge();
       const epoch = bridge?.connectionEpoch();
-      const sentEpoch = this.sentStepStarts.get(stepId);
+      const sentInfo = this.sentStepStarts.get(stepId);
       if (
         bridge !== null &&
         epoch !== undefined &&
-        sentEpoch !== undefined &&
-        sentEpoch === epoch
+        sentInfo !== undefined &&
+        sentInfo.token === expectedToken &&
+        sentInfo.epoch === epoch
       ) {
         return { flushed: true, epoch };
       }
@@ -318,7 +342,9 @@ export class JobOutbox implements JobEvents {
       }
       const queued = this.entries.some(
         (entry) =>
-          entry.event.kind === "step_started" && entry.event.stepId === stepId,
+          entry.event.kind === "step_started" &&
+          entry.event.stepId === stepId &&
+          entry.startToken === expectedToken,
       );
       if (!queued) {
         return { flushed: false, reason: "step_started_not_flushed" };
@@ -441,7 +467,11 @@ export class JobOutbox implements JobEvents {
       if (entry.sent.epoch !== epoch) {
         // The connection it went out on is gone: send it again.
         entry.sent = null;
-        if (entry.event.kind === "step_started") {
+        if (
+          entry.event.kind === "step_started" &&
+          entry.startToken ===
+            this.sentStepStarts.get(entry.event.stepId)?.token
+        ) {
           this.sentStepStarts.delete(entry.event.stepId);
         }
         return true;
@@ -466,8 +496,15 @@ export class JobOutbox implements JobEvents {
     const envelope = { jobId: this.jobId, seq: next.seq, event: next.event };
     if (bridge.publishJobEvent(envelope) === "sent") {
       next.sent = { at: now, epoch };
-      if (next.event.kind === "step_started") {
-        this.sentStepStarts.set(next.event.stepId, epoch);
+      if (
+        next.event.kind === "step_started" &&
+        next.startToken !== undefined &&
+        next.startToken === this.emittedStepStarts.get(next.event.stepId)
+      ) {
+        this.sentStepStarts.set(next.event.stepId, {
+          token: next.startToken,
+          epoch,
+        });
       }
     }
     this.notifyFlushWaiters();

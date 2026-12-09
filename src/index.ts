@@ -184,13 +184,17 @@ export const createPlugin: VibePluginFactory = (
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);
   });
-  // The recorder and the element picker (P2-04b).
+  // The recorder and the element picker (P2-04b). Wired with the active job's
+  // secret scrubber once `runner` is constructed below (P2-17c).
+  let activeScrubber: () =>
+    { scrubText(text: string): string } | undefined = () => undefined;
   const recorder = new DeskRecorder({
     manager,
     safety,
     bridge: () =>
       recordBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
     log,
+    scrubber: () => activeScrubber(),
   });
   // Whole scripts (P2-04a), from the server or from the person here.
   const runner = new DeskRunner({
@@ -201,6 +205,7 @@ export const createPlugin: VibePluginFactory = (
     log,
     canRecord: (provider) => recorder.canRecord(provider),
   });
+  activeScrubber = () => runner.activeScrubber();
   const localRuns = new LocalRuns(
     runner,
     manager,
@@ -353,6 +358,7 @@ export {
   MAX_BINDING_CHARS,
   MAX_SECRET_BYTES,
   parseDesktopWindowBinding,
+  type RefProvenance,
   SECRET_REDACTED,
   type SecretRedeemFailureReason,
   type SecretRedeemResult,

@@ -1073,12 +1073,37 @@ export class DeskBridgeStreams {
       this.end(stream, "max_duration");
       return;
     }
+    // Suppress live-view frames during and right after a secret step (DR4).
+    if (
+      this.manager.isCaptureSuppressed(stream.provider, stream.start.sessionKey)
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      return;
+    }
+    const captureEpoch = this.manager.captureEpochOf(
+      stream.provider,
+      stream.start.sessionKey,
+    );
     const result = await this.manager.capture(stream.start.sessionKey, null, {
       provider: stream.provider,
       timeoutMs: this.limits.captureTimeoutMs,
       ...(stream.appScope ? { appScope: stream.appScope } : {}),
     });
     if (stream.closed) return;
+    if (
+      result.error?.detail?.["reason"] === "secret_capture_suppressed" ||
+      this.manager.isCaptureSuppressed(
+        stream.provider,
+        stream.start.sessionKey,
+      ) ||
+      this.manager.captureEpochOf(stream.provider, stream.start.sessionKey) !==
+        captureEpoch
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      return;
+    }
     const png = result.ok ? result.screenshotPng : undefined;
     const screen = png ? pngSize(png) : null;
     if (!png || !screen) {
@@ -1112,6 +1137,19 @@ export class DeskBridgeStreams {
         ? stream.lastFrame
         : await this.encode(png, size, stream.start.quality);
     if (stream.closed) return;
+    // Discard frames if a secret step began while encoding was in flight.
+    if (
+      this.manager.isCaptureSuppressed(
+        stream.provider,
+        stream.start.sessionKey,
+      ) ||
+      this.manager.captureEpochOf(stream.provider, stream.start.sessionKey) !==
+        captureEpoch
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      return;
+    }
     // A frame was made (or the screen is too busy to fit): capture works.
     stream.failures = 0;
     if (!jpeg) {

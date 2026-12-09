@@ -18,7 +18,9 @@
  *   immediately in `finally` blocks after use or on abort/disposal.
  */
 import type {
+  DeskBounds,
   DeskJobEvent,
+  DeskMatch,
   DeskTarget,
   DeskWindow,
 } from "@vibecontrols/plugin-sdk/desk";
@@ -42,11 +44,11 @@ export const MAX_SECRET_BYTES = 16 * 1024;
 /** Maximum character length for a window binding field. */
 export const MAX_BINDING_CHARS = 1_024;
 
-/** Maximum remembered secret/ref patterns per job scrubber. */
-const MAX_SCRUB_PATTERNS = 512;
+/** Maximum remembered secret/ref patterns per job before fail-closed redaction. */
+const MAX_SCRUB_PATTERNS = 4_096;
 
-/** Minimum pattern length to replace in free text so short tokens never corrupt enums. */
-const MIN_SCRUB_PATTERN_LENGTH = 3;
+/** Minimum length for opaque secret reference redaction patterns. */
+const MIN_REF_PATTERN_LENGTH = 3;
 
 const PATH_SEP = /[/\\]/;
 
@@ -91,6 +93,13 @@ export interface LiveDesktopState {
   activeAppFailed?: boolean;
 }
 
+/** Provenance of a resolved `ref` target observed from `find` or `snapshot`. */
+export interface RefProvenance {
+  match: DeskMatch;
+  sourceTarget?: DeskTarget;
+  sourceWindow?: DeskWindow;
+}
+
 export type WindowBindingFailureReason =
   | "invalid_window_binding"
   | "window_inspection_failed"
@@ -104,7 +113,8 @@ export type WindowBindingFailureReason =
   | "active_app_mismatch"
   | "process_mismatch"
   | "window_title_mismatch"
-  | "target_mismatch";
+  | "target_mismatch"
+  | "unverifiable_target";
 
 export type WindowBindingVerdict =
   | {
@@ -113,6 +123,7 @@ export type WindowBindingVerdict =
         app: string;
         processName: string;
         title?: string;
+        bounds?: DeskBounds;
       };
     }
   | {
@@ -392,6 +403,17 @@ function matchesOsIdentifier(
   return a.length > 0 && b.length > 0 && a === b;
 }
 
+function boundsContained(inner: DeskBounds, outer: DeskBounds): boolean {
+  if (outer.w <= 0 || outer.h <= 0) return false;
+  if (inner.w < 0 || inner.h < 0) return false;
+  return (
+    inner.x >= outer.x &&
+    inner.y >= outer.y &&
+    inner.x + inner.w <= outer.x + outer.w &&
+    inner.y + inner.h <= outer.y + outer.h
+  );
+}
+
 function checkTargetConsistency(
   binding: DesktopWindowBinding,
   target: DeskTarget | undefined,
@@ -404,6 +426,11 @@ function checkTargetConsistency(
     reason: "target_mismatch",
     message,
   });
+  if (target.by === "point") {
+    return fail(
+      "secret_fill does not accept an unbound screen point target on desktop",
+    );
+  }
   if (target.by === "window") {
     if (!matchesOsIdentifier(binding.app, target.app, os)) {
       return fail(
@@ -450,19 +477,92 @@ function checkTargetConsistency(
   return null;
 }
 
+function checkRefProvenance(
+  binding: DesktopWindowBinding,
+  provenance: RefProvenance,
+  focusedBounds: DeskBounds | undefined,
+  os: DesktopOs,
+): WindowBindingVerdict | null {
+  const fail = (
+    reason: WindowBindingFailureReason,
+    message: string,
+  ): WindowBindingVerdict => ({
+    ok: false,
+    code: "ORIGIN_MISMATCH",
+    reason,
+    message,
+  });
+  const sourceTargetProblem = checkTargetConsistency(
+    binding,
+    provenance.sourceTarget,
+    os,
+  );
+  if (sourceTargetProblem) return sourceTargetProblem;
+  const selectorProblem = checkTargetConsistency(
+    binding,
+    provenance.match.selector,
+    os,
+  );
+  if (selectorProblem) return selectorProblem;
+  if (provenance.sourceWindow) {
+    const sw = provenance.sourceWindow;
+    if (!matchesOsIdentifier(binding.app, sw.app, os)) {
+      return fail(
+        "target_mismatch",
+        "resolved element belongs to a different application than the window binding",
+      );
+    }
+    if (
+      sw.processName !== undefined &&
+      !matchesOsIdentifier(binding.processName, sw.processName, os)
+    ) {
+      return fail(
+        "target_mismatch",
+        "resolved element belongs to a different process than the window binding",
+      );
+    }
+    if (
+      binding.windowTitle !== undefined &&
+      sw.title.length > 0 &&
+      sw.title !== binding.windowTitle
+    ) {
+      return fail(
+        "target_mismatch",
+        "resolved element belongs to a different window title than the window binding",
+      );
+    }
+  }
+  if (
+    focusedBounds &&
+    focusedBounds.w > 0 &&
+    focusedBounds.h > 0 &&
+    !boundsContained(provenance.match.bounds, focusedBounds)
+  ) {
+    return fail(
+      "target_mismatch",
+      "resolved element bounds lie outside the verified focused window",
+    );
+  }
+  return null;
+}
+
 /**
  * Verify a desktop window binding `{ app, windowTitle?, processName }` against
  * the live focused/target window across Windows, macOS, and Linux.
  *
  * Fails closed (`ORIGIN_MISMATCH`) on any mismatch, ambiguity, minimized state,
- * or unverifiable window/process/title.
+ * or unverifiable window/process/title/target.
  */
 export function verifyDesktopWindowBinding(
   binding: DesktopWindowBinding,
   live: LiveDesktopState,
-  options: { os: DesktopOs; target?: DeskTarget },
+  options: {
+    os: DesktopOs;
+    target?: DeskTarget;
+    refProvenance?: RefProvenance | null;
+  },
 ): WindowBindingVerdict {
-  const { os, target } = options;
+  const { os, target, refProvenance } = options;
   const fail = (
     reason: WindowBindingFailureReason,
     message: string,
@@ -475,6 +575,12 @@ export function verifyDesktopWindowBinding(
 
   const targetProblem = checkTargetConsistency(binding, target, os);
   if (targetProblem) return targetProblem;
+  if (target?.by === "ref" && refProvenance === null) {
+    return fail(
+      "unverifiable_target",
+      "cannot verify which window owns the target ref; refusing secret_fill",
+    );
+  }
 
   if (live.listWindowsFailed || live.activeAppFailed) {
     return fail(
@@ -575,12 +681,23 @@ export function verifyDesktopWindowBinding(
       }
     }
 
+    if (refProvenance) {
+      const refProblem = checkRefProvenance(
+        binding,
+        refProvenance,
+        win.bounds,
+        os,
+      );
+      if (refProblem) return refProblem;
+    }
+
     return {
       ok: true,
       matchedWindow: {
         app: win.app,
         processName: observedProcess,
         ...(win.title ? { title: win.title } : {}),
+        bounds: win.bounds,
       },
     };
   }
@@ -612,6 +729,15 @@ export function verifyDesktopWindowBinding(
       "the focused application's process does not match the secret's expected processName",
     );
   }
+  if (refProvenance) {
+    const refProblem = checkRefProvenance(
+      binding,
+      refProvenance,
+      undefined,
+      os,
+    );
+    if (refProblem) return refProblem;
+  }
   return {
     ok: true,
     matchedWindow: {
@@ -628,43 +754,51 @@ export function verifyDesktopWindowBinding(
  */
 export class SecretScrubber {
   private readonly patterns: string[] = [];
+  private overflowed = false;
 
   /** Register a resolved secret value (as text or UTF-8 bytes) for scrubbing. */
   registerSecret(secret: string | Uint8Array): void {
     const raw = typeof secret === "string" ? secret : decoder.decode(secret);
     if (raw.length === 0) return;
-    this.addPattern(raw);
+    // Register every non-empty secret (including 1–2 char values) so no typed
+    // secret can ever escape redaction.
+    this.addPattern(raw, 1);
     const trimmed = raw.trim();
-    if (trimmed !== raw) this.addPattern(trimmed);
+    if (trimmed !== raw && trimmed.length > 0) this.addPattern(trimmed, 1);
     const jsonEscaped = JSON.stringify(raw).slice(1, -1);
-    if (jsonEscaped !== raw) this.addPattern(jsonEscaped);
+    if (jsonEscaped !== raw && jsonEscaped.length > 0) {
+      this.addPattern(jsonEscaped, 1);
+    }
     try {
       const uriEncoded = encodeURIComponent(raw);
-      if (uriEncoded !== raw) this.addPattern(uriEncoded);
+      if (uriEncoded !== raw && uriEncoded.length > 0) {
+        this.addPattern(uriEncoded, 1);
+      }
     } catch {
       // Unpaired surrogates: raw value is still registered.
     }
-    if (raw.length >= MIN_SCRUB_PATTERN_LENGTH) {
-      const base64 = Buffer.from(raw, "utf8").toString("base64");
-      if (base64 !== raw) this.addPattern(base64);
-    }
+    const base64 = Buffer.from(raw, "utf8").toString("base64");
+    if (base64 !== raw && base64.length > 0) this.addPattern(base64, 1);
   }
 
   /** Register a one-time secret reference so it never leaks into logs or errors. */
   registerRef(ref: string): void {
     const trimmed = ref.trim();
-    if (trimmed.length >= MIN_SCRUB_PATTERN_LENGTH) {
-      this.addPattern(trimmed);
+    if (trimmed.length >= MIN_REF_PATTERN_LENGTH) {
+      this.addPattern(trimmed, MIN_REF_PATTERN_LENGTH);
     }
   }
 
-  private addPattern(pattern: string): void {
-    if (pattern.length < MIN_SCRUB_PATTERN_LENGTH) return;
+  private addPattern(pattern: string, minLength: number): void {
+    if (pattern.length < minLength) return;
     if (this.patterns.includes(pattern)) return;
-    this.patterns.push(pattern);
-    if (this.patterns.length > MAX_SCRUB_PATTERNS) {
-      this.patterns.shift();
+    if (this.patterns.length >= MAX_SCRUB_PATTERNS) {
+      // Never evict an earlier secret: fail closed by redacting all text for
+      // the rest of this job when coverage capacity is exceeded.
+      this.overflowed = true;
+      return;
     }
+    this.patterns.push(pattern);
     // Longest first so a longer secret containing a shorter substring is
     // replaced whole instead of leaving fragments behind.
     this.patterns.sort((a, b) => b.length - a.length);
@@ -672,7 +806,9 @@ export class SecretScrubber {
 
   /** Replace every registered secret/ref occurrence in `text`. */
   scrubText(text: string): string {
-    if (this.patterns.length === 0 || text.length === 0) return text;
+    if (text.length === 0) return text;
+    if (this.overflowed) return SECRET_REDACTED;
+    if (this.patterns.length === 0) return text;
     let out = text;
     for (const pattern of this.patterns) {
       if (out.includes(pattern)) {
@@ -684,7 +820,7 @@ export class SecretScrubber {
 
   /** Recursively scrub every string value and object key inside an arbitrary payload. */
   scrubUnknown<T>(value: T): T {
-    if (this.patterns.length === 0) return value;
+    if (!this.overflowed && this.patterns.length === 0) return value;
     return this.walk(value, new WeakSet(), 0) as T;
   }
 
@@ -717,7 +853,7 @@ export class SecretScrubber {
 
   /** Scrub every content field of a `DeskJobEvent` before it leaves the desk. */
   scrubEvent(event: DeskJobEvent): DeskJobEvent {
-    if (this.patterns.length === 0) return event;
+    if (!this.overflowed && this.patterns.length === 0) return event;
     switch (event.kind) {
       case "log":
         return {
@@ -796,6 +932,7 @@ export class SecretScrubber {
   /** Drop all remembered secret patterns when the job ends. */
   clear(): void {
     this.patterns.length = 0;
+    this.overflowed = false;
   }
 }
 
@@ -848,6 +985,8 @@ export class JobSecretResolver implements DeskSecretResolver {
     stepId: string;
     signal?: AbortSignal;
     stepDeadlineMs?: number;
+    /** Optional predicate verifying the caller's attempt is still the active one. */
+    expectedAttempt?: () => boolean;
   }): Promise<SecretRedeemResult> {
     const fail = (
       reason: SecretRedeemFailureReason,
@@ -866,7 +1005,7 @@ export class JobSecretResolver implements DeskSecretResolver {
     if (this.closed) {
       return fail("resolver_closed", "the secret resolver for this job ended");
     }
-    if (request.signal?.aborted) {
+    if (request.signal?.aborted || request.expectedAttempt?.() === false) {
       return fail("aborted", "secret redemption was aborted");
     }
     if (this.options.isFenced()) {
@@ -913,7 +1052,7 @@ export class JobSecretResolver implements DeskSecretResolver {
     if (this.closed) {
       return fail("resolver_closed", "the secret resolver for this job ended");
     }
-    if (request.signal?.aborted) {
+    if (request.signal?.aborted || request.expectedAttempt?.() === false) {
       return fail("aborted", "secret redemption was aborted");
     }
     if (this.options.isFenced()) {
@@ -978,18 +1117,22 @@ export class JobSecretResolver implements DeskSecretResolver {
       if (
         this.closed ||
         request.signal?.aborted ||
+        request.expectedAttempt?.() === false ||
         this.options.isFenced() ||
-        this.options.activeStepId() !== stepId
+        this.options.activeStepId() !== stepId ||
+        this.options.authorizedRef(stepId) !== ref
       ) {
         zeroBuffer(secretBytes);
         return fail(
           this.closed
             ? "resolver_closed"
-            : request.signal?.aborted
+            : request.signal?.aborted || request.expectedAttempt?.() === false
               ? "aborted"
               : this.options.isFenced()
                 ? "fenced"
-                : "step_mismatch",
+                : this.options.authorizedRef(stepId) !== ref
+                  ? "ref_mismatch"
+                  : "step_mismatch",
           "secret redemption was cancelled before delivery",
         );
       }
@@ -1075,93 +1218,108 @@ export class JobSecretResolver implements DeskSecretResolver {
         expiresAtMs?: number;
       }
     | { ok: false; reason: SecretRedeemFailureReason; message: string } {
-    if (raw === null || raw === undefined) {
-      return {
-        ok: false,
-        reason: "redeem_refused",
-        message: "secret reference was refused",
-      };
-    }
-    if (typeof raw === "string" || raw instanceof Uint8Array) {
-      const bytes = encodeSecretBytes(raw);
-      if (raw instanceof Uint8Array) zeroBuffer(raw);
-      return this.checkSecretSize(bytes);
-    }
-    if (typeof raw !== "object") {
-      return {
-        ok: false,
-        reason: "redeem_refused",
-        message: "secret redemption returned an invalid response",
-      };
-    }
-    if (raw.ok === false || raw.error !== undefined) {
-      return {
-        ok: false,
-        reason: "redeem_refused",
-        message: "secret reference was refused by the server",
-      };
-    }
-    if (raw.ok !== undefined && raw.ok !== true) {
-      return {
-        ok: false,
-        reason: "redeem_refused",
-        message: "secret redemption returned an invalid status",
-      };
-    }
-    const rawValue = raw.value;
-    if (typeof rawValue !== "string" && !(rawValue instanceof Uint8Array)) {
-      return {
-        ok: false,
-        reason: "empty_secret",
-        message: "secret redemption returned no value",
-      };
-    }
-    const bytes = encodeSecretBytes(rawValue);
-    if (rawValue instanceof Uint8Array) zeroBuffer(rawValue);
-
-    const sized = this.checkSecretSize(bytes);
-    if (!sized.ok) {
-      zeroBuffer(bytes);
-      return sized;
-    }
-
-    let expiresAtMs: number | undefined;
-    if (raw.expiresAtMs !== undefined) {
-      if (
-        typeof raw.expiresAtMs !== "number" ||
-        !Number.isFinite(raw.expiresAtMs) ||
-        raw.expiresAtMs <= 0
-      ) {
-        zeroBuffer(bytes);
+    const sourceBuffer: Uint8Array | null =
+      raw instanceof Uint8Array
+        ? raw
+        : typeof raw === "object" &&
+            raw !== null &&
+            raw.value instanceof Uint8Array
+          ? raw.value
+          : null;
+    let copy: Uint8Array | null = null;
+    try {
+      if (raw === null || raw === undefined) {
         return {
           ok: false,
-          reason: "expired",
-          message: "secret redemption returned an invalid expiry",
+          reason: "redeem_refused",
+          message: "secret reference was refused",
         };
       }
-      expiresAtMs = raw.expiresAtMs;
-    }
-
-    let expectedWindow: DesktopWindowBinding | undefined;
-    if (raw.expectedWindow !== undefined) {
-      const parsedWindow = parseDesktopWindowBinding(raw.expectedWindow);
-      if (!parsedWindow.ok) {
-        zeroBuffer(bytes);
+      if (typeof raw === "string" || raw instanceof Uint8Array) {
+        copy = encodeSecretBytes(raw);
+        const sized = this.checkSecretSize(copy);
+        if (!sized.ok) return sized;
+        const out = copy;
+        copy = null;
+        return { ok: true, bytes: out };
+      }
+      if (typeof raw !== "object") {
         return {
           ok: false,
-          reason: "invalid_window_binding",
-          message: parsedWindow.message,
+          reason: "redeem_refused",
+          message: "secret redemption returned an invalid response",
         };
       }
-      expectedWindow = parsedWindow.value;
-    }
+      if (raw.ok === false || raw.error !== undefined) {
+        return {
+          ok: false,
+          reason: "redeem_refused",
+          message: "secret reference was refused by the server",
+        };
+      }
+      if (raw.ok !== undefined && raw.ok !== true) {
+        return {
+          ok: false,
+          reason: "redeem_refused",
+          message: "secret redemption returned an invalid status",
+        };
+      }
+      const rawValue = raw.value;
+      if (typeof rawValue !== "string" && !(rawValue instanceof Uint8Array)) {
+        return {
+          ok: false,
+          reason: "empty_secret",
+          message: "secret redemption returned no value",
+        };
+      }
+      copy = encodeSecretBytes(rawValue);
 
-    return {
-      ok: true,
-      bytes,
-      ...(expectedWindow !== undefined ? { expectedWindow } : {}),
-      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
-    };
+      const sized = this.checkSecretSize(copy);
+      if (!sized.ok) {
+        return sized;
+      }
+
+      let expiresAtMs: number | undefined;
+      if (raw.expiresAtMs !== undefined) {
+        if (
+          typeof raw.expiresAtMs !== "number" ||
+          !Number.isFinite(raw.expiresAtMs) ||
+          raw.expiresAtMs <= 0
+        ) {
+          return {
+            ok: false,
+            reason: "expired",
+            message: "secret redemption returned an invalid expiry",
+          };
+        }
+        expiresAtMs = raw.expiresAtMs;
+      }
+
+      let expectedWindow: DesktopWindowBinding | undefined;
+      if (raw.expectedWindow !== undefined) {
+        const parsedWindow = parseDesktopWindowBinding(raw.expectedWindow);
+        if (!parsedWindow.ok) {
+          return {
+            ok: false,
+            reason: "invalid_window_binding",
+            message: parsedWindow.message,
+          };
+        }
+        expectedWindow = parsedWindow.value;
+      }
+
+      const out = copy;
+      copy = null;
+      return {
+        ok: true,
+        bytes: out,
+        ...(expectedWindow !== undefined ? { expectedWindow } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      };
+    } finally {
+      if (sourceBuffer) zeroBuffer(sourceBuffer);
+      if (copy) zeroBuffer(copy);
+    }
   }
 
   private checkSecretSize(

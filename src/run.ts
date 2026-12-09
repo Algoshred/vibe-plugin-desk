@@ -39,6 +39,7 @@ import {
   createDeskDriver,
   deskBackendFromAct,
   type DeskCallContext,
+  isDeskWireTreeSnapshot,
 } from "@burdenoff/ui-engine/desk";
 import {
   realClock,
@@ -100,6 +101,7 @@ import {
   JobSecretResolver,
   type LiveDesktopState,
   parseDesktopWindowBinding,
+  type RefProvenance,
   SecretScrubber,
   verifyDesktopWindowBinding,
 } from "./secret.js";
@@ -139,6 +141,34 @@ export const SELF_MASKING_KINDS: ReadonlySet<string> = new Set(["x11"]);
 /** Terminal secret actions remain disabled until the terminal provider ships. */
 const DISABLED_SECRET_ACTIONS: ReadonlySet<string> = new Set([
   "terminal.secret_fill",
+]);
+
+/**
+ * UI actions that change screen state after a secret step. Read-only and
+ * non-interactive steps (`log`, `set`, `waitFor`, `screenshot`, etc.) keep
+ * screenshot & live-view suppression active while a secret may still be visible.
+ */
+const SCREEN_CHANGING_ACTIONS: ReadonlySet<string> = new Set([
+  "click",
+  "doubleClick",
+  "rightClick",
+  "invoke",
+  "pressKey",
+  "navigate",
+  "goBack",
+  "reload",
+  "closeTab",
+  "focusWindow",
+  "openApp",
+  "closeApp",
+  "windowState",
+  "clear",
+  "setValue",
+  "type",
+  "select",
+  "check",
+  "uncheck",
+  "toggle",
 ]);
 
 const secretDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -196,6 +226,10 @@ interface Job {
   /** An action was cut off by a pause; its step runs again. */
   interrupted: boolean;
   stepId: string;
+  stepPath: string;
+  stepAction: string;
+  /** The secret_fill step interrupted by a pause, if any (contract section 10.1). */
+  interruptedSecretStepId: string | null;
   /** Resolves when the state leaves `pausing`. */
   quiesced: Promise<void>;
   /** Wakes everything that waits for the job to go on or end. */
@@ -214,7 +248,21 @@ interface Job {
   secretResolver: JobSecretResolver;
   secretStepActive: boolean;
   suppressScreenshotAfterSecret: boolean;
+  captureSuppressed: boolean;
   deadlineMs: number;
+  /** Element refs produced by the latest `find` or `snapshot` in this job. */
+  refs: Map<string, RefProvenance>;
+  /** Attempt counter for binding browser `desk-secret` lookups to one fill. */
+  secretAttemptSeq: number;
+  /** Active browser `secret_fill` attempt, if one is currently in flight. */
+  activeBrowserSecret: {
+    attemptId: number;
+    stepId: string;
+    ref: string;
+    origin: string;
+    signal: AbortSignal;
+    deadlineMs: number;
+  } | null;
 }
 
 export interface DeskRunnerOptions {
@@ -276,21 +324,56 @@ export class DeskRunner {
   /**
    * Job-scoped `"desk-secret"` provider for desk providers (such as
    * `desk-browser`) that resolve one-time secret references via the registry.
+   * Bound strictly to the active job, attempt, ref, origin, signal, and deadline.
    */
   secretResolverProvider(): DeskSecretResolver {
     return {
       resolve: async (secretRef, request) => {
         const job = this.job;
+        const active = job?.activeBrowserSecret;
         if (
           !job ||
+          !active ||
           job.state !== "running" ||
-          job.request.deskId !== request.deskId
+          job.request.deskId !== request.deskId ||
+          active.origin !== request.origin ||
+          active.ref !== secretRef ||
+          (request.stepId !== undefined && request.stepId !== active.stepId)
         ) {
           return null;
         }
-        return job.secretResolver.resolve(secretRef, request);
+        const attemptId = active.attemptId;
+        const redeemed = await job.secretResolver.redeem({
+          ref: secretRef,
+          stepId: active.stepId,
+          signal: active.signal,
+          stepDeadlineMs: active.deadlineMs,
+          expectedAttempt: () =>
+            this.job === job &&
+            job.state === "running" &&
+            job.activeBrowserSecret?.attemptId === attemptId,
+        });
+        if (!redeemed.ok) return null;
+        try {
+          if (
+            this.job !== job ||
+            job.state !== "running" ||
+            job.activeBrowserSecret?.attemptId !== attemptId ||
+            active.signal.aborted
+          ) {
+            return null;
+          }
+          return secretDecoder.decode(redeemed.bytes);
+        } finally {
+          redeemed.zero();
+        }
       },
     };
+  }
+
+  /** Active job secret scrubber, if a job is running (wired into DeskRecorder). */
+  activeScrubber(): { scrubText(text: string): string } | undefined {
+    return this.job?.scrubber;
   }
 
   /** Events of a script started on this machine, for the local route. */
@@ -680,6 +763,9 @@ export class DeskRunner {
       state: "running",
       interrupted: false,
       stepId: "",
+      stepPath: "",
+      stepAction: "",
+      interruptedSecretStepId: null,
       quiesced: Promise.resolve(),
       wake: Promise.withResolvers<void>(),
       force: Promise.withResolvers<DeskRunOutcome>(),
@@ -694,7 +780,11 @@ export class DeskRunner {
       secretResolver,
       secretStepActive: false,
       suppressScreenshotAfterSecret: false,
+      captureSuppressed: false,
       deadlineMs,
+      refs: new Map(),
+      secretAttemptSeq: 0,
+      activeBrowserSecret: null,
     };
     jobRef.current = job;
     this.job = job;
@@ -820,21 +910,51 @@ export class DeskRunner {
     };
   }
 
+  private enterSecretCaptureSuppression(job: Job): void {
+    job.suppressScreenshotAfterSecret = true;
+    job.shots.clear();
+    if (!job.captureSuppressed) {
+      job.captureSuppressed = true;
+      this.options.manager.suppressCapture(job.provider, job.request.deskId);
+    }
+  }
+
+  private leaveSecretCaptureSuppression(job: Job): void {
+    job.suppressScreenshotAfterSecret = false;
+    if (job.captureSuppressed) {
+      job.captureSuppressed = false;
+      this.options.manager.releaseCaptureSuppression(
+        job.provider,
+        job.request.deskId,
+      );
+    }
+  }
+
   /** The engine's step events in the contract's form. */
   private report(job: Job, event: UiRunEvent): void {
     const { stepId = "", stepPath = "", durationMs = 0 } = event;
     switch (event.kind) {
       case "STEP_STARTED":
         job.stepId = stepId;
+        job.stepPath = stepPath;
+        job.stepAction = event.action ?? "";
         job.interrupted = false;
+        job.interruptedSecretStepId = null;
         job.steps += 1;
         if (event.action === "typeSecret") {
           job.secretStepActive = true;
-          job.suppressScreenshotAfterSecret = true;
-          job.shots.clear();
-        } else if (event.action !== "screenshot") {
+          this.enterSecretCaptureSuppression(job);
+        } else if (
+          event.action !== undefined &&
+          SCREEN_CHANGING_ACTIONS.has(event.action)
+        ) {
           job.secretStepActive = false;
-          job.suppressScreenshotAfterSecret = false;
+          this.leaveSecretCaptureSuppression(job);
+        } else {
+          // Non-interactive steps (`log`, `set`, `waitFor`, `screenshot`, etc.)
+          // keep secret screenshot & live-view suppression active until a
+          // screen-changing UI step runs or the job finishes.
+          job.secretStepActive = false;
         }
         job.events.push({
           kind: "step_started",
@@ -845,15 +965,9 @@ export class DeskRunner {
         });
         return;
       case "STEP_PASSED":
-        if (job.secretStepActive) {
+        if (job.secretStepActive || job.suppressScreenshotAfterSecret) {
           job.shots.clear();
           job.secretStepActive = false;
-        } else if (
-          event.action === "screenshot" &&
-          job.suppressScreenshotAfterSecret
-        ) {
-          job.shots.clear();
-          job.suppressScreenshotAfterSecret = false;
         } else {
           this.sendShot(job, event, "step");
         }
@@ -868,15 +982,9 @@ export class DeskRunner {
         });
         return;
       case "STEP_FAILED": {
-        if (job.secretStepActive) {
+        if (job.secretStepActive || job.suppressScreenshotAfterSecret) {
           job.shots.clear();
           job.secretStepActive = false;
-        } else if (
-          event.action === "screenshot" &&
-          job.suppressScreenshotAfterSecret
-        ) {
-          job.shots.clear();
-          job.suppressScreenshotAfterSecret = false;
         } else {
           this.sendShot(job, event, "failure");
         }
@@ -1014,6 +1122,7 @@ export class DeskRunner {
         job.calls.add(ended);
         void ended.then(() => job.calls.delete(ended));
       },
+      { scrubText: (text) => job.scrubber.scrubText(text) },
     );
     if (job.action === stop) job.action = null;
     // The awaits above can change the state; read it afresh.
@@ -1028,7 +1137,38 @@ export class DeskRunner {
       this.pause(job, "takeover");
       return cutOff();
     }
+    if (result.ok) {
+      if (action.type === "find" && Array.isArray(result.matches)) {
+        job.refs.clear();
+        for (const match of result.matches) {
+          job.refs.set(match.ref, { match, sourceTarget: action.target });
+        }
+      } else if (
+        action.type === "snapshot" &&
+        isDeskWireTreeSnapshot(result.snapshot)
+      ) {
+        job.refs.clear();
+        for (const node of result.snapshot.nodes) {
+          job.refs.set(node.ref, {
+            match: node,
+            ...(result.snapshot.window
+              ? { sourceWindow: result.snapshot.window }
+              : {}),
+          });
+        }
+      }
+    }
     if (action.type === "screenshot") {
+      if (
+        job.secretStepActive ||
+        job.suppressScreenshotAfterSecret ||
+        this.options.manager.isCaptureSuppressed(
+          job.provider,
+          job.request.deskId,
+        )
+      ) {
+        return { ok: true, provenance: "UNTRUSTED" };
+      }
       const masked = this.maskedOnly(job, result);
       return masked.text !== undefined
         ? { ...masked, text: job.scrubber.scrubText(masked.text) }
@@ -1039,12 +1179,14 @@ export class DeskRunner {
 
   /**
    * Execute a `secret_fill` step (contract section 7.4; threat review DR4):
-   * - suppresses screenshots during and right after the step;
+   * - suppresses screenshots and live-view frames during and right after the step;
    * - redeems the one-time reference only after `step_started` has flushed;
    * - verifies the desktop window binding `{ app, windowTitle?, processName }`
-   *   against the live focused/target window across Windows, macOS, and Linux
-   *   before typing any character;
-   * - zeroes secret bytes in `finally` and scrubs all errors/results.
+   *   and target/ref ownership against the live focused window across Windows,
+   *   macOS, and Linux before typing any character;
+   * - narrows provider `appScope`, forwards `expectedWindow`, enforces expiry
+   *   as an abort signal AND synchronously at provider dispatch, zeroes secret
+   *   bytes in `finally`, and scrubs all errors/results.
    */
   private async performSecretFill(
     job: Job,
@@ -1052,8 +1194,7 @@ export class DeskRunner {
     { stepId, timeoutMs, signal }: DeskCallContext,
   ): Promise<DeskRemoteResult> {
     job.secretStepActive = true;
-    job.suppressScreenshotAfterSecret = true;
-    job.shots.clear();
+    this.enterSecretCaptureSuppression(job);
     if (action.secretRef.length > 0) {
       job.scrubber.registerRef(action.secretRef);
     }
@@ -1065,6 +1206,7 @@ export class DeskRunner {
     });
     const cutOff = (): DeskRemoteResult => {
       job.interrupted = true;
+      job.interruptedSecretStepId = stepId;
       return over();
     };
     const secretFailure = (
@@ -1091,17 +1233,26 @@ export class DeskRunner {
     const stepBudgetMs =
       timeoutMs ?? job.request.stepTimeoutMs ?? this.limits.actionMs;
     const stepDeadlineMs = Math.min(job.deadlineMs, Date.now() + stepBudgetMs);
+    const remainingForStep = stepDeadlineMs - Date.now();
+    if (remainingForStep <= 0) {
+      return secretFailure("expired", "the secret reference has expired");
+    }
     const stop = new AbortController();
-    const combinedSignal = signal
-      ? AbortSignal.any([stop.signal, signal])
-      : stop.signal;
+    const stepTimerSignal = AbortSignal.timeout(remainingForStep);
+    const combinedSignal = AbortSignal.any([
+      stop.signal,
+      stepTimerSignal,
+      ...(signal ? [signal] : []),
+    ]);
     job.action = stop;
     job.cleaningUp = signal === undefined;
+    const attemptId = ++job.secretAttemptSeq;
 
     try {
       const kind = this.options.manager.kindOf(job.provider);
       // Browser desks check page origin natively and resolve via the
-      // registered `"desk-secret"` provider (`secretResolverProvider`).
+      // registered `"desk-secret"` provider (`secretResolverProvider`),
+      // bound strictly to this attempt's ref, origin, signal, and deadline.
       if (kind === "browser") {
         const flushed = await job.events.waitStepStartedFlushed(
           stepId,
@@ -1113,18 +1264,40 @@ export class DeskRunner {
             "step_started was not flushed before secret redemption",
           );
         }
-        const browserResult = await this.options.safety.runInJob(
-          job.requester,
-          job.provider,
-          context,
-          action,
-          { stepId, timeoutMs: stepBudgetMs },
-          combinedSignal,
-          (ended) => {
-            job.calls.add(ended);
-            void ended.then(() => job.calls.delete(ended));
-          },
-        );
+        job.activeBrowserSecret = {
+          attemptId,
+          stepId,
+          ref: action.secretRef,
+          origin: action.expectedOrigin,
+          signal: combinedSignal,
+          deadlineMs: stepDeadlineMs,
+        };
+        let browserResult: DeskRemoteResult;
+        try {
+          browserResult = await this.options.safety.runInJob(
+            job.requester,
+            job.provider,
+            context,
+            action,
+            { stepId, timeoutMs: Math.max(1, stepDeadlineMs - Date.now()) },
+            combinedSignal,
+            (ended) => {
+              job.calls.add(ended);
+              void ended.then(() => job.calls.delete(ended));
+            },
+            {
+              extraAdmit: () =>
+                Date.now() >= stepDeadlineMs
+                  ? "the secret reference has expired"
+                  : null,
+              scrubText: (text) => job.scrubber.scrubText(text),
+            },
+          );
+        } finally {
+          if (job.activeBrowserSecret?.attemptId === attemptId) {
+            job.activeBrowserSecret = null;
+          }
+        }
         const state = this.stateOf(job);
         if (state === "ended") return over();
         if (state !== "running") return cutOff();
@@ -1165,6 +1338,10 @@ export class DeskRunner {
         stepId,
         signal: combinedSignal,
         stepDeadlineMs,
+        expectedAttempt: () =>
+          this.job === job &&
+          job.state === "running" &&
+          job.secretAttemptSeq === attemptId,
       });
       if (!redeemed.ok) {
         const state = this.stateOf(job);
@@ -1188,20 +1365,23 @@ export class DeskRunner {
             "desktop secret_fill requires an expected window binding",
           );
         }
-        if (
-          Date.now() >= stepDeadlineMs ||
-          (redeemed.expiresAtMs !== undefined &&
-            Date.now() >= redeemed.expiresAtMs)
-        ) {
+        const effectiveDeadlineMs =
+          redeemed.expiresAtMs !== undefined
+            ? Math.min(stepDeadlineMs, redeemed.expiresAtMs)
+            : stepDeadlineMs;
+        const remainingBeforeInspect = effectiveDeadlineMs - Date.now();
+        if (remainingBeforeInspect <= 0) {
           return secretFailure("expired", "the secret reference has expired");
         }
+        const fillTimerSignal = AbortSignal.timeout(remainingBeforeInspect);
+        const fillSignal = AbortSignal.any([combinedSignal, fillTimerSignal]);
 
         const live = await this.inspectLiveDesktopWindow(
           job,
           context,
           stepId,
-          Math.max(1, stepDeadlineMs - Date.now()),
-          combinedSignal,
+          remainingBeforeInspect,
+          fillSignal,
         );
         const stateBeforeVerify = this.stateOf(job);
         if (stateBeforeVerify === "ended") return over();
@@ -1212,27 +1392,33 @@ export class DeskRunner {
         }
 
         const os = desktopOsOf(kind);
+        const refProvenance =
+          action.target.by === "ref"
+            ? (job.refs.get(action.target.ref) ?? null)
+            : undefined;
+        const narrowAppCandidates = new Set<string>();
         for (const binding of bindings) {
           const verdict = verifyDesktopWindowBinding(binding, live, {
             os,
             target: action.target,
+            refProvenance,
           });
           if (!verdict.ok) {
             return secretFailure(verdict.reason, verdict.message);
           }
+          narrowAppCandidates.add(binding.app);
+          narrowAppCandidates.add(binding.processName);
+          narrowAppCandidates.add(verdict.matchedWindow.app);
+          narrowAppCandidates.add(verdict.matchedWindow.processName);
         }
 
-        if (
-          combinedSignal.aborted ||
-          Date.now() >= stepDeadlineMs ||
-          (redeemed.expiresAtMs !== undefined &&
-            Date.now() >= redeemed.expiresAtMs)
-        ) {
+        const remainingBeforeType = effectiveDeadlineMs - Date.now();
+        if (fillSignal.aborted || remainingBeforeType <= 0) {
           return secretFailure(
-            combinedSignal.aborted ? "aborted" : "expired",
-            combinedSignal.aborted
-              ? "secret fill was aborted before typing"
-              : "the secret reference expired before typing",
+            remainingBeforeType <= 0 ? "expired" : "aborted",
+            remainingBeforeType <= 0
+              ? "the secret reference expired before typing"
+              : "secret fill was aborted before typing",
           );
         }
 
@@ -1241,22 +1427,43 @@ export class DeskRunner {
           target: action.target,
           text: secretDecoder.decode(redeemed.bytes),
         };
-        const remainingMs = Math.max(1, stepDeadlineMs - Date.now());
+        let expiredAtDispatch = false;
         const typeResult = await this.options.safety.runInJob(
           job.requester,
           job.provider,
           context,
           typeAction,
-          { stepId, timeoutMs: remainingMs },
-          combinedSignal,
+          { stepId, timeoutMs: remainingBeforeType },
+          fillSignal,
           (ended) => {
             job.calls.add(ended);
             void ended.then(() => job.calls.delete(ended));
+          },
+          {
+            extraAdmit: () => {
+              if (Date.now() >= effectiveDeadlineMs) {
+                expiredAtDispatch = true;
+                return "the secret reference expired before typing";
+              }
+              if (context.fenced()) {
+                return "the desk lease was fenced out before typing";
+              }
+              return null;
+            },
+            narrowApps: [...narrowAppCandidates],
+            expectedWindow: bindings[0],
+            scrubText: (text) => job.scrubber.scrubText(text),
           },
         );
         const stateAfterType = this.stateOf(job);
         if (stateAfterType === "ended") return over();
         if (stateAfterType !== "running") return cutOff();
+        if (expiredAtDispatch) {
+          return secretFailure(
+            "expired",
+            "the secret reference expired before typing",
+          );
+        }
         const typeCode = typeResult.error?.code;
         if (
           (typeCode === "STALE_FENCING_TOKEN" ||
@@ -1396,15 +1603,37 @@ export class DeskRunner {
 
   /** A small JPEG of the screenshot, kept until its step event goes out. */
   private async keepShot(job: Job, png: Uint8Array): Promise<string | null> {
-    if (job.secretStepActive || job.suppressScreenshotAfterSecret) {
+    if (
+      job.secretStepActive ||
+      job.suppressScreenshotAfterSecret ||
+      this.options.manager.isCaptureSuppressed(job.provider, job.request.deskId)
+    ) {
       return null;
     }
+    const epochBefore = this.options.manager.captureEpochOf(
+      job.provider,
+      job.request.deskId,
+    );
     const encode = runtimeFrameEncoder();
     const screen = pngSize(png);
     if (!encode || !screen) return null;
     const size = frameSize(screen, 1_280);
     for (const quality of [60, 36, 20]) {
       const jpeg = await encode(png, { ...size, quality });
+      if (
+        job.secretStepActive ||
+        job.suppressScreenshotAfterSecret ||
+        this.options.manager.isCaptureSuppressed(
+          job.provider,
+          job.request.deskId,
+        ) ||
+        this.options.manager.captureEpochOf(
+          job.provider,
+          job.request.deskId,
+        ) !== epochBefore
+      ) {
+        return null;
+      }
       if (jpeg.byteLength > this.limits.screenshotBytes) continue;
       const id = `shot-${crypto.randomUUID()}`;
       job.shots.set(id, {
@@ -1523,6 +1752,24 @@ export class DeskRunner {
       fencingToken: BigInt(fencingToken),
     });
     if (blocked !== null) return no(errorOf("DESK_UNAVAILABLE", blocked));
+    // Validate replacement `secretRefs` BEFORE touching the guard (contract section 10.1):
+    // a replacement reference is accepted ONLY for the interrupted `secret_fill` step.
+    if (secretRefs && secretRefs.length > 0) {
+      if (
+        secretRefs.length !== 1 ||
+        job.interruptedSecretStepId === null ||
+        secretRefs[0]!.stepId !== job.interruptedSecretStepId ||
+        secretRefs[0]!.stepId !== job.stepId ||
+        job.secretResolver.isConsumed(secretRefs[0]!.ref)
+      ) {
+        return no(
+          errorOf(
+            "DESK_UNAVAILABLE",
+            "replacement secretRefs must contain one fresh reference for the interrupted secret_fill step",
+          ),
+        );
+      }
+    }
     const answer = this.options.manager.resumeRun(job.provider, {
       jobId,
       deskId: job.request.deskId,
@@ -1538,7 +1785,21 @@ export class DeskRunner {
     this.takeControl(job);
     job.state = "running";
     job.clock.resume();
-    job.events.push({ kind: "resumed", at: new Date().toISOString() });
+    const resumedAt = new Date().toISOString();
+    job.events.push({ kind: "resumed", at: resumedAt });
+    // Emit a fresh `step_started` for the restarted step so any post-handback
+    // `desk.secret.redeem` awaits THIS attempt's flushed `step_started`, never
+    // the pre-takeover one (contract section 7.4 & 10.1).
+    if (job.interrupted && job.stepId) {
+      job.events.push({
+        kind: "step_started",
+        stepId: job.stepId,
+        stepPath: job.stepPath,
+        action: job.stepAction,
+        at: resumedAt,
+      });
+    }
+    job.interruptedSecretStepId = null;
     this.wake(job);
     return { ok: true, jobId };
   }
@@ -1637,6 +1898,8 @@ export class DeskRunner {
   private finish(job: Job, result: DeskRunResult): void {
     const held = job.state === "paused" || job.state === "pausing";
     job.state = "ended";
+    job.activeBrowserSecret = null;
+    this.leaveSecretCaptureSuppression(job);
     job.secretResolver.dispose();
     for (const timer of job.timers) clearTimeout(timer);
     job.cancel.abort();
