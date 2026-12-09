@@ -9,6 +9,7 @@ import {
   cropRaster,
   decodePng,
   encodePng,
+  estimateDecodedBytes,
   PngError,
   type Raster,
   SCREEN_PNG_LIMITS,
@@ -71,6 +72,28 @@ describe("PNG round trip", () => {
     expect(decoded.width).toBe(37);
     expect(decoded.height).toBe(23);
     expect(Buffer.from(decoded.rgb).equals(Buffer.from(image.rgb))).toBe(true);
+    const fastDecoded = decodePng(
+      encodePng(image, { level: 1 }),
+      SCREEN_PNG_LIMITS,
+    );
+    expect(Buffer.from(fastDecoded.rgb).equals(Buffer.from(image.rgb))).toBe(
+      true,
+    );
+  });
+
+  it("enforces maxBytes and maxDecodedBytes budgets before allocating", () => {
+    const png = encodePng(gradient(16, 16));
+    expect(() =>
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxBytes: png.byteLength - 1 }),
+    ).toThrow("too large");
+    const budget = estimateDecodedBytes(16, 16, 2, 8);
+    expect(budget).toBeGreaterThan(16 * 16 * 3);
+    expect(() =>
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxDecodedBytes: budget - 1 }),
+    ).toThrow("memory budget");
+    expect(
+      decodePng(png, { ...SCREEN_PNG_LIMITS, maxDecodedBytes: budget }).width,
+    ).toBe(16);
   });
 
   it("decodes greyscale as RGB", () => {

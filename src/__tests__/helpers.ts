@@ -40,19 +40,28 @@ export function fakeBackend(kind = "fake", over: Partial<DeskBackend> = {}) {
 /** An in-memory stand-in for the agent's provider registry, config and audit. */
 export function fakeHost(config: Record<string, string> = {}) {
   const providers = new Map<string, unknown>();
+  const byType = new Map<string, Map<string, unknown>>([["desk", providers]]);
   let elected: string | undefined;
   const services = new Map<string, unknown>();
   const audit: Array<{ event: string; payload?: Record<string, unknown> }> = [];
+  const bucket = (type: string): Map<string, unknown> => {
+    let map = byType.get(type);
+    if (!map) {
+      map = new Map<string, unknown>();
+      byType.set(type, map);
+    }
+    return map;
+  };
   const host: HostServices = {
     serviceRegistry: {
-      registerProvider: (_type, provider, name) =>
-        void providers.set(name, provider),
-      getProviderByName: <T>(_type: string, name: string) =>
-        providers.get(name) as T | undefined,
-      listProvidersForType: () =>
-        [...providers.keys()].map((pluginName) => ({
+      registerProvider: (type, provider, name) =>
+        void bucket(type).set(name, provider),
+      getProviderByName: <T>(type: string, name: string) =>
+        byType.get(type)?.get(name) as T | undefined,
+      listProvidersForType: (type: string) =>
+        [...(byType.get(type)?.keys() ?? [])].map((pluginName) => ({
           pluginName,
-          isDefault: pluginName === elected,
+          isDefault: type === "desk" && pluginName === elected,
         })),
       registerService: (plugin, name, service) =>
         void services.set(`${plugin}/${name}`, service),
@@ -64,6 +73,7 @@ export function fakeHost(config: Record<string, string> = {}) {
     host,
     config,
     providers,
+    byType,
     services,
     audit,
     elect: (name: string | undefined) => {

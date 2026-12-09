@@ -147,6 +147,10 @@ export const DESK_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
     pluginName: "desk-windows",
     providerType: "desk",
   },
+  {
+    packageName: "@vibecontrols/vibe-plugin-desk-vision",
+    pluginName: "desk-vision",
+  },
 ];
 
 /**
@@ -376,3 +380,18 @@ export {
   isDeskBackend,
   notOnAllowList,
 } from "./manager.js";
+export {
+  DESK_VISION_PLUGIN_NAME,
+  DESK_VISION_PROVIDER_TYPE,
+  type DecodedCaptureCheck,
+  type DeskVisionProvider,
+  isDeskVisionProvider,
+  supportsVisionCaptureCheck,
+  VISION_MAX_DECODED_BYTES,
+  VISION_MAX_PNG_BYTES,
+  VISION_SCREEN_LIMITS,
+  type VisionCaptureCheck,
+  type VisionCaptureVerdict,
+  type WrapWithVisionOptions,
+  wrapWithVision,
+} from "./vision.js";

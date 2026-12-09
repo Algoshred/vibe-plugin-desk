@@ -38,12 +38,13 @@ describe("vibe-plugin-desk", () => {
     expect(typeof p.createRoutes).toBe("function");
   });
 
-  it("offers the browser, Linux, macOS and Windows providers (BOFF-18070, BOFF-16566)", () => {
+  it("offers the browser, Linux, macOS, Windows and vision providers (BOFF-18070, BOFF-16566, BOFF-19303)", () => {
     expect(DESK_PROVIDERS.map((ref) => ref.pluginName)).toEqual([
       "desk-browser",
       "desk-x11",
       "desk-macos",
       "desk-windows",
+      "desk-vision",
     ]);
     expect(
       DESK_PROVIDERS.find((ref) => ref.pluginName === "desk-windows")
@@ -53,11 +54,21 @@ describe("vibe-plugin-desk", () => {
       DESK_PROVIDERS.find((ref) => ref.pluginName === "desk-macos")
         ?.packageName,
     ).toBe("@vibecontrols/vibe-plugin-desk-macos");
+    expect(
+      DESK_PROVIDERS.find((ref) => ref.pluginName === "desk-vision")
+        ?.packageName,
+    ).toBe("@vibecontrols/vibe-plugin-desk-vision");
   });
 
   it("makes every provider opt-in (none is installed by default)", () => {
     for (const ref of DESK_PROVIDERS) {
-      expect(ref.providerType).toBe("desk");
+      if (ref.pluginName === "desk-vision") {
+        // desk-vision registers under its own provider type (`desk-vision`),
+        // never as an electable `desk` provider.
+        expect(ref.providerType).toBeUndefined();
+      } else {
+        expect(ref.providerType).toBe("desk");
+      }
       expect(ref.defaultOn).toBeUndefined();
     }
   });

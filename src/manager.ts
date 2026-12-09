@@ -42,6 +42,16 @@ import {
 } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
+import {
+  DESK_VISION_PLUGIN_NAME,
+  DESK_VISION_PROVIDER_TYPE,
+  type DecodedCaptureCheck,
+  type DeskVisionProvider,
+  isDeskVisionProvider,
+  supportsVisionCaptureCheck,
+  wrapWithVision,
+} from "./vision.js";
+
 export const DESK_PROVIDER_TYPE = "desk";
 
 /** The actions a takeover on the live-view stream can send (`input`). */
@@ -83,6 +93,7 @@ const OFF = new Set(["off", "false", "0", "no"]);
 
 /** The subset of the agent's ServiceRegistry the manager uses. */
 interface DeskServiceRegistry {
+  getProvider?<T>(type: string): T | undefined;
   getProviderByName?<T>(type: string, name: string): T | undefined;
   listProvidersForType?(
     type: string,
@@ -385,6 +396,11 @@ export interface DeskManagerOptions {
   /** Profile data directory; the default workspace folder lives under it. */
   dataDir: string;
   logger?: BoundLogger;
+  /**
+   * Optional pixel-level verdict hook passed into the single-decoder
+   * desk-vision capture pipeline. Tests use it to verify decoded-pixel parity.
+   */
+  checkDecodedPixels?: DecodedCaptureCheck;
 }
 
 export class DeskManager {
@@ -392,6 +408,15 @@ export class DeskManager {
   private registry: DeskServiceRegistry | undefined;
   private folder: string | undefined;
   private readonly guards = new Map<string, DeskGuard>();
+  // Cached desk-vision wrapper per provider plugin so vision refs (`vis:*`)
+  // persist across actions until either the provider or desk-vision reloads.
+  private readonly wrappedBackends = new Map<
+    string,
+    { raw: DeskBackend; vision: DeskVisionProvider; wrapped: DeskBackend }
+  >();
+  // Direct top-level `screenshot` actions dispatched through the guard; the
+  // vision capture adapter passes these straight through to the raw provider.
+  private readonly topLevelScreenshots = new WeakSet<DeskAction>();
   // Refreshed from agent config before each action; the guard reads them
   // synchronously.
   private consent = false;
@@ -480,6 +505,7 @@ export class DeskManager {
   stop(): void {
     this.stopped = true;
     this.guards.clear();
+    this.wrappedBackends.clear();
     this.inputListeners.clear();
     this.syncInputSubscriptions();
   }
@@ -561,7 +587,7 @@ export class DeskManager {
 
   /** What the provider can do on contract v3; a version 2 provider's own list. */
   capabilitiesOf(pluginName: string): DeskProviderCapabilities | null {
-    const backend = this.backendOf(pluginName);
+    const backend = this.activeBackendOf(pluginName);
     if (!backend) return null;
     try {
       const reported = backend.capabilities?.();
@@ -913,17 +939,96 @@ export class DeskManager {
     return isDeskBackend(value) ? value : undefined;
   }
 
+  private visionProvider(): DeskVisionProvider | undefined {
+    const registry = this.registry;
+    if (!registry) return undefined;
+    const named = registry.getProviderByName?.<unknown>(
+      DESK_VISION_PROVIDER_TYPE,
+      DESK_VISION_PLUGIN_NAME,
+    );
+    if (isDeskVisionProvider(named)) return named;
+    const fallback = registry.getProvider?.<unknown>(DESK_VISION_PROVIDER_TYPE);
+    if (isDeskVisionProvider(fallback)) return fallback;
+    const listed =
+      registry.listProvidersForType?.(DESK_VISION_PROVIDER_TYPE) ?? [];
+    for (const entry of listed) {
+      const name = typeof entry === "string" ? entry : entry.pluginName;
+      const candidate = registry.getProviderByName?.<unknown>(
+        DESK_VISION_PROVIDER_TYPE,
+        name,
+      );
+      if (isDeskVisionProvider(candidate)) return candidate;
+    }
+    return undefined;
+  }
+
+  /**
+   * The backend routed inside the desk guard: wrapped once per provider with
+   * `@vibecontrols/vibe-plugin-desk-vision` when that plugin is installed and
+   * loaded, else the raw provider unchanged.
+   */
+  private activeBackendOf(pluginName: string): DeskBackend | undefined {
+    const raw = this.backendOf(pluginName);
+    if (!raw) {
+      this.wrappedBackends.delete(pluginName);
+      return undefined;
+    }
+    const vision = this.visionProvider();
+    if (!vision) {
+      this.wrappedBackends.delete(pluginName);
+      return raw;
+    }
+    // Keep v2-only providers without a masked-capture contract completely
+    // unwrapped so Steward desks stay byte-identical even if desk-vision is
+    // installed on the same machine.
+    if (
+      !supportsVisionCaptureCheck(raw) &&
+      typeof raw.capabilities !== "function"
+    ) {
+      this.wrappedBackends.delete(pluginName);
+      return raw;
+    }
+    const cached = this.wrappedBackends.get(pluginName);
+    if (cached && cached.raw === raw && cached.vision === vision) {
+      return cached.wrapped;
+    }
+    try {
+      const wrapped = wrapWithVision(raw, vision, {
+        topLevelScreenshots: this.topLevelScreenshots,
+        ...(this.options.checkDecodedPixels
+          ? { checkDecodedPixels: this.options.checkDecodedPixels }
+          : {}),
+      });
+      if (!isDeskBackend(wrapped)) {
+        this.options.logger?.warn(
+          `desk-vision returned an invalid backend for '${pluginName}'; using raw provider`,
+        );
+        this.wrappedBackends.delete(pluginName);
+        return raw;
+      }
+      this.wrappedBackends.set(pluginName, { raw, vision, wrapped });
+      return wrapped;
+    } catch (err) {
+      this.options.logger?.warn(
+        `desk-vision could not wrap '${pluginName}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.wrappedBackends.delete(pluginName);
+      return raw;
+    }
+  }
+
   /** Every registered desk provider, with what it can do. */
   listProviders(): DeskProviderInfo[] {
     return this.entries().map(({ pluginName, isDefault }) => {
-      const backend = this.backendOf(pluginName);
-      return backend
+      const raw = this.backendOf(pluginName);
+      const active = this.activeBackendOf(pluginName);
+      return raw && active
         ? {
             pluginName,
             isDefault,
-            kind: backend.kind,
-            actions: [...backend.actions],
-            ...(typeof backend.capabilities === "function"
+            kind: active.kind,
+            actions: [...active.actions],
+            ...(typeof raw.capabilities === "function" || active !== raw
               ? { capabilities: this.capabilitiesOf(pluginName) ?? undefined }
               : {}),
           }
@@ -983,7 +1088,8 @@ export class DeskManager {
     if (!folder)
       throw new DeskManagerError("NOT_READY", "desk manager is not started");
 
-    const live = (): DeskBackend | undefined => this.backendOf(pluginName);
+    const live = (): DeskBackend | undefined =>
+      this.activeBackendOf(pluginName);
     const indirection: DeskBackend = {
       get kind() {
         return live()?.kind ?? pluginName;
@@ -1099,6 +1205,9 @@ export class DeskManager {
     };
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
     const signature = scopeSignature(action, appScope);
+    if (action.type === "screenshot") {
+      this.topLevelScreenshots.add(action);
+    }
     const call = dispatch(backend, action, scoped);
     this.callTrackers.get(action)?.(
       call.then(

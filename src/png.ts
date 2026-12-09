@@ -26,6 +26,14 @@ export interface PngLimits {
   maxWidth: number;
   maxHeight: number;
   maxPixels: number;
+  /** Maximum compressed PNG input size in bytes. */
+  maxBytes?: number;
+  /**
+   * Maximum decoded working-memory bytes across inflate, unfilter, and RGB
+   * buffers (accounting for channel count and bit depth), checked from IHDR
+   * before allocating any pixel buffer.
+   */
+  maxDecodedBytes?: number;
 }
 
 /**
@@ -77,7 +85,32 @@ interface Parsed extends Header {
   data: Uint8Array;
 }
 
+/**
+ * Estimate the peak working-memory bytes required to decode a PNG with the
+ * given IHDR dimensions, color type, and bit depth (covering sample footprint
+ * `width * height * channels * bytesPerChannel` and the combined inflate,
+ * unfilter, and RGB output buffers).
+ */
+export function estimateDecodedBytes(
+  width: number,
+  height: number,
+  colorType: number,
+  depth: number,
+): number {
+  const channels = CHANNELS[colorType]!;
+  const bytesPerChannel = Math.max(1, Math.ceil(depth / 8));
+  const rowBytes = Math.ceil((width * channels * depth) / 8);
+  const rawBytes = (rowBytes + 1) * height;
+  const unfilteredBytes = rowBytes * height;
+  const rgbBytes = colorType === 2 && depth === 8 ? 0 : width * height * 3;
+  const sampleBytes = width * height * channels * bytesPerChannel;
+  return Math.max(sampleBytes, rawBytes + unfilteredBytes + rgbBytes);
+}
+
 function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
+  if (limits.maxBytes !== undefined && png.byteLength > limits.maxBytes) {
+    throw new PngError("the PNG file is too large");
+  }
   if (png.length < 8 || SIGNATURE.some((byte, index) => png[index] !== byte)) {
     throw new PngError("not a PNG file");
   }
@@ -120,6 +153,17 @@ function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
           header.width * header.height > limits.maxPixels
         ) {
           throw new PngError("the image is empty or too large");
+        }
+        if (
+          limits.maxDecodedBytes !== undefined &&
+          estimateDecodedBytes(
+            header.width,
+            header.height,
+            header.colorType,
+            header.depth,
+          ) > limits.maxDecodedBytes
+        ) {
+          throw new PngError("the decoded image exceeds the memory budget");
         }
         break;
       }
@@ -274,8 +318,11 @@ function chunk(type: string, data: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Encode an RGB raster as an 8-bit RGB PNG, without filters. */
-export function encodePng(raster: Raster): Uint8Array {
+/** Encode an RGB raster as a canonical 8-bit RGB PNG, without filters. */
+export function encodePng(
+  raster: Raster,
+  options?: { level?: number },
+): Uint8Array {
   const { width, height, rgb } = raster;
   if (width < 1 || height < 1 || rgb.length !== width * height * 3) {
     throw new PngError("the raster does not match its size");
@@ -291,10 +338,14 @@ export function encodePng(raster: Raster): Uint8Array {
     raw[y * (stride + 1)] = 0; // filter: none
     raw.set(rgb.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
   }
+  const compressed =
+    options?.level !== undefined
+      ? deflateSync(raw, { level: options.level })
+      : deflateSync(raw);
   const parts = [
     Uint8Array.from(SIGNATURE),
     chunk("IHDR", header),
-    chunk("IDAT", new Uint8Array(deflateSync(raw))),
+    chunk("IDAT", new Uint8Array(compressed)),
     chunk("IEND", new Uint8Array()),
   ];
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
