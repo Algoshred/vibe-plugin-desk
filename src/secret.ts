@@ -1,0 +1,1188 @@
+/**
+ * Job-scoped `desk-secret` resolver, desktop window binding verification,
+ * buffer zeroing, and secret scrubbing (RPA plan package P2-17c, BOFF-19880;
+ * desk contract v3 section 7.4; threat review DR4).
+ *
+ * Security invariants:
+ * - A secret value never enters a job payload, checkpoint, event, log, error
+ *   message, or screenshot mask metadata.
+ * - One-time references (`desk.secret.redeem { jobId, ref, stepId }`) are
+ *   job-scoped, step-bound, single-use, and redeemed ONLY after `step_started`
+ *   for that step has been flushed on the live bridge connection.
+ * - Desktop `expectedOrigin` / `expectedWindow` bindings
+ *   (`{ app, windowTitle?, processName }`) are verified against the live
+ *   focused/target window across Windows, macOS, and Linux before typing any
+ *   secret character; any mismatch or unverifiable window fails closed without
+ *   typing.
+ * - Secret bytes are kept in a mutable `Uint8Array` and zeroed (`fill(0)`)
+ *   immediately in `finally` blocks after use or on abort/disposal.
+ */
+import type {
+  DeskJobEvent,
+  DeskTarget,
+  DeskWindow,
+} from "@vibecontrols/plugin-sdk/desk";
+
+import type { DeskAppInfo } from "./manager.js";
+import type {
+  DeskSecretRedeemResponse,
+  JobBridge,
+  JobEvents,
+} from "./run-events.js";
+
+/** Provider type compatible with `vibe-plugin-desk-browser` secret lookup. */
+export const DESK_SECRET_PROVIDER_TYPE = "desk-secret";
+
+/** Redaction sentinel placed wherever a secret value or reference is scrubbed. */
+export const SECRET_REDACTED = "[REDACTED]";
+
+/** Maximum decoded secret byte length accepted on redeem (16 KiB). */
+export const MAX_SECRET_BYTES = 16 * 1024;
+
+/** Maximum character length for a window binding field. */
+export const MAX_BINDING_CHARS = 1_024;
+
+/** Maximum remembered secret/ref patterns per job scrubber. */
+const MAX_SCRUB_PATTERNS = 512;
+
+/** Minimum pattern length to replace in free text so short tokens never corrupt enums. */
+const MIN_SCRUB_PATTERN_LENGTH = 3;
+
+const PATH_SEP = /[/\\]/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Desktop platform families for window-binding normalization. */
+export type DesktopOs = "windows" | "macos" | "linux";
+
+/** Desktop window binding checked before typing a secret (contract section 7.4). */
+export interface DesktopWindowBinding {
+  app: string;
+  processName: string;
+  windowTitle?: string;
+}
+
+/**
+ * Provider interface shared with `vibe-plugin-desk-browser` under the
+ * `desk-secret` provider type. Returning `null` refuses the fill.
+ */
+export interface DeskSecretResolver {
+  resolve(
+    secretRef: string,
+    request: { origin: string; deskId: string; stepId?: string },
+  ): Promise<string | null>;
+}
+
+/** Snapshot of live desktop window/app state gathered before typing a secret. */
+export interface LiveDesktopState {
+  /** Result of `list_windows`; undefined when the provider does not support it. */
+  windows?: readonly DeskWindow[];
+  /** True when `list_windows` was supported but failed or returned an error. */
+  listWindowsFailed?: boolean;
+  /** Result of `activeApp`; undefined when the provider does not support it. */
+  activeApp?: DeskAppInfo | null;
+  /** True when `activeApp` was supported but failed or threw. */
+  activeAppFailed?: boolean;
+}
+
+export type WindowBindingFailureReason =
+  | "invalid_window_binding"
+  | "window_inspection_failed"
+  | "unverifiable_window"
+  | "unverifiable_process"
+  | "unverifiable_window_title"
+  | "no_focused_window"
+  | "ambiguous_focused_window"
+  | "window_minimized"
+  | "app_mismatch"
+  | "active_app_mismatch"
+  | "process_mismatch"
+  | "window_title_mismatch"
+  | "target_mismatch";
+
+export type WindowBindingVerdict =
+  | {
+      ok: true;
+      matchedWindow: {
+        app: string;
+        processName: string;
+        title?: string;
+      };
+    }
+  | {
+      ok: false;
+      code: "ORIGIN_MISMATCH";
+      reason: WindowBindingFailureReason;
+      message: string;
+    };
+
+export type SecretRedeemFailureReason =
+  | "resolver_closed"
+  | "no_bridge"
+  | "fenced"
+  | "aborted"
+  | "step_mismatch"
+  | "ref_mismatch"
+  | "already_redeemed"
+  | "step_started_not_emitted"
+  | "step_started_not_flushed"
+  | "connection_changed"
+  | "expired"
+  | "empty_secret"
+  | "secret_too_large"
+  | "invalid_window_binding"
+  | "redeem_refused"
+  | "redeem_failed";
+
+export type SecretRedeemResult =
+  | {
+      ok: true;
+      /** Mutable UTF-8 secret bytes. Caller MUST call `zero()` in `finally`. */
+      bytes: Uint8Array;
+      /** Desktop window binding supplied by the server, if present. */
+      expectedWindow?: DesktopWindowBinding;
+      /** Server-supplied expiry timestamp (epoch ms), if present. */
+      expiresAtMs?: number;
+      /** Immediately zeroes `bytes` and releases the handle. */
+      zero: () => void;
+    }
+  | {
+      ok: false;
+      code: "SECRET_UNAVAILABLE";
+      reason: SecretRedeemFailureReason;
+      message: string;
+    };
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: false });
+
+/** Overwrite every byte of a mutable buffer with zeros. */
+export function zeroBuffer(buffer: Uint8Array | null | undefined): void {
+  if (!buffer) return;
+  buffer.fill(0);
+}
+
+/** Allocate a fresh mutable UTF-8 byte buffer holding the secret value. */
+export function encodeSecretBytes(value: string | Uint8Array): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value);
+  }
+  return encoder.encode(value);
+}
+
+/**
+ * Execute `fn` with a mutable secret byte buffer and guarantee the buffer is
+ * zeroed in `finally` regardless of whether `fn` resolves or throws.
+ */
+export async function withSecretBytes<T>(
+  bytes: Uint8Array,
+  fn: (bytes: Uint8Array) => Promise<T> | T,
+): Promise<T> {
+  try {
+    return await fn(bytes);
+  } finally {
+    zeroBuffer(bytes);
+  }
+}
+
+/** Infer the desktop OS family from a desk provider kind or host platform. */
+export function desktopOsOf(providerKind: string | undefined): DesktopOs {
+  const kind = providerKind?.trim().toLowerCase();
+  if (kind === "windows" || kind === "win32") return "windows";
+  if (kind === "macos" || kind === "darwin") return "macos";
+  if (kind === "x11" || kind === "linux") return "linux";
+  if (process.platform === "win32") return "windows";
+  if (process.platform === "darwin") return "macos";
+  return "linux";
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const ALLOWED_BINDING_KEYS = new Set(["app", "processName", "windowTitle"]);
+
+function validateBindingObject(
+  raw: Record<string, unknown>,
+):
+  | { ok: true; value: DesktopWindowBinding }
+  | { ok: false; reason: "invalid_window_binding"; message: string } {
+  const fail = (message: string) => ({
+    ok: false as const,
+    reason: "invalid_window_binding" as const,
+    message,
+  });
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_BINDING_KEYS.has(key)) {
+      return fail(`desktop window binding has unexpected field '${key}'`);
+    }
+  }
+  const appRaw = raw["app"];
+  if (typeof appRaw !== "string") {
+    return fail("desktop window binding requires a non-empty app");
+  }
+  const app = appRaw.trim();
+  if (
+    app.length === 0 ||
+    app.length > MAX_BINDING_CHARS ||
+    hasControlChars(app)
+  ) {
+    return fail("desktop window binding app is empty or invalid");
+  }
+  const processRaw = raw["processName"];
+  if (typeof processRaw !== "string") {
+    return fail("desktop window binding requires a non-empty processName");
+  }
+  const processName = processRaw.trim();
+  if (
+    processName.length === 0 ||
+    processName.length > MAX_BINDING_CHARS ||
+    hasControlChars(processName) ||
+    PATH_SEP.test(processName)
+  ) {
+    return fail("desktop window binding processName is empty or invalid");
+  }
+  const titleRaw = raw["windowTitle"];
+  if (titleRaw !== undefined) {
+    if (
+      typeof titleRaw !== "string" ||
+      titleRaw.trim().length === 0 ||
+      titleRaw.length > MAX_BINDING_CHARS ||
+      hasControlChars(titleRaw)
+    ) {
+      return fail("desktop window binding windowTitle is empty or invalid");
+    }
+    return {
+      ok: true,
+      value: { app, processName, windowTitle: titleRaw },
+    };
+  }
+  return { ok: true, value: { app, processName } };
+}
+
+/**
+ * Parse a desktop window binding `{ app, windowTitle?, processName }` from:
+ * - a plain object (e.g. `expectedWindow` from `desk.secret.redeem`),
+ * - a JSON string encoding `{ app, windowTitle?, processName }`, or
+ * - a `desktop://` URI (`desktop://window?app=...&processName=...&windowTitle=...`).
+ *
+ * Fails closed on any malformed, missing, or non-desktop origin value.
+ */
+export function parseDesktopWindowBinding(
+  input: unknown,
+):
+  | { ok: true; value: DesktopWindowBinding }
+  | { ok: false; reason: "invalid_window_binding"; message: string } {
+  const fail = (message: string) => ({
+    ok: false as const,
+    reason: "invalid_window_binding" as const,
+    message,
+  });
+  if (isPlainRecord(input)) {
+    return validateBindingObject(input);
+  }
+  if (typeof input !== "string") {
+    return fail("desktop window binding must be an object or string");
+  }
+  const trimmed = input.trim();
+  if (trimmed.length === 0) {
+    return fail("desktop window binding is empty");
+  }
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return fail("desktop window binding JSON is malformed");
+    }
+    if (!isPlainRecord(parsed)) {
+      return fail("desktop window binding JSON must be an object");
+    }
+    return validateBindingObject(parsed);
+  }
+  if (trimmed.toLowerCase().startsWith("desktop://")) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return fail("desktop window binding URI is malformed");
+    }
+    if (url.protocol !== "desktop:") {
+      return fail("desktop window binding URI must use desktop://");
+    }
+    const appParam = url.searchParams.get("app");
+    let hostApp = "";
+    if (url.hostname && url.hostname.toLowerCase() !== "window") {
+      try {
+        hostApp = decodeURIComponent(url.hostname);
+      } catch {
+        return fail("desktop window binding URI host is malformed");
+      }
+    }
+    const app = appParam ?? hostApp;
+    const processName = url.searchParams.get("processName") ?? "";
+    const obj: Record<string, unknown> = { app, processName };
+    if (url.searchParams.has("windowTitle")) {
+      obj["windowTitle"] = url.searchParams.get("windowTitle") ?? "";
+    }
+    return validateBindingObject(obj);
+  }
+  return fail(
+    "desktop expectedOrigin must be a desktop window binding { app, windowTitle?, processName }",
+  );
+}
+
+/** Serialize a desktop window binding as an RFC-valid `desktop://` URI. */
+export function formatDesktopWindowBindingUri(
+  binding: DesktopWindowBinding,
+): string {
+  const params = new URLSearchParams();
+  params.set("app", binding.app);
+  params.set("processName", binding.processName);
+  if (binding.windowTitle !== undefined) {
+    params.set("windowTitle", binding.windowTitle);
+  }
+  return `desktop://window?${params.toString()}`;
+}
+
+function stripLivePath(value: string, os: DesktopOs): string {
+  const trimmed = value.trim();
+  if (os === "windows") {
+    const idx = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+    return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  }
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function normalizeOsIdentifier(
+  value: string,
+  os: DesktopOs,
+  fromLiveOs: boolean,
+): string {
+  const base = fromLiveOs ? stripLivePath(value, os) : value.trim();
+  const lower = base.toLowerCase();
+  if (os === "windows") {
+    return lower.endsWith(".exe") ? lower.slice(0, -4) : lower;
+  }
+  if (os === "macos") {
+    return lower.endsWith(".app") ? lower.slice(0, -4) : lower;
+  }
+  return lower;
+}
+
+function matchesOsIdentifier(
+  expected: string,
+  actual: string | undefined,
+  os: DesktopOs,
+): boolean {
+  if (actual === undefined) return false;
+  const a = normalizeOsIdentifier(expected, os, false);
+  const b = normalizeOsIdentifier(actual, os, true);
+  return a.length > 0 && b.length > 0 && a === b;
+}
+
+function checkTargetConsistency(
+  binding: DesktopWindowBinding,
+  target: DeskTarget | undefined,
+  os: DesktopOs,
+): WindowBindingVerdict | null {
+  if (!target) return null;
+  const fail = (message: string): WindowBindingVerdict => ({
+    ok: false,
+    code: "ORIGIN_MISMATCH",
+    reason: "target_mismatch",
+    message,
+  });
+  if (target.by === "window") {
+    if (!matchesOsIdentifier(binding.app, target.app, os)) {
+      return fail(
+        "secret_fill window target app does not match expected window binding",
+      );
+    }
+    if (
+      binding.windowTitle !== undefined &&
+      target.title !== undefined &&
+      target.title !== binding.windowTitle
+    ) {
+      return fail(
+        "secret_fill window target title does not match expected window binding",
+      );
+    }
+  } else if (target.by === "selector") {
+    if (
+      target.app !== undefined &&
+      !matchesOsIdentifier(binding.app, target.app, os)
+    ) {
+      return fail(
+        "secret_fill selector app does not match expected window binding",
+      );
+    }
+    if (
+      target.window?.processName !== undefined &&
+      !matchesOsIdentifier(binding.processName, target.window.processName, os)
+    ) {
+      return fail(
+        "secret_fill selector processName does not match expected window binding",
+      );
+    }
+    if (
+      binding.windowTitle !== undefined &&
+      target.window?.title !== undefined &&
+      target.window.titleMatch !== "wildcard" &&
+      target.window.title !== binding.windowTitle
+    ) {
+      return fail(
+        "secret_fill selector window title does not match expected window binding",
+      );
+    }
+  }
+  return null;
+}
+
+/**
+ * Verify a desktop window binding `{ app, windowTitle?, processName }` against
+ * the live focused/target window across Windows, macOS, and Linux.
+ *
+ * Fails closed (`ORIGIN_MISMATCH`) on any mismatch, ambiguity, minimized state,
+ * or unverifiable window/process/title.
+ */
+export function verifyDesktopWindowBinding(
+  binding: DesktopWindowBinding,
+  live: LiveDesktopState,
+  options: { os: DesktopOs; target?: DeskTarget },
+): WindowBindingVerdict {
+  const { os, target } = options;
+  const fail = (
+    reason: WindowBindingFailureReason,
+    message: string,
+  ): WindowBindingVerdict => ({
+    ok: false,
+    code: "ORIGIN_MISMATCH",
+    reason,
+    message,
+  });
+
+  const targetProblem = checkTargetConsistency(binding, target, os);
+  if (targetProblem) return targetProblem;
+
+  if (live.listWindowsFailed || live.activeAppFailed) {
+    return fail(
+      "window_inspection_failed",
+      "could not verify the focused desktop window before typing a secret",
+    );
+  }
+
+  // When `activeApp` is reported, it must agree with the expected app and
+  // confirm a window is currently in front.
+  if (live.activeApp !== undefined) {
+    if (live.activeApp === null) {
+      return fail(
+        "no_focused_window",
+        "no desktop application is focused; refusing secret_fill",
+      );
+    }
+    const activeMatchesApp =
+      matchesOsIdentifier(binding.app, live.activeApp.name, os) ||
+      matchesOsIdentifier(binding.app, live.activeApp.bundleId, os);
+    if (!activeMatchesApp) {
+      return fail(
+        "active_app_mismatch",
+        "the focused desktop application does not match the secret's expected app",
+      );
+    }
+  }
+
+  if (live.windows !== undefined) {
+    const focused = live.windows.filter((w) => w.focused === true);
+    if (focused.length === 0) {
+      return fail(
+        "no_focused_window",
+        "no focused desktop window matched; refusing secret_fill",
+      );
+    }
+    if (focused.length > 1) {
+      return fail(
+        "ambiguous_focused_window",
+        "multiple desktop windows reported focus; refusing secret_fill",
+      );
+    }
+    const win = focused[0]!;
+    if (win.state === "minimized") {
+      return fail(
+        "window_minimized",
+        "the focused desktop window is minimized; refusing secret_fill",
+      );
+    }
+
+    const winAppMatchesDirect = matchesOsIdentifier(binding.app, win.app, os);
+    const winAppMatchesViaActive =
+      live.activeApp !== undefined &&
+      live.activeApp !== null &&
+      (matchesOsIdentifier(win.app, live.activeApp.name, os) ||
+        matchesOsIdentifier(win.app, live.activeApp.bundleId, os)) &&
+      (matchesOsIdentifier(binding.app, live.activeApp.name, os) ||
+        matchesOsIdentifier(binding.app, live.activeApp.bundleId, os));
+    if (!winAppMatchesDirect && !winAppMatchesViaActive) {
+      return fail(
+        "app_mismatch",
+        "the focused window's application does not match the secret's expected app",
+      );
+    }
+
+    const observedProcess =
+      win.processName !== undefined && win.processName.trim().length > 0
+        ? win.processName
+        : live.activeApp?.bundleId !== undefined &&
+            live.activeApp.bundleId.trim().length > 0
+          ? live.activeApp.bundleId
+          : undefined;
+    if (observedProcess === undefined) {
+      return fail(
+        "unverifiable_process",
+        "could not verify the focused window's processName; refusing secret_fill",
+      );
+    }
+    if (!matchesOsIdentifier(binding.processName, observedProcess, os)) {
+      return fail(
+        "process_mismatch",
+        "the focused window's processName does not match the secret's expected processName",
+      );
+    }
+
+    if (binding.windowTitle !== undefined) {
+      if (typeof win.title !== "string" || win.title.length === 0) {
+        return fail(
+          "unverifiable_window_title",
+          "could not verify the focused window's title; refusing secret_fill",
+        );
+      }
+      if (win.title !== binding.windowTitle) {
+        return fail(
+          "window_title_mismatch",
+          "the focused window's title does not match the secret's expected windowTitle",
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      matchedWindow: {
+        app: win.app,
+        processName: observedProcess,
+        ...(win.title ? { title: win.title } : {}),
+      },
+    };
+  }
+
+  // Provider does not implement `list_windows`: fall back to `activeApp` ONLY
+  // when `windowTitle` is not required and `bundleId` verifies `processName`.
+  if (live.activeApp === undefined) {
+    return fail(
+      "unverifiable_window",
+      "this desk cannot inspect the focused window; refusing secret_fill",
+    );
+  }
+  if (binding.windowTitle !== undefined) {
+    return fail(
+      "unverifiable_window_title",
+      "this desk cannot verify windowTitle without list_windows; refusing secret_fill",
+    );
+  }
+  const active = live.activeApp;
+  if (!active || !active.bundleId || active.bundleId.trim().length === 0) {
+    return fail(
+      "unverifiable_process",
+      "could not verify processName from the focused application; refusing secret_fill",
+    );
+  }
+  if (!matchesOsIdentifier(binding.processName, active.bundleId, os)) {
+    return fail(
+      "process_mismatch",
+      "the focused application's process does not match the secret's expected processName",
+    );
+  }
+  return {
+    ok: true,
+    matchedWindow: {
+      app: active.name,
+      processName: active.bundleId,
+    },
+  };
+}
+
+/**
+ * Job-scoped scrubber that removes every resolved secret value (and common
+ * encodings of it) plus every one-time secret reference from emitted events,
+ * logs, errors, and screenshot mask metadata.
+ */
+export class SecretScrubber {
+  private readonly patterns: string[] = [];
+
+  /** Register a resolved secret value (as text or UTF-8 bytes) for scrubbing. */
+  registerSecret(secret: string | Uint8Array): void {
+    const raw = typeof secret === "string" ? secret : decoder.decode(secret);
+    if (raw.length === 0) return;
+    this.addPattern(raw);
+    const trimmed = raw.trim();
+    if (trimmed !== raw) this.addPattern(trimmed);
+    const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+    if (jsonEscaped !== raw) this.addPattern(jsonEscaped);
+    try {
+      const uriEncoded = encodeURIComponent(raw);
+      if (uriEncoded !== raw) this.addPattern(uriEncoded);
+    } catch {
+      // Unpaired surrogates: raw value is still registered.
+    }
+    if (raw.length >= MIN_SCRUB_PATTERN_LENGTH) {
+      const base64 = Buffer.from(raw, "utf8").toString("base64");
+      if (base64 !== raw) this.addPattern(base64);
+    }
+  }
+
+  /** Register a one-time secret reference so it never leaks into logs or errors. */
+  registerRef(ref: string): void {
+    const trimmed = ref.trim();
+    if (trimmed.length >= MIN_SCRUB_PATTERN_LENGTH) {
+      this.addPattern(trimmed);
+    }
+  }
+
+  private addPattern(pattern: string): void {
+    if (pattern.length < MIN_SCRUB_PATTERN_LENGTH) return;
+    if (this.patterns.includes(pattern)) return;
+    this.patterns.push(pattern);
+    if (this.patterns.length > MAX_SCRUB_PATTERNS) {
+      this.patterns.shift();
+    }
+    // Longest first so a longer secret containing a shorter substring is
+    // replaced whole instead of leaving fragments behind.
+    this.patterns.sort((a, b) => b.length - a.length);
+  }
+
+  /** Replace every registered secret/ref occurrence in `text`. */
+  scrubText(text: string): string {
+    if (this.patterns.length === 0 || text.length === 0) return text;
+    let out = text;
+    for (const pattern of this.patterns) {
+      if (out.includes(pattern)) {
+        out = out.split(pattern).join(SECRET_REDACTED);
+      }
+    }
+    return out;
+  }
+
+  /** Recursively scrub every string value and object key inside an arbitrary payload. */
+  scrubUnknown<T>(value: T): T {
+    if (this.patterns.length === 0) return value;
+    return this.walk(value, new WeakSet(), 0) as T;
+  }
+
+  private walk(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+    if (depth > 32) return SECRET_REDACTED;
+    if (typeof value === "string") return this.scrubText(value);
+    if (
+      value === null ||
+      value === undefined ||
+      typeof value !== "object" ||
+      value instanceof Uint8Array
+    ) {
+      return value;
+    }
+    if (value instanceof Error) {
+      return this.scrubText(value.message);
+    }
+    if (seen.has(value)) return SECRET_REDACTED;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.map((item) => this.walk(item, seen, depth + 1));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const cleanKey = this.scrubText(k);
+      out[cleanKey] = this.walk(v, seen, depth + 1);
+    }
+    return out;
+  }
+
+  /** Scrub every content field of a `DeskJobEvent` before it leaves the desk. */
+  scrubEvent(event: DeskJobEvent): DeskJobEvent {
+    if (this.patterns.length === 0) return event;
+    switch (event.kind) {
+      case "log":
+        return {
+          ...event,
+          message: this.scrubText(event.message),
+          ...(event.stepId !== undefined
+            ? { stepId: this.scrubText(event.stepId) }
+            : {}),
+        };
+      case "step_warning":
+        return {
+          ...event,
+          message: this.scrubText(event.message),
+        };
+      case "step_succeeded":
+        return {
+          ...event,
+          ...(event.resolvedBy !== undefined
+            ? { resolvedBy: this.scrubText(event.resolvedBy) }
+            : {}),
+        };
+      case "step_failed":
+        return {
+          ...event,
+          error: {
+            code: event.error.code,
+            message: this.scrubText(event.error.message),
+            ...(event.error.detail !== undefined
+              ? {
+                  detail: this.scrubUnknown(event.error.detail),
+                }
+              : {}),
+          },
+        };
+      case "checkpoint":
+        return {
+          ...event,
+          vars: this.scrubUnknown(event.vars),
+        };
+      case "finished":
+        return {
+          ...event,
+          ...(event.outputs !== undefined
+            ? { outputs: this.scrubUnknown(event.outputs) }
+            : {}),
+          ...(event.failedStep !== undefined
+            ? { failedStep: this.scrubText(event.failedStep) }
+            : {}),
+          ...(event.error !== undefined
+            ? {
+                error: {
+                  code: event.error.code,
+                  message: this.scrubText(event.error.message),
+                  ...(event.error.detail !== undefined
+                    ? { detail: this.scrubUnknown(event.error.detail) }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      case "screenshot":
+        return {
+          ...event,
+          stepId: this.scrubText(event.stepId),
+        };
+      default:
+        return event;
+    }
+  }
+
+  /** Scrub screenshot mask metadata (labels, titles, mask regions, notes). */
+  scrubMaskMetadata<T extends Record<string, unknown>>(metadata: T): T {
+    return this.scrubUnknown(metadata);
+  }
+
+  /** Drop all remembered secret patterns when the job ends. */
+  clear(): void {
+    this.patterns.length = 0;
+  }
+}
+
+export interface JobSecretResolverOptions {
+  jobId: string;
+  deskId: string;
+  bridge: () => JobBridge | null;
+  events: Pick<JobEvents, "waitStepStartedFlushed">;
+  activeStepId: () => string;
+  authorizedRef: (stepId: string) => string | undefined;
+  isFenced: () => boolean;
+  deadlineMs: number;
+  scrubber: SecretScrubber;
+  now?: () => number;
+}
+
+/**
+ * Job-scoped `desk-secret` resolver (contract section 7.4).
+ *
+ * Enforces:
+ * 1. Job scope (`jobId` + `deskId`, invalidated on `dispose()`).
+ * 2. Step binding (`stepId` must be the currently executing step and `ref`
+ *    must match that step's authorized reference).
+ * 3. Single use (every redeemed `ref` is marked consumed before awaiting the
+ *    bridge; re-redeeming a spent ref fails closed with `SECRET_UNAVAILABLE`).
+ * 4. Post-`step_started` flush ordering (waits for `step_started` to leave on
+ *    the live bridge connection and verifies the connection epoch did not
+ *    change before sending `desk.secret.redeem`).
+ * 5. Expiry, fencing, and abort checks before and after redemption.
+ * 6. Mutable `Uint8Array` buffer zeroing on release or disposal.
+ */
+export class JobSecretResolver implements DeskSecretResolver {
+  private closed = false;
+  private readonly consumedRefs = new Set<string>();
+  private readonly liveBuffers = new Set<Uint8Array>();
+  private readonly now: () => number;
+
+  constructor(private readonly options: JobSecretResolverOptions) {
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** Whether `ref` has already been consumed in this job. */
+  isConsumed(ref: string): boolean {
+    return this.consumedRefs.has(ref);
+  }
+
+  /** Redeem a one-time secret reference into a zeroable mutable byte buffer. */
+  async redeem(request: {
+    ref: string;
+    stepId: string;
+    signal?: AbortSignal;
+    stepDeadlineMs?: number;
+  }): Promise<SecretRedeemResult> {
+    const fail = (
+      reason: SecretRedeemFailureReason,
+      message: string,
+    ): SecretRedeemResult => ({
+      ok: false,
+      code: "SECRET_UNAVAILABLE",
+      reason,
+      message,
+    });
+
+    const ref = request.ref;
+    const stepId = request.stepId;
+    if (ref.length > 0) this.options.scrubber.registerRef(ref);
+
+    if (this.closed) {
+      return fail("resolver_closed", "the secret resolver for this job ended");
+    }
+    if (request.signal?.aborted) {
+      return fail("aborted", "secret redemption was aborted");
+    }
+    if (this.options.isFenced()) {
+      return fail("fenced", "the desk lease was fenced out before redemption");
+    }
+    if (this.expired(request.stepDeadlineMs)) {
+      return fail("expired", "the secret reference has expired");
+    }
+    const activeStep = this.options.activeStepId();
+    if (!stepId || !activeStep || stepId !== activeStep) {
+      return fail(
+        "step_mismatch",
+        "secret reference may only be redeemed by its active step",
+      );
+    }
+    const expectedRef = this.options.authorizedRef(stepId);
+    if (!expectedRef || !ref || ref !== expectedRef) {
+      return fail(
+        "ref_mismatch",
+        "no authorized secret reference matches this step",
+      );
+    }
+    if (this.consumedRefs.has(ref)) {
+      return fail(
+        "already_redeemed",
+        "one-time secret reference was already redeemed",
+      );
+    }
+
+    // Wait for `step_started` to flush on the live bridge connection BEFORE
+    // sending `desk.secret.redeem` (contract section 7.4).
+    const flushed = await this.options.events.waitStepStartedFlushed(
+      stepId,
+      request.signal,
+    );
+    if (!flushed.flushed) {
+      return fail(
+        flushed.reason,
+        "step_started was not flushed before secret redemption",
+      );
+    }
+
+    // Re-check every invariant after the async flush wait (no TOCTOU / race).
+    if (this.closed) {
+      return fail("resolver_closed", "the secret resolver for this job ended");
+    }
+    if (request.signal?.aborted) {
+      return fail("aborted", "secret redemption was aborted");
+    }
+    if (this.options.isFenced()) {
+      return fail("fenced", "the desk lease was fenced out before redemption");
+    }
+    if (this.expired(request.stepDeadlineMs)) {
+      return fail("expired", "the secret reference has expired");
+    }
+    if (this.options.activeStepId() !== stepId) {
+      return fail("step_mismatch", "active step changed before redemption");
+    }
+    if (this.options.authorizedRef(stepId) !== ref) {
+      return fail("ref_mismatch", "authorized secret reference changed");
+    }
+    if (this.consumedRefs.has(ref)) {
+      return fail(
+        "already_redeemed",
+        "one-time secret reference was already redeemed",
+      );
+    }
+
+    const bridge = this.options.bridge();
+    if (!bridge || typeof bridge.redeemSecret !== "function") {
+      return fail(
+        "no_bridge",
+        "this agent cannot redeem secret references over the bridge",
+      );
+    }
+    if (bridge.connectionEpoch() !== flushed.epoch) {
+      return fail(
+        "connection_changed",
+        "the bridge connection changed after step_started flushed",
+      );
+    }
+
+    // Mark single-use synchronously before awaiting the network call so two
+    // concurrent callers can never double-redeem the same reference.
+    this.consumedRefs.add(ref);
+
+    let raw: DeskSecretRedeemResponse | string | Uint8Array | null;
+    try {
+      raw = await bridge.redeemSecret(
+        { jobId: this.options.jobId, ref, stepId },
+        request.signal,
+      );
+    } catch {
+      return fail("redeem_failed", "secret redemption failed over the bridge");
+    }
+
+    let secretBytes: Uint8Array | null = null;
+    try {
+      const parsed = this.extractPayload(raw);
+      if (!parsed.ok) {
+        return fail(parsed.reason, parsed.message);
+      }
+      secretBytes = parsed.bytes;
+
+      // Always register with scrubber immediately so even a post-redeem
+      // refusal cannot leak bytes through any later message or log.
+      this.options.scrubber.registerSecret(secretBytes);
+
+      if (
+        this.closed ||
+        request.signal?.aborted ||
+        this.options.isFenced() ||
+        this.options.activeStepId() !== stepId
+      ) {
+        zeroBuffer(secretBytes);
+        return fail(
+          this.closed
+            ? "resolver_closed"
+            : request.signal?.aborted
+              ? "aborted"
+              : this.options.isFenced()
+                ? "fenced"
+                : "step_mismatch",
+          "secret redemption was cancelled before delivery",
+        );
+      }
+      if (this.expired(request.stepDeadlineMs, parsed.expiresAtMs)) {
+        zeroBuffer(secretBytes);
+        return fail("expired", "the secret reference has expired");
+      }
+
+      const bytes = secretBytes;
+      secretBytes = null;
+      this.liveBuffers.add(bytes);
+      let zeroed = false;
+      const zero = () => {
+        if (zeroed) return;
+        zeroed = true;
+        zeroBuffer(bytes);
+        this.liveBuffers.delete(bytes);
+      };
+      return {
+        ok: true,
+        bytes,
+        ...(parsed.expectedWindow !== undefined
+          ? { expectedWindow: parsed.expectedWindow }
+          : {}),
+        ...(parsed.expiresAtMs !== undefined
+          ? { expiresAtMs: parsed.expiresAtMs }
+          : {}),
+        zero,
+      };
+    } finally {
+      if (secretBytes) zeroBuffer(secretBytes);
+    }
+  }
+
+  /**
+   * `DeskSecretResolver` compatibility for providers (such as `desk-browser`)
+   * that look up the `"desk-secret"` provider and expect `Promise<string | null>`.
+   */
+  async resolve(
+    secretRef: string,
+    request: { origin: string; deskId: string; stepId?: string },
+  ): Promise<string | null> {
+    if (this.closed || request.deskId !== this.options.deskId) return null;
+    const stepId = request.stepId ?? this.options.activeStepId();
+    const redeemed = await this.redeem({ ref: secretRef, stepId });
+    if (!redeemed.ok) return null;
+    try {
+      return decoder.decode(redeemed.bytes);
+    } finally {
+      redeemed.zero();
+    }
+  }
+
+  /** End this job's resolver and immediately zero any still-live secret buffers. */
+  dispose(): void {
+    this.closed = true;
+    for (const buf of this.liveBuffers) {
+      zeroBuffer(buf);
+    }
+    this.liveBuffers.clear();
+  }
+
+  private expired(
+    stepDeadlineMs?: number,
+    serverExpiresAtMs?: number,
+  ): boolean {
+    const now = this.now();
+    if (now >= this.options.deadlineMs) return true;
+    if (stepDeadlineMs !== undefined && now >= stepDeadlineMs) return true;
+    if (serverExpiresAtMs !== undefined && now >= serverExpiresAtMs) {
+      return true;
+    }
+    return false;
+  }
+
+  private extractPayload(
+    raw: DeskSecretRedeemResponse | string | Uint8Array | null,
+  ):
+    | {
+        ok: true;
+        bytes: Uint8Array;
+        expectedWindow?: DesktopWindowBinding;
+        expiresAtMs?: number;
+      }
+    | { ok: false; reason: SecretRedeemFailureReason; message: string } {
+    if (raw === null || raw === undefined) {
+      return {
+        ok: false,
+        reason: "redeem_refused",
+        message: "secret reference was refused",
+      };
+    }
+    if (typeof raw === "string" || raw instanceof Uint8Array) {
+      const bytes = encodeSecretBytes(raw);
+      if (raw instanceof Uint8Array) zeroBuffer(raw);
+      return this.checkSecretSize(bytes);
+    }
+    if (typeof raw !== "object") {
+      return {
+        ok: false,
+        reason: "redeem_refused",
+        message: "secret redemption returned an invalid response",
+      };
+    }
+    if (raw.ok === false || raw.error !== undefined) {
+      return {
+        ok: false,
+        reason: "redeem_refused",
+        message: "secret reference was refused by the server",
+      };
+    }
+    if (raw.ok !== undefined && raw.ok !== true) {
+      return {
+        ok: false,
+        reason: "redeem_refused",
+        message: "secret redemption returned an invalid status",
+      };
+    }
+    const rawValue = raw.value;
+    if (typeof rawValue !== "string" && !(rawValue instanceof Uint8Array)) {
+      return {
+        ok: false,
+        reason: "empty_secret",
+        message: "secret redemption returned no value",
+      };
+    }
+    const bytes = encodeSecretBytes(rawValue);
+    if (rawValue instanceof Uint8Array) zeroBuffer(rawValue);
+
+    const sized = this.checkSecretSize(bytes);
+    if (!sized.ok) {
+      zeroBuffer(bytes);
+      return sized;
+    }
+
+    let expiresAtMs: number | undefined;
+    if (raw.expiresAtMs !== undefined) {
+      if (
+        typeof raw.expiresAtMs !== "number" ||
+        !Number.isFinite(raw.expiresAtMs) ||
+        raw.expiresAtMs <= 0
+      ) {
+        zeroBuffer(bytes);
+        return {
+          ok: false,
+          reason: "expired",
+          message: "secret redemption returned an invalid expiry",
+        };
+      }
+      expiresAtMs = raw.expiresAtMs;
+    }
+
+    let expectedWindow: DesktopWindowBinding | undefined;
+    if (raw.expectedWindow !== undefined) {
+      const parsedWindow = parseDesktopWindowBinding(raw.expectedWindow);
+      if (!parsedWindow.ok) {
+        zeroBuffer(bytes);
+        return {
+          ok: false,
+          reason: "invalid_window_binding",
+          message: parsedWindow.message,
+        };
+      }
+      expectedWindow = parsedWindow.value;
+    }
+
+    return {
+      ok: true,
+      bytes,
+      ...(expectedWindow !== undefined ? { expectedWindow } : {}),
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+    };
+  }
+
+  private checkSecretSize(
+    bytes: Uint8Array,
+  ):
+    | { ok: true; bytes: Uint8Array }
+    | { ok: false; reason: SecretRedeemFailureReason; message: string } {
+    if (bytes.byteLength === 0) {
+      return {
+        ok: false,
+        reason: "empty_secret",
+        message: "secret redemption returned an empty value",
+      };
+    }
+    if (bytes.byteLength > MAX_SECRET_BYTES) {
+      return {
+        ok: false,
+        reason: "secret_too_large",
+        message: "secret value exceeds maximum allowed size",
+      };
+    }
+    return { ok: true, bytes };
+  }
+}

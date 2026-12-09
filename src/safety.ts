@@ -239,7 +239,11 @@ type SubjectErrorCode =
 
 /** The answer of the `desk` / `remote` service to one action. */
 export type DeskRemoteResult = Omit<DeskActResult, "error"> & {
-  error?: { code: DeskErrorCode | SubjectErrorCode; message: string };
+  error?: {
+    code: DeskErrorCode | SubjectErrorCode;
+    message: string;
+    detail?: Record<string, unknown>;
+  };
 };
 
 /** Who a remote request acts for: a Steward, or a FluidGrids subject. */
@@ -1170,6 +1174,9 @@ export class DeskSafety {
 
   /** Record a request for the person to approve, and say so once. */
   private askForConsent(requester: DeskRequester, reason: string): void {
+    // Disjoint app intersection is a runtime scope refusal on an already
+    // approved subject, not a new consent request to queue for approval.
+    if (reason === "APPS_NOT_APPROVED") return;
     if (!this.recordPending(requester)) return;
     this.options.logger?.warn(
       `${printable(labelOf(requester))} asks to use this machine; check the request with 'vibe desk status' and approve it there`,
@@ -1198,7 +1205,9 @@ export class DeskSafety {
             ? `${who} has a new version; the person at this machine must approve it`
             : reason === "GRANT_CHANGED"
               ? `the grant for ${who} changed; the person at this machine must approve it again`
-              : `the person at this machine has not approved ${who}`,
+              : reason === "APPS_NOT_APPROVED"
+                ? `none of the apps requested by ${who} are on the approved list`
+                : `the person at this machine has not approved ${who}`,
       };
     }
     return {

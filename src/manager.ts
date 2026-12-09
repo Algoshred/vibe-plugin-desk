@@ -660,6 +660,11 @@ export class DeskManager {
     return hooks.activeApp(signal);
   }
 
+  /** True when the provider reports the frontmost app (`activeApp` hook). */
+  hasActiveApp(pluginName: string): boolean {
+    return typeof this.hooksOf(pluginName)?.activeApp === "function";
+  }
+
   /** True when the provider honours `context.appScope` (BOFF-18156). */
   enforcesAppScope(pluginName: string): boolean {
     return this.hooksOf(pluginName)?.enforcesAppScope === true;

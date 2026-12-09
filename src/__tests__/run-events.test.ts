@@ -272,4 +272,83 @@ describe("LocalJobLog", () => {
     expect(heard).toEqual(["screenshot", "finished"]);
     expect(local.list()).toEqual([{ jobId: "j", seq: 2, event: finished }]);
   });
+
+  it("tracks step_started flush state and applies optional scrub hook", async () => {
+    const local = new LocalJobLog("j", undefined, (event) =>
+      event.kind === "log"
+        ? {
+            ...event,
+            message: event.message.replaceAll("SECRET", "[REDACTED]"),
+          }
+        : event,
+    );
+    expect(await local.waitStepStartedFlushed("s1")).toEqual({
+      flushed: false,
+      reason: "step_started_not_emitted",
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(await local.waitStepStartedFlushed("s1", aborted.signal)).toEqual({
+      flushed: false,
+      reason: "aborted",
+    });
+    local.push(started("s1"));
+    expect(await local.waitStepStartedFlushed("s1")).toEqual({
+      flushed: true,
+      epoch: 0,
+    });
+    local.push(log("value is SECRET"));
+    expect(local.list().at(-1)?.event).toMatchObject({
+      kind: "log",
+      message: "value is [REDACTED]",
+    });
+  });
+});
+
+describe("JobOutbox secret flush ordering and scrubbing", () => {
+  it("resolves waitStepStartedFlushed after step_started leaves on the live connection", async () => {
+    const { outbox, sent, state, pass } = setup();
+    expect(await outbox.waitStepStartedFlushed("s1")).toEqual({
+      flushed: false,
+      reason: "step_started_not_emitted",
+    });
+    // Send one event so spacing holds step_started in queue.
+    outbox.push(log("first"));
+    outbox.push(started("s1"));
+    expect(sent).toHaveLength(1);
+    const waiting = outbox.waitStepStartedFlushed("s1");
+    pass(OUTBOX_LIMITS.spacingMs);
+    expect(await waiting).toEqual({ flushed: true, epoch: 1 });
+
+    // Confirm delivery and evict from entries (two ticks: answer then prune),
+    // then reconnect on epoch 2 -> waitStepStartedFlushed fails closed instead of hanging!
+    pass(OUTBOX_LIMITS.spacingMs * 2);
+    state.epoch = 2;
+    expect(await outbox.waitStepStartedFlushed("s1")).toEqual({
+      flushed: false,
+      reason: "step_started_not_flushed",
+    });
+    outbox.close();
+  });
+
+  it("forwards redeemSecret in jobBridge when present", async () => {
+    const calls: unknown[] = [];
+    const bridge = jobBridge({
+      publishJobEvent: () => "sent",
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async (req: unknown) => {
+        calls.push(req);
+        return { ok: true, value: "pw" };
+      },
+    });
+    expect(typeof bridge?.redeemSecret).toBe("function");
+    const res = await bridge?.redeemSecret?.({
+      jobId: "j1",
+      ref: "sr_1",
+      stepId: "s1",
+    });
+    expect(res).toEqual({ ok: true, value: "pw" });
+    expect(calls).toEqual([{ jobId: "j1", ref: "sr_1", stepId: "s1" }]);
+  });
 });

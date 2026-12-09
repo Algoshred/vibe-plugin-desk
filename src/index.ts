@@ -55,6 +55,7 @@ import { createDeskRoutes } from "./routes.js";
 import { DeskRunner } from "./run.js";
 import { jobBridge } from "./run-events.js";
 import { DeskSafety, SESSION_FILE } from "./safety.js";
+import { DESK_SECRET_PROVIDER_TYPE } from "./secret.js";
 import { createDeskStreamService } from "./stream.js";
 
 const PLUGIN_NAME = "desk";
@@ -244,6 +245,14 @@ export const createPlugin: VibePluginFactory = (
         "kill",
         kill,
       );
+      // Job-scoped `desk-secret` provider (P2-17c, BOFF-19880): serves
+      // one-time secret references for the active job on `desk-browser` and
+      // other providers that resolve secrets through the registry.
+      hostServices.serviceRegistry?.registerProvider?.(
+        DESK_SECRET_PROVIDER_TYPE,
+        runner.secretResolverProvider(),
+        PLUGIN_NAME,
+      );
     },
     onShutdown: (context?: PluginStopContext) => {
       streams.stopAll("plugin_stopped");
@@ -322,13 +331,46 @@ export {
 } from "./recorder.js";
 export { isSecretField, RecordingMask } from "./record-mask.js";
 export { DeskRunner, RUN_LIMITS } from "./run.js";
-export { type JobBridge, JobOutbox, OUTBOX_LIMITS } from "./run-events.js";
-export type {
-  PendingSubject,
-  RobotEnrolment,
-  SubjectApproval,
-  SubjectKind,
-  SubjectRef,
+export {
+  type DeskSecretRedeemRequest,
+  type DeskSecretRedeemResponse,
+  type JobBridge,
+  JobOutbox,
+  OUTBOX_LIMITS,
+  type StepStartedFlushResult,
+} from "./run-events.js";
+export {
+  DESK_SECRET_PROVIDER_TYPE,
+  type DeskSecretResolver,
+  desktopOsOf,
+  type DesktopOs,
+  type DesktopWindowBinding,
+  encodeSecretBytes,
+  formatDesktopWindowBindingUri,
+  JobSecretResolver,
+  type JobSecretResolverOptions,
+  type LiveDesktopState,
+  MAX_BINDING_CHARS,
+  MAX_SECRET_BYTES,
+  parseDesktopWindowBinding,
+  SECRET_REDACTED,
+  type SecretRedeemFailureReason,
+  type SecretRedeemResult,
+  SecretScrubber,
+  verifyDesktopWindowBinding,
+  type WindowBindingFailureReason,
+  type WindowBindingVerdict,
+  withSecretBytes,
+  zeroBuffer,
+} from "./secret.js";
+export {
+  intersectApps,
+  normalizeApps,
+  type PendingSubject,
+  type RobotEnrolment,
+  type SubjectApproval,
+  type SubjectKind,
+  type SubjectRef,
 } from "./subjects.js";
 export {
   DESK_SESSION_TOPIC,

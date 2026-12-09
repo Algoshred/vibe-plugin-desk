@@ -91,7 +91,37 @@ export interface SubjectPermit {
 
 export type SubjectVerdict =
   | { ok: true; permit: SubjectPermit }
-  | { ok: false; reason: "NOT_APPROVED" | "VERSION_CHANGED" | "GRANT_CHANGED" };
+  | {
+      ok: false;
+      reason:
+        | "NOT_APPROVED"
+        | "VERSION_CHANGED"
+        | "GRANT_CHANGED"
+        | "APPS_NOT_APPROVED";
+    };
+
+const MAX_APPS = 64;
+const MAX_FIELD = 256;
+
+/** Lower-cased, trimmed, deduplicated, bounded. */
+export function normalizeApps(apps: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const app of apps) {
+    const v = app.trim().toLowerCase();
+    if (v && v.length <= MAX_FIELD) out.add(v);
+    if (out.size >= MAX_APPS) break;
+  }
+  return [...out].sort();
+}
+
+/** Normalized intersection of two app lists; never widens beyond either list. */
+export function intersectApps(
+  allowed: readonly string[],
+  requested: readonly string[],
+): string[] {
+  const allowedSet = new Set(normalizeApps(allowed));
+  return normalizeApps(requested).filter((app) => allowedSet.has(app));
+}
 
 const REF = /^[A-Za-z0-9._:-]{1,256}$/;
 const VERSION = /^[A-Za-z0-9._:+-]{1,64}$/;
@@ -173,23 +203,32 @@ export function checkSubjectConsent(
   approval: SubjectApproval | undefined,
   robot: RobotEnrolment | undefined,
 ): SubjectVerdict {
+  const hasAskedApps = subject.apps.length > 0;
+  const asked = normalizeApps(subject.apps);
   // A grant means a person's private machine: its owner decides here too, so
   // an enrolment left from an earlier life of the machine does not answer.
   if (robot && subject.kind === "workflow" && subject.grantId === undefined) {
-    const asked = subject.apps.map((a) => a.trim().toLowerCase());
-    const allowed = robot.apps;
+    if (hasAskedApps && asked.length === 0) {
+      return { ok: false, reason: "APPS_NOT_APPROVED" };
+    }
+    const allowed =
+      robot.apps === undefined ? undefined : normalizeApps(robot.apps);
+    let effectiveApps: string[] | null;
+    if (allowed === undefined) {
+      effectiveApps = hasAskedApps ? asked : null;
+    } else if (hasAskedApps) {
+      effectiveApps = intersectApps(allowed, asked);
+      if (effectiveApps.length === 0) {
+        return { ok: false, reason: "APPS_NOT_APPROVED" };
+      }
+    } else {
+      effectiveApps = allowed;
+    }
     return {
       ok: true,
       permit: {
         name: subject.name,
-        apps:
-          allowed === undefined
-            ? asked.length > 0
-              ? asked
-              : null
-            : asked.length > 0
-              ? allowed.filter((a) => asked.includes(a))
-              : [...allowed],
+        apps: effectiveApps,
         shell: robot.shell === true,
         revision: robot.revision,
       },
@@ -205,11 +244,33 @@ export function checkSubjectConsent(
   ) {
     return { ok: false, reason: "GRANT_CHANGED" };
   }
+  const approvedApps = normalizeApps(approval.apps);
+  if (hasAskedApps) {
+    // Private-agent per-subject approval: intersect approval.apps with
+    // subject.apps so a request can only narrow, never widen, and disjoint
+    // lists fail closed (BOFF-19529 / BOFF-19880).
+    if (asked.length === 0) {
+      return { ok: false, reason: "APPS_NOT_APPROVED" };
+    }
+    const effectiveApps = intersectApps(approvedApps, asked);
+    if (effectiveApps.length === 0) {
+      return { ok: false, reason: "APPS_NOT_APPROVED" };
+    }
+    return {
+      ok: true,
+      permit: {
+        name: approval.name,
+        apps: effectiveApps,
+        shell: approval.shell === true,
+        revision: approval.revision,
+      },
+    };
+  }
   return {
     ok: true,
     permit: {
       name: approval.name,
-      apps: [...approval.apps],
+      apps: approvedApps,
       shell: approval.shell === true,
       revision: approval.revision,
     },
