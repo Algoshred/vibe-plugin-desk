@@ -96,6 +96,43 @@ describe("PNG round trip", () => {
     ).toBe(16);
   });
 
+  it("enforces strict PNG structure, CRCs, chunk caps, and bounded encode output", () => {
+    const valid = encodePng(gradient(8, 8));
+    expect(
+      decodePng(valid, { ...SCREEN_PNG_LIMITS, strict: true, maxChunks: 10 })
+        .width,
+    ).toBe(8);
+    expect(() =>
+      decodePng(valid, { ...SCREEN_PNG_LIMITS, maxChunks: 2 }),
+    ).toThrow("too many chunks");
+
+    // Corrupt a CRC byte in the IHDR chunk -> rejected under strict mode.
+    const badCrc = valid.slice();
+    badCrc[32] = (badCrc[32]! ^ 0xff) & 0xff;
+    expect(() =>
+      decodePng(badCrc, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("checksum");
+
+    // Trailing data after IEND -> rejected under strict mode.
+    const trailing = new Uint8Array(
+      Buffer.concat([valid, Buffer.from("JUNK")]),
+    );
+    expect(() =>
+      decodePng(trailing, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("trailing data");
+
+    // Missing IEND terminator -> rejected under strict mode.
+    const truncated = valid.subarray(0, valid.length - 12);
+    expect(() =>
+      decodePng(truncated, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("IEND");
+
+    // Bounded encode output refuses when compressed output exceeds maxOutputLength.
+    expect(() =>
+      encodePng(gradient(32, 32), { level: 1, maxOutputLength: 8 }),
+    ).toThrow("size budget");
+  });
+
   it("decodes greyscale as RGB", () => {
     const decoded = decodePng(solidPng(4, 3, 200), SCREEN_PNG_LIMITS);
     expect(decoded.rgb.length).toBe(4 * 3 * 3);

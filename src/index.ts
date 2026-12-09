@@ -389,6 +389,7 @@ export {
   supportsVisionCaptureCheck,
   VISION_MAX_DECODED_BYTES,
   VISION_MAX_PNG_BYTES,
+  VISION_MAX_PNG_CHUNKS,
   VISION_SCREEN_LIMITS,
   type VisionCaptureCheck,
   type VisionCaptureVerdict,

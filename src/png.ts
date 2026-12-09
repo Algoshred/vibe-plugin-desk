@@ -28,12 +28,20 @@ export interface PngLimits {
   maxPixels: number;
   /** Maximum compressed PNG input size in bytes. */
   maxBytes?: number;
+  /** Maximum number of PNG chunks permitted (guards against chunk-flood DoS). */
+  maxChunks?: number;
   /**
    * Maximum decoded working-memory bytes across inflate, unfilter, and RGB
    * buffers (accounting for channel count and bit depth), checked from IHDR
    * before allocating any pixel buffer.
    */
   maxDecodedBytes?: number;
+  /**
+   * Strict PNG structure validation: verify every chunk CRC-32, require a
+   * terminal IEND with no trailing bytes, require at most one PLTE before
+   * IDAT, and require contiguous IDAT chunks.
+   */
+  strict?: boolean;
 }
 
 /**
@@ -107,6 +115,22 @@ export function estimateDecodedBytes(
   return Math.max(sampleBytes, rawBytes + unfilteredBytes + rgbBytes);
 }
 
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const byte of bytes) c = CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
   if (limits.maxBytes !== undefined && png.byteLength > limits.maxBytes) {
     throw new PngError("the PNG file is too large");
@@ -118,16 +142,33 @@ function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
   let header: Header | null = null;
   let palette: Uint8Array | null = null;
   const parts: Uint8Array[] = [];
+  let sawIend = false;
+  let idatEnded = false;
+  let chunkCount = 0;
   let offset = 8;
   while (offset + 12 <= png.length) {
+    chunkCount += 1;
+    if (limits.maxChunks !== undefined && chunkCount > limits.maxChunks) {
+      throw new PngError("the PNG file has too many chunks");
+    }
     const length = view.getUint32(offset);
     const type = view.getUint32(offset + 4);
     const start = offset + 8;
     if (length > png.length - start - 4) {
       throw new PngError("a chunk is cut off");
     }
+    if (limits.strict) {
+      const expectedCrc = view.getUint32(start + length);
+      const actualCrc = crc32(png.subarray(offset + 4, start + length));
+      if (actualCrc !== expectedCrc) {
+        throw new PngError("a PNG chunk failed checksum verification");
+      }
+    }
     if (header === null && type !== 0x49484452) {
       throw new PngError("the header is missing");
+    }
+    if (limits.strict && parts.length > 0 && type !== 0x49444154) {
+      idatEnded = true;
     }
     switch (type) {
       case 0x49484452: {
@@ -168,18 +209,38 @@ function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
         break;
       }
       case 0x504c5445: // PLTE
+        if (limits.strict && (palette !== null || parts.length > 0)) {
+          throw new PngError("invalid palette chunk order");
+        }
+        if (limits.strict && (length === 0 || length % 3 !== 0)) {
+          throw new PngError("invalid palette chunk length");
+        }
         palette = png.subarray(start, start + length);
         break;
       case 0x49444154: // IDAT
+        if (limits.strict && idatEnded) {
+          throw new PngError("non-contiguous image data chunks");
+        }
         parts.push(png.subarray(start, start + length));
         break;
       case 0x49454e44: // IEND
+        if (limits.strict && length !== 0) {
+          throw new PngError("invalid IEND chunk");
+        }
+        sawIend = true;
+        offset = start + length + 4;
+        if (limits.strict && offset !== png.length) {
+          throw new PngError("trailing data after IEND chunk");
+        }
         offset = png.length;
         continue;
       default:
         break;
     }
     offset = start + length + 4;
+  }
+  if (limits.strict && (!sawIend || offset !== png.length)) {
+    throw new PngError("the PNG file is missing a valid IEND terminator");
   }
   if (header === null || parts.length === 0) {
     throw new PngError("the image has no data");
@@ -292,22 +353,6 @@ export function decodePng(png: Uint8Array, limits: PngLimits): Raster {
   return { width, height, rgb };
 }
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff;
-  for (const byte of bytes) c = CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 function chunk(type: string, data: Uint8Array): Uint8Array {
   const out = new Uint8Array(12 + data.length);
   const view = new DataView(out.buffer);
@@ -321,7 +366,7 @@ function chunk(type: string, data: Uint8Array): Uint8Array {
 /** Encode an RGB raster as a canonical 8-bit RGB PNG, without filters. */
 export function encodePng(
   raster: Raster,
-  options?: { level?: number },
+  options?: { level?: number; maxOutputLength?: number },
 ): Uint8Array {
   const { width, height, rgb } = raster;
   if (width < 1 || height < 1 || rgb.length !== width * height * 3) {
@@ -338,14 +383,27 @@ export function encodePng(
     raw[y * (stride + 1)] = 0; // filter: none
     raw.set(rgb.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
   }
-  const compressed =
-    options?.level !== undefined
-      ? deflateSync(raw, { level: options.level })
-      : deflateSync(raw);
+  const deflateOpts =
+    options?.level !== undefined || options?.maxOutputLength !== undefined
+      ? {
+          ...(options.level !== undefined ? { level: options.level } : {}),
+          ...(options.maxOutputLength !== undefined
+            ? { maxOutputLength: options.maxOutputLength }
+            : {}),
+        }
+      : undefined;
+  let compressed: Uint8Array;
+  try {
+    compressed = new Uint8Array(
+      deflateOpts ? deflateSync(raw, deflateOpts) : deflateSync(raw),
+    );
+  } catch {
+    throw new PngError("the encoded PNG exceeds the size budget");
+  }
   const parts = [
     Uint8Array.from(SIGNATURE),
     chunk("IHDR", header),
-    chunk("IDAT", new Uint8Array(compressed)),
+    chunk("IDAT", compressed),
     chunk("IEND", new Uint8Array()),
   ];
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));

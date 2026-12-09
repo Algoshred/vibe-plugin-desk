@@ -63,7 +63,23 @@ function dir(): string {
   return d;
 }
 
-/** Build a synthetic PNG with arbitrary header fields, extra chunks and optional trailing bytes. */
+const TEST_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function testCrc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const byte of bytes) c = TEST_CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** Build a synthetic PNG with valid CRCs, arbitrary header fields, extra chunks and optional trailing bytes. */
 function customPng(
   header: {
     width: number;
@@ -86,6 +102,7 @@ function customPng(
     v.setUint32(0, data.length);
     out.set(new TextEncoder().encode(type), 4);
     out.set(data, 8);
+    v.setUint32(8 + data.length, testCrc32(out.subarray(4, 8 + data.length)));
     return out;
   };
   const parts = [
@@ -191,7 +208,18 @@ function createMockVisionProvider(
       });
       if (captureCheck) log.lastCaptureCheck = captureCheck;
 
-      const refs = new Map<string, { x: number; y: number; name?: string }>();
+      const refsByDesk = new Map<
+        string,
+        Map<string, { x: number; y: number; name?: string }>
+      >();
+      const refsFor = (deskId: string) => {
+        let map = refsByDesk.get(deskId);
+        if (!map) {
+          map = new Map();
+          refsByDesk.set(deskId, map);
+        }
+        return map;
+      };
       let counter = 0;
 
       const offersVision = () =>
@@ -340,6 +368,7 @@ function createMockVisionProvider(
           };
         },
         async act(action, context): Promise<DeskBackendResult> {
+          const refs = refsFor(context.deskId);
           const target = targetOf(action);
           if (!target || !isVisionTarget(target)) {
             if (action.type === "snapshot" || action.type === "find") {
@@ -723,6 +752,18 @@ describe("vision provider type guard and eligibility", () => {
     ).toBe(false);
     expect(
       supportsVisionCaptureCheck(
+        createDeskProvider("windows", { enforcesAppScope: true, v2Only: true })
+          .backend,
+      ),
+    ).toBe(false);
+    expect(
+      supportsVisionCaptureCheck(
+        createDeskProvider("macos", { enforcesAppScope: true, v2Only: true })
+          .backend,
+      ),
+    ).toBe(false);
+    expect(
+      supportsVisionCaptureCheck(
         createDeskProvider("browser", { enforcesAppScope: true }).backend,
       ),
     ).toBe(false);
@@ -944,7 +985,7 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
     expect(found.ok).toBe(true);
     expect(found.provenance).toBe("UNTRUSTED");
     const ref = found.matches?.[0]?.ref;
-    expect(ref).toBe("vis:1");
+    expect(ref).toMatch(/^vis:g\d+:1$/);
 
     const clicked = await manager.act(
       {
@@ -962,14 +1003,31 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
     // Wrapped exactly once for the same (provider, vision) pair.
     expect(visionMock?.log.wrappedCalls).toHaveLength(1);
 
-    // Reloading desk-vision wraps fresh and invalidates old vis:* refs while
-    // the desk guard keeps its fencing token.
+    // Reloading desk-vision wraps fresh with a new generation so even after
+    // the new wrapper issues its own first ref (`vis:g<n+1>:1`), the old ref
+    // CANNOT alias onto it, while the desk guard keeps its fencing token.
     const reloaded = createMockVisionProvider({ ocrVersion: "5.4.0" });
     h.host.serviceRegistry?.registerProvider?.(
       DESK_VISION_PROVIDER_TYPE,
       reloaded.provider,
       DESK_VISION_PLUGIN_NAME,
     );
+    const freshFound = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "k-new-find",
+        timeoutMs: 5_000,
+        action: { type: "find", target: SAMPLE_IMAGE_TARGET },
+      },
+      pluginName,
+    );
+    expect(freshFound.ok).toBe(true);
+    const freshRef = freshFound.matches?.[0]?.ref;
+    expect(freshRef).toMatch(/^vis:g\d+:1$/);
+    expect(freshRef).not.toBe(ref);
+
     const staleRef = await manager.act(
       {
         deskId: "d1",
@@ -986,14 +1044,69 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
     expect(await manager.fenceOf("d1", pluginName)).toBe(1n);
   });
 
-  it("enforces desk guard fencing, idempotency, kill switch, and consent around vision actions", async () => {
-    const { desk, manager, pluginName } = await setupManager({
+  it("isolates vision refs across app scopes and leases (no cross-scope or cross-lease recall)", async () => {
+    const { manager, pluginName } = await setupManager({
+      kind: "x11",
+      enforcesAppScope: true,
+      withVision: true,
+    });
+    const foundA = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "scope-find-a",
+        timeoutMs: 5_000,
+        action: { type: "find", target: SAMPLE_OCR_TARGET },
+      },
+      pluginName,
+      { appScope: { apps: ["app-a"] } },
+    );
+    expect(foundA.ok).toBe(true);
+    const refA = foundA.matches![0]!.ref;
+
+    // Recalling refA under a DIFFERENT appScope must fail TARGET_NOT_FOUND.
+    const crossScope = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "scope-get-b",
+        timeoutMs: 5_000,
+        action: { type: "get", what: "text", target: { by: "ref", ref: refA } },
+      },
+      pluginName,
+      { appScope: { apps: ["app-b"] } },
+    );
+    expect(crossScope.ok).toBe(false);
+    expect(crossScope.error?.code).toBe("TARGET_NOT_FOUND");
+
+    // Raising the fence invalidates refA even under the same appScope.
+    await manager.raiseFence("d1", "2", pluginName);
+    const crossLease = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "2",
+        idempotencyKey: "lease-get-a",
+        timeoutMs: 5_000,
+        action: { type: "get", what: "text", target: { by: "ref", ref: refA } },
+      },
+      pluginName,
+      { appScope: { apps: ["app-a"] } },
+    );
+    expect(crossLease.ok).toBe(false);
+    expect(crossLease.error?.code).toBe("TARGET_NOT_FOUND");
+  });
+
+  it("enforces desk guard fencing, idempotency, kill switch, consent, concurrent dedup, and mid-flight takeover abort", async () => {
+    const { h, desk, manager, pluginName } = await setupManager({
       kind: "x11",
       enforcesAppScope: true,
       withVision: true,
     });
 
-    // Idempotent replay clicks only once.
+    // Concurrent duplicate retries with the same idempotencyKey click only once.
     const req = {
       deskId: "d1",
       deskContractVersion: 3 as const,
@@ -1002,9 +1115,19 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
       timeoutMs: 5_000,
       action: { type: "click", target: SAMPLE_IMAGE_TARGET } as DeskAction,
     };
-    expect((await manager.act(req, pluginName)).ok).toBe(true);
-    expect((await manager.act(req, pluginName)).ok).toBe(true);
+    const [r1, r2] = await Promise.all([
+      manager.act(req, pluginName),
+      manager.act(req, pluginName),
+    ]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
     expect(desk.calls.filter((c) => c.action.type === "click")).toHaveLength(1);
+
+    // Turning remote control off refuses even a replayed idempotencyKey.
+    h.config[DESK_CONFIG.remoteControl] = "off";
+    const replayNoConsent = await manager.act(req, pluginName);
+    expect(replayNoConsent.error?.code).toBe("LOCAL_CONSENT_OFF");
+    h.config[DESK_CONFIG.remoteControl] = "on";
 
     // Stale fence is refused before vision runs.
     const stale = await manager.act(
@@ -1013,35 +1136,93 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
     );
     expect(stale.error?.code).toBe("STALE_FENCING_TOKEN");
 
-    // Kill switch refuses vision immediately.
+    // Kill switch refuses both new requests AND replayed idempotencyKeys.
     manager.engageKillSwitch();
+    const replayKilled = await manager.act(req, pluginName);
+    expect(replayKilled.error?.code).toBe("KILL_SWITCH");
     const killed = await manager.act(
       { ...req, fencingToken: "6", idempotencyKey: "idem-3" },
       pluginName,
     );
     expect(killed.error?.code).toBe("KILL_SWITCH");
+
+    // Mid-flight standalone vision action is aborted when raiseFence fires
+    // during capture/matching, so no click reaches the provider.
+    let releaseCapture!: () => void;
+    const captureStarted = new Promise<void>((resolveStarted) => {
+      releaseCapture = resolveStarted;
+    });
+    let allowContinue!: () => void;
+    const waitContinue = new Promise<void>((resolveContinue) => {
+      allowContinue = resolveContinue;
+    });
+    const slowCtx = await setupManager({
+      kind: "x11",
+      enforcesAppScope: true,
+      withVision: true,
+      checkDecodedPixels: async () => {
+        releaseCapture();
+        await waitContinue;
+        return { verdict: "approved", origin: { x: 0, y: 0 }, pixelRatio: 1 };
+      },
+    });
+    const inFlight = slowCtx.manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "slow-click",
+        timeoutMs: 5_000,
+        action: { type: "click", target: SAMPLE_IMAGE_TARGET },
+      },
+      slowCtx.pluginName,
+    );
+    await captureStarted;
+    await slowCtx.manager.raiseFence("d1", "2", slowCtx.pluginName);
+    allowContinue();
+    const fencedResult = await inFlight;
+    expect(fencedResult.ok).toBe(false);
+    expect(fencedResult.error?.code).toBe("STALE_FENCING_TOKEN");
+    expect(slowCtx.desk.calls.filter((c) => c.action.type === "click")).toEqual(
+      [],
+    );
   });
 
-  it("discovers desk-vision via getProvider fallback and degrades gracefully if wrap fails", async () => {
+  it("resolves only canonical desk-vision when getProviderByName exists, supports legacy getProvider, and degrades gracefully if wrap fails", async () => {
     const desk = createDeskProvider("x11", { enforcesAppScope: true });
     const mock = createMockVisionProvider();
-    const host: HostServices = {
+
+    // Arbitrary plugin name under desk-vision type is IGNORED when getProviderByName exists.
+    const spoofHost = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    spoofHost.host.serviceRegistry?.registerProvider?.(
+      "desk",
+      desk.backend,
+      "desk-x11",
+    );
+    spoofHost.host.serviceRegistry?.registerProvider?.(
+      DESK_VISION_PROVIDER_TYPE,
+      mock.provider,
+      "evil-vision-spoof",
+    );
+    const spoofManager = new DeskManager({ dataDir: dir() });
+    await spoofManager.init(spoofHost.host);
+    expect(spoofManager.capabilitiesOf("desk-x11")?.targetKinds).not.toContain(
+      "image",
+    );
+
+    // Legacy registry without getProviderByName falls back to getProvider.
+    const legacyHost: HostServices = {
       serviceRegistry: {
-        getProviderByName: <T>(type: string, name: string) =>
-          type === "desk" && name === "desk-x11"
-            ? (desk.backend as T)
-            : undefined,
-        listProvidersForType: (type: string) =>
-          type === "desk" ? [{ pluginName: "desk-x11", isDefault: true }] : [],
         getProvider: <T>(type: string) =>
           type === DESK_VISION_PROVIDER_TYPE ? (mock.provider as T) : undefined,
+        listProvidersForType: () => [],
       } as HostServices["serviceRegistry"],
       getConfig: async (key) =>
         key === DESK_CONFIG.remoteControl ? "on" : undefined,
     };
-    const manager = new DeskManager({ dataDir: dir() });
-    await manager.init(host);
-    expect(manager.capabilitiesOf("desk-x11")?.targetKinds).toContain("image");
+    const legacyManager = new DeskManager({ dataDir: dir() });
+    await legacyManager.init(legacyHost);
+    expect(legacyManager.listProviders()).toEqual([]);
 
     // If wrap throws or returns an invalid object, manager falls back to raw backend.
     const badHost = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
@@ -1148,7 +1329,7 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
     });
   });
 
-  it("Windows: approves masked captures when enforcesAppScope+UIA hold; refuses without UIA, with warning, or without enforcesAppScope", async () => {
+  it("Windows: approves ONLY scoped masked captures with enforcesAppScope+UIA; refuses unscoped, missing UIA, warning, or legacy providers", async () => {
     const { desk, manager, pluginName } = await setupManager({
       kind: "windows",
       enforcesAppScope: true,
@@ -1172,8 +1353,8 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
     );
     expect(okScoped.ok).toBe(true);
 
-    // Unscoped masked Windows capture (pool/robot machine with UIA active) -> approved.
-    const okUnscoped = await manager.act(
+    // Unscoped Windows capture (CopyFromScreen + post-capture UIA walk TOCTOU) -> REFUSED!
+    const refusedUnscoped = await manager.act(
       {
         deskId: "d1",
         deskContractVersion: 3,
@@ -1184,9 +1365,13 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
       },
       pluginName,
     );
-    expect(okUnscoped.ok).toBe(true);
+    expect(refusedUnscoped.ok).toBe(false);
+    expect(refusedUnscoped.error).toMatchObject({
+      code: "DESK_UNAVAILABLE",
+      detail: { reason: "capture_inconclusive" },
+    });
 
-    // UIA unavailable (selectorPlatforms cleared) -> refused closed.
+    // UIA unavailable (selectorPlatforms cleared) even with appScope -> refused closed.
     desk.setSelectorPlatforms([]);
     const noUia = await manager.act(
       {
@@ -1198,6 +1383,7 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
         action: { type: "find", target: SAMPLE_IMAGE_TARGET },
       },
       pluginName,
+      { appScope: { apps: ["notepad"] } },
     );
     expect(noUia.ok).toBe(false);
     expect(noUia.error).toMatchObject({
@@ -1218,6 +1404,7 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
         action: { type: "find", target: SAMPLE_IMAGE_TARGET },
       },
       pluginName,
+      { appScope: { apps: ["notepad"] } },
     );
     expect(unmasked.error).toMatchObject({
       code: "DESK_UNAVAILABLE",
@@ -1386,10 +1573,10 @@ describe("cross-OS DR10 captureCheck (Linux X11, Windows, macOS, Browser, unknow
 });
 
 describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", () => {
-  it("captureCheck and desk-vision judge bit-for-bit identical RGB pixels across palette, RGBA, 16-bit, greyscale, filtered, and trailing-data PNGs", async () => {
+  it("captureCheck and desk-vision judge bit-for-bit identical RGB pixels across palette, RGBA, 16-bit, greyscale, and filtered PNGs, while rejecting trailing polyglot payloads and bad CRCs", async () => {
     const cases: Array<{ name: string; png: Uint8Array }> = [
       {
-        name: "palette (colorType 3) with ancillary chunk and trailing garbage",
+        name: "palette (colorType 3) with ancillary chunk",
         png: customPng(
           { width: 2, height: 1, depth: 8, colorType: 3 },
           Uint8Array.from([0, 0, 1]),
@@ -1397,7 +1584,6 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
             ["PLTE", Uint8Array.from([11, 22, 33, 44, 55, 66])],
             ["tEXt", new TextEncoder().encode("Title\0non-canonical")],
           ],
-          new TextEncoder().encode("TRAILING-POLYGLOT-PAYLOAD"),
         ),
       },
       {
@@ -1456,6 +1642,7 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
           action: { type: "find", target: SAMPLE_IMAGE_TARGET },
         },
         pluginName,
+        { appScope: { apps: ["notepad"] } },
       );
       expect(res.ok).toBe(true);
       expect(judged).toHaveLength(1);
@@ -1480,6 +1667,38 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
         trailingBytes: 0,
       });
     }
+
+    // Trailing polyglot bytes after IEND and bad CRCs are refused outright.
+    const polyglot = customPng(
+      { width: 2, height: 1, depth: 8, colorType: 2 },
+      Uint8Array.from([0, 1, 2, 3, 4, 5, 6]),
+      [],
+      new TextEncoder().encode("TRAILING-POLYGLOT"),
+    );
+    const polyCtx = await setupManager({
+      kind: "windows",
+      enforcesAppScope: true,
+      withVision: true,
+      screenshotPng: polyglot,
+    });
+    const rPoly = await polyCtx.manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "poly-1",
+        timeoutMs: 5_000,
+        action: { type: "find", target: SAMPLE_IMAGE_TARGET },
+      },
+      polyCtx.pluginName,
+      { appScope: { apps: ["notepad"] } },
+    );
+    expect(rPoly.ok).toBe(false);
+    expect(rPoly.error).toMatchObject({
+      code: "DESK_UNAVAILABLE",
+      detail: { reason: "capture_inconclusive" },
+    });
+    expect(polyCtx.visionMock?.log.visionDecodedRasters).toEqual([]);
   });
 
   it("refuses corrupt PNGs, contaminated/inconclusive pixel checks, throwing pixel checks, and bad verdicts", async () => {
@@ -1500,6 +1719,7 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
         action: { type: "find", target: SAMPLE_IMAGE_TARGET },
       },
       corrupt.pluginName,
+      { appScope: { apps: ["notepad"] } },
     );
     expect(rCorrupt.error).toMatchObject({
       code: "DESK_UNAVAILABLE",
@@ -1583,11 +1803,14 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
     });
     expect(spoofed).toEqual({ verdict: "inconclusive" });
 
-    // Produce a genuine canonical PNG for deskId "d1".
-    const shot = await adapterRef!.act(
-      { type: "screenshot" },
-      { deskId: "d1", signal: new AbortController().signal, paths: {} },
-    );
+    // Produce a genuine canonical PNG for deskId "d1" with appScope.
+    const scopedWinCtx = {
+      deskId: "d1",
+      signal: new AbortController().signal,
+      paths: {},
+      appScope: { apps: ["notepad"] },
+    };
+    const shot = await adapterRef!.act({ type: "screenshot" }, scopedWinCtx);
     expect(shot.ok).toBe(true);
     const canonical = shot.screenshotPng!;
 
@@ -1608,10 +1831,7 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
     ).toEqual({ verdict: "inconclusive" });
 
     // Fresh capture with aborted signal -> inconclusive.
-    const shot2 = await adapterRef!.act(
-      { type: "screenshot" },
-      { deskId: "d1", signal: new AbortController().signal, paths: {} },
-    );
+    const shot2 = await adapterRef!.act({ type: "screenshot" }, scopedWinCtx);
     const aborted = new AbortController();
     aborted.abort();
     expect(
@@ -1620,6 +1840,24 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
         signal: aborted.signal,
       }),
     ).toEqual({ verdict: "inconclusive" });
+
+    // Failed internal capture strips any partial screenshotPng bytes.
+    const leakyRaw = createDeskProvider("x11", {
+      enforcesAppScope: true,
+      screenshotError: {
+        ok: false,
+        screenshotPng: SAMPLE_PNG,
+        error: { code: "DESK_OFFLINE", message: "capture failed" },
+      },
+    }).backend;
+    const leakyVision = createMockVisionProvider();
+    const leakyWrapped = wrapWithVision(leakyRaw, leakyVision.provider);
+    const leakyRes = await leakyWrapped.act(
+      { type: "find", target: SAMPLE_IMAGE_TARGET },
+      { deskId: "d1", signal: new AbortController().signal, paths: {} },
+    );
+    expect(leakyRes.ok).toBe(false);
+    expect(leakyRes.screenshotPng).toBeUndefined();
   });
 
   it("forwards sessions() through the vision capture adapter and fails closed on capabilities() throw", async () => {
@@ -1664,7 +1902,12 @@ describe("single-decoder parity and anti-spoofing (BOFF-19302 / BOFF-19303)", ()
     const wrapped = wrapWithVision(brokenWin.backend, visionMock.provider);
     const res = await wrapped.act(
       { type: "find", target: SAMPLE_IMAGE_TARGET },
-      { deskId: "d1", signal: new AbortController().signal, paths: {} },
+      {
+        deskId: "d1",
+        signal: new AbortController().signal,
+        paths: {},
+        ...({ appScope: { apps: ["notepad"] } } as object),
+      },
     );
     expect(res.ok).toBe(false);
     expect(res.error).toMatchObject({

@@ -8,19 +8,33 @@
  * `desk-vision`. This module wraps an active desk provider inside the desk
  * guard with a cross-OS `captureCheck` that:
  *
- * - approves ONLY screenshots whose masking is proven for the provider's OS
- *   (Linux X11, Windows with UIA + BOFF-18783/19434, macOS with active app
- *   scope + BOFF-18783 full-window AX masking);
+ * - approves ONLY screenshots whose masking is proven for the provider's OS:
+ *   - Linux `x11`: AT-SPI secret masking (warns via `shot.text` whenever
+ *     unable; enforces `appScope` when present).
+ *   - Windows `windows`: requires `enforcesAppScope === true`, active
+ *     `capabilities()` reporting `"uia"` in `selectorPlatforms`, and a
+ *     non-empty `appScope` (which forces per-window `PrintWindow` composition
+ *     with verified `provenance === "window-composition"` and fail-closed
+ *     secret masking, avoiding the unscoped framebuffer-vs-UIA TOCTOU race).
+ *   - macOS `macos`: requires `enforcesAppScope === true`, active
+ *     `capabilities()` reporting `"ax"` in `selectorPlatforms`, and a
+ *     non-empty `appScope` (which forces ScreenCaptureKit window composition
+ *     and full-window AX sensitive-field masking; unscoped macOS screenshots
+ *     are unmasked and always refused).
  * - refuses vision outright (`captureCheck` omitted -> `DESK_UNAVAILABLE` /
  *   `capture_check_missing` and no `image`/`text` capability) on providers
  *   that cannot prove DR10 masked capture (browser, unknown kinds, or
- *   Windows/macOS providers without `enforcesAppScope`);
+ *   Windows/macOS providers without `enforcesAppScope` or `capabilities()`).
  * - enforces single-decoder parity (BOFF-19302 / BOFF-19303): every vision
- *   screenshot is decoded ONCE with `decodePng` (exact same decoder and
- *   memory limits as `desk-vision`), judged on the decoded RGB `Raster`, and
- *   re-encoded as a canonical 8-bit RGB, filter-0, single-IDAT PNG before
- *   reaching `desk-vision`. Both `captureCheck` and `desk-vision` therefore
- *   judge the exact same decoded pixels, eliminating PNG parser differentials;
+ *   screenshot is strictly validated (CRC-32, chunk count, chunk order,
+ *   terminal IEND, memory budgets), decoded ONCE with `decodePng`, judged on
+ *   the decoded RGB `Raster`, preflight-checked against the canonical 8-bit
+ *   RGB memory budget, and re-encoded as a canonical 8-bit RGB, filter-0,
+ *   single-IDAT PNG with bounded deflate output before reaching `desk-vision`.
+ * - isolates vision refs (`vis:*`) by `(deskId, normalizedAppScope,
+ *   leaseGeneration)` and namespaces them by monotonic wrapper generation
+ *   (`vis:g<gen>:<id>`) so refs never leak across app scopes, leases, or
+ *   wrapper reloads.
  * - passes direct (non-vision) actions and top-level `screenshot` actions
  *   straight through to the raw provider unchanged.
  */
@@ -28,10 +42,17 @@ import type {
   DeskAction,
   DeskBackend,
   DeskBackendResult,
+  DeskMatch,
   DeskSession,
 } from "@vibecontrols/plugin-sdk/desk";
 
-import { decodePng, encodePng, type PngLimits, type Raster } from "./png.js";
+import {
+  decodePng,
+  encodePng,
+  estimateDecodedBytes,
+  type PngLimits,
+  type Raster,
+} from "./png.js";
 
 /** Provider type `@vibecontrols/vibe-plugin-desk-vision` registers under. */
 export const DESK_VISION_PROVIDER_TYPE = "desk-vision";
@@ -45,18 +66,36 @@ export const VISION_MAX_PNG_BYTES = 32 * 1024 * 1024;
 /** Maximum decoded working-memory bytes for vision captures (matches desk-vision). */
 export const VISION_MAX_DECODED_BYTES = 256 * 1024 * 1024;
 
-/** PNG decode limits matching `@vibecontrols/vibe-plugin-desk-vision`. */
+/** Maximum PNG chunk count accepted for vision captures (chunk-flood guard). */
+export const VISION_MAX_PNG_CHUNKS = 1024;
+
+/** Fixed overhead bytes of canonical PNG framing (signature + IHDR + IDAT/IEND headers). */
+const CANONICAL_PNG_OVERHEAD_BYTES = 8 + 25 + 12 + 12;
+
+/** Strict PNG decode limits matching `@vibecontrols/vibe-plugin-desk-vision`. */
 export const VISION_SCREEN_LIMITS: PngLimits = {
   maxWidth: 32_767,
   maxHeight: 32_767,
   maxPixels: 68_000_000,
   maxBytes: VISION_MAX_PNG_BYTES,
+  maxChunks: VISION_MAX_PNG_CHUNKS,
   maxDecodedBytes: VISION_MAX_DECODED_BYTES,
+  strict: true,
 };
 
 /** Limits mirrored from DeskManager / provider app-scope validation. */
 const MAX_SCOPE_APPS = 64;
 const MAX_SCOPE_APP = 256;
+
+const VISION_REF_PREFIX = "vis:";
+const MUTATING_VISION_ACTIONS: ReadonlySet<DeskAction["type"]> = new Set([
+  "click",
+  "type",
+  "scroll",
+]);
+
+/** Monotonic wrapper generation counter to prevent `vis:*` ref ID aliasing across reloads. */
+let nextWrapperGeneration = 0;
 
 /** What the on-machine capture check answers for one screenshot. */
 export type VisionCaptureVerdict =
@@ -130,6 +169,23 @@ export interface WrapWithVisionOptions {
    * at origin `(0, 0)` and `pixelRatio: 1`.
    */
   checkDecodedPixels?: DecodedCaptureCheck;
+  /**
+   * Returns the current lease/fence generation key for `deskId`, used to
+   * partition `desk-vision`'s internal ref cache so refs never cross leases.
+   */
+  leaseGeneration?: (deskId: string) => string;
+  /**
+   * Aborted when this wrapper is replaced or unloaded so in-flight vision
+   * calls stop immediately instead of dispatching stale clicks.
+   */
+  wrapperSignal?: AbortSignal;
+  /**
+   * Optional admission re-check run right before dispatching a mutating input
+   * (`click`, `type`, `scroll`) from `desk-vision` to the underlying provider.
+   */
+  recheckAdmission?: (
+    context: Parameters<DeskBackend["act"]>[1],
+  ) => string | null;
 }
 
 /** True when `value` matches the `VisionProvider` contract from desk-vision. */
@@ -172,18 +228,24 @@ function backendEnforcesAppScope(backend: DeskBackend): boolean {
   return (backend as DeskBackend & ProviderExtras).enforcesAppScope === true;
 }
 
+function normalizedScopeKey(
+  scope: ValidatedAppScope | undefined | null,
+): string {
+  if (!scope) return "";
+  return [...new Set(scope.apps)].sort().join(",");
+}
+
 /**
  * Whether `backend` has a DR10 masked-capture contract that `captureCheck`
  * can verify across Linux, Windows, and macOS:
  *
  * - `x11`: self-masking via AT-SPI (warns in `shot.text` whenever unable).
- * - `windows`: requires `enforcesAppScope === true` (BOFF-18648/18783/19434
- *   per-window composition and UIA secret masking; runtime check also
- *   confirms UIA is active and `shot.text` is absent).
- * - `macos`: requires `enforcesAppScope === true` (BOFF-18648/18783
- *   ScreenCaptureKit window composition and full-window AX masking; runtime
- *   check additionally requires an active non-empty `appScope`, because
- *   unscoped macOS screenshots are unmasked).
+ * - `windows`: requires `enforcesAppScope === true` and `capabilities()`
+ *   (runtime check also requires non-empty `appScope` for per-window
+ *   `PrintWindow` composition and `"uia"` in `selectorPlatforms`).
+ * - `macos`: requires `enforcesAppScope === true` and `capabilities()`
+ *   (runtime check also requires non-empty `appScope` for ScreenCaptureKit
+ *   full-window AX masking and `"ax"` in `selectorPlatforms`).
  * - `browser` and any other kind: NOT eligible (`browser` only masks
  *   top-document password inputs; unknown kinds have no masking guarantee).
  */
@@ -199,16 +261,19 @@ export function supportsVisionCaptureCheck(backend: DeskBackend): boolean {
       return true;
     case "windows":
     case "macos":
-      return backendEnforcesAppScope(backend);
+      return (
+        backendEnforcesAppScope(backend) &&
+        typeof backend.capabilities === "function"
+      );
     default:
       return false;
   }
 }
 
 /**
- * Per-capture DR10 masking provenance check run on every internal vision
- * screenshot before any pixel is decoded or approved. Fails closed whenever
- * masking cannot be proven for the provider's OS and call context.
+ * Per-capture DR10 masking provenance check run BEFORE and AFTER every
+ * internal vision screenshot. Fails closed whenever masking cannot be proven
+ * for the provider's OS and call context.
  */
 function evaluateMaskingProvenance(
   backend: DeskBackend,
@@ -225,32 +290,42 @@ function evaluateMaskingProvenance(
     case "x11":
       return true;
     case "windows": {
-      if (!enforcesScope) return false;
-      if (typeof backend.capabilities === "function") {
-        try {
-          const caps = backend.capabilities();
-          if (!caps.selectorPlatforms.includes("uia")) return false;
-        } catch {
-          return false;
-        }
+      // Windows scoped capture uses per-window PrintWindow composition +
+      // verified UIA masking (BOFF-18783 / BOFF-19434). Unscoped CopyFromScreen
+      // walks UIA after capture (TOCTOU race), so require non-empty appScope
+      // and active UIA capability evidence.
+      if (
+        !enforcesScope ||
+        scope === undefined ||
+        scope.apps.length === 0 ||
+        typeof backend.capabilities !== "function"
+      ) {
+        return false;
       }
-      return true;
+      try {
+        const caps = backend.capabilities();
+        return caps.selectorPlatforms.includes("uia");
+      } catch {
+        return false;
+      }
     }
     case "macos": {
       // macOS helper runs BOFF-18783 full-window AX masking ONLY when an app
       // scope is active; unscoped macOS screenshots are raw unmasked captures.
-      if (!enforcesScope || scope === undefined || scope.apps.length === 0) {
+      if (
+        !enforcesScope ||
+        scope === undefined ||
+        scope.apps.length === 0 ||
+        typeof backend.capabilities !== "function"
+      ) {
         return false;
       }
-      if (typeof backend.capabilities === "function") {
-        try {
-          const caps = backend.capabilities();
-          if (!caps.selectorPlatforms.includes("ax")) return false;
-        } catch {
-          return false;
-        }
+      try {
+        const caps = backend.capabilities();
+        return caps.selectorPlatforms.includes("ax");
+      } catch {
+        return false;
       }
-      return true;
     }
     default:
       return false;
@@ -285,15 +360,120 @@ function defaultPixelCheck(raster: Raster): VisionCaptureVerdict {
   return { verdict: "approved", origin: { x: 0, y: 0 }, pixelRatio: 1 };
 }
 
+function unavailable(reason: string, message: string): DeskBackendResult {
+  return {
+    ok: false,
+    error: { code: "DESK_UNAVAILABLE", message, detail: { reason } },
+  };
+}
+
+function stripScreenshot(result: DeskBackendResult): DeskBackendResult {
+  if (!result.screenshotPng) return result;
+  const safe: DeskBackendResult = { ...result };
+  delete safe.screenshotPng;
+  return safe;
+}
+
+function tagRef(ref: string, genPrefix: string): string {
+  if (!ref.startsWith(VISION_REF_PREFIX) || ref.startsWith(genPrefix)) {
+    return ref;
+  }
+  return `${genPrefix}${ref.slice(VISION_REF_PREFIX.length)}`;
+}
+
+function untagRef(ref: string, genPrefix: string): string | null {
+  if (!ref.startsWith(VISION_REF_PREFIX)) return ref;
+  if (!ref.startsWith(genPrefix)) return null;
+  const inner = ref.slice(genPrefix.length);
+  return inner.length > 0 ? `${VISION_REF_PREFIX}${inner}` : null;
+}
+
+function tagMatches(
+  matches: readonly DeskMatch[] | undefined,
+  genPrefix: string,
+): DeskMatch[] | undefined {
+  if (!matches) return undefined;
+  return matches.map((m) =>
+    m.ref.startsWith(VISION_REF_PREFIX)
+      ? { ...m, ref: tagRef(m.ref, genPrefix) }
+      : m,
+  );
+}
+
+function tagResultRefs(
+  result: DeskBackendResult,
+  genPrefix: string,
+): DeskBackendResult {
+  let out = result;
+  if (out.matches) {
+    out = { ...out, matches: tagMatches(out.matches, genPrefix) };
+  }
+  const detail = out.error?.detail;
+  if (detail && Array.isArray(detail["candidates"])) {
+    const candidates = (detail["candidates"] as DeskMatch[]).map((c) =>
+      typeof c?.ref === "string" && c.ref.startsWith(VISION_REF_PREFIX)
+        ? { ...c, ref: tagRef(c.ref, genPrefix) }
+        : c,
+    );
+    out = {
+      ...out,
+      error: {
+        ...out.error!,
+        detail: { ...detail, candidates },
+      },
+    };
+  }
+  return out;
+}
+
+function rewriteActionVisionRef(
+  action: DeskAction,
+  genPrefix: string,
+): { ok: true; action: DeskAction } | { ok: false } {
+  if ("target" in action && action.target?.by === "ref") {
+    const unwrapped = untagRef(action.target.ref, genPrefix);
+    if (unwrapped === null) return { ok: false };
+    if (unwrapped !== action.target.ref) {
+      return {
+        ok: true,
+        action: {
+          ...action,
+          target: { by: "ref", ref: unwrapped },
+        } as DeskAction,
+      };
+    }
+  }
+  if (
+    action.type === "snapshot" &&
+    action.scope &&
+    "target" in action.scope &&
+    action.scope.target.by === "ref"
+  ) {
+    const unwrapped = untagRef(action.scope.target.ref, genPrefix);
+    if (unwrapped === null) return { ok: false };
+    if (unwrapped !== action.scope.target.ref) {
+      return {
+        ok: true,
+        action: {
+          ...action,
+          scope: { target: { by: "ref", ref: unwrapped } },
+        },
+      };
+    }
+  }
+  return { ok: true, action };
+}
+
 /**
  * Wrap `rawBackend` with `vision` using a single-decoder capture pipeline.
  *
  * Eligible providers (`x11`, scoped-capable `windows` and `macos`) receive a
  * `captureCheck` bound to the exact canonical 8-bit RGB PNG decoded once by
  * this adapter. Ineligible providers (`browser`, unknown kinds, or
- * `windows`/`macos` without `enforcesAppScope`) are wrapped without
- * `captureCheck`, so `desk-vision` omits `image`/`text` from `capabilities()`
- * and refuses vision captures with `DESK_UNAVAILABLE` (`capture_check_missing`).
+ * `windows`/`macos` without `enforcesAppScope` or `capabilities()`) are
+ * wrapped without `captureCheck`, so `desk-vision` omits `image`/`text` from
+ * `capabilities()` and refuses vision captures with `DESK_UNAVAILABLE`
+ * (`capture_check_missing`).
  */
 export function wrapWithVision(
   rawBackend: DeskBackend,
@@ -302,9 +482,17 @@ export function wrapWithVision(
 ): DeskBackend {
   const extras = rawBackend as DeskBackend & ProviderExtras;
   const eligible = supportsVisionCaptureCheck(rawBackend);
+  const generation = ++nextWrapperGeneration;
+  const genPrefix = `${VISION_REF_PREFIX}g${generation}:`;
+
+  // Maps isolated vision cache deskIds back to the caller's real deskId.
+  const realDeskIdOf = (deskId: string): string => {
+    const sep = deskId.indexOf("\0");
+    return sep === -1 ? deskId : deskId.slice(0, sep);
+  };
 
   // Single-use map binding each verified canonical PNG instance to its
-  // deskId and verdict so no spoofed or replayed buffer can pass captureCheck.
+  // real deskId and verdict so no spoofed or replayed buffer can pass captureCheck.
   const prepared = new WeakMap<Uint8Array, PreparedCapture>();
 
   const adapter: DeskBackend & ProviderExtras = {
@@ -327,28 +515,13 @@ export function wrapWithVision(
       action: DeskAction,
       context: Parameters<DeskBackend["act"]>[1],
     ): Promise<DeskBackendResult> {
-      // Every non-screenshot action and every direct (top-level) screenshot
-      // passes straight through untouched.
-      if (
-        action.type !== "screenshot" ||
-        options.topLevelScreenshots?.has(action)
-      ) {
-        return rawBackend.act(action, context);
-      }
+      const realDeskId = realDeskIdOf(context.deskId);
+      const rawContext =
+        realDeskId === context.deskId
+          ? context
+          : { ...context, deskId: realDeskId };
 
-      // Internal vision capture initiated by desk-vision.
-      if (!eligible) {
-        return {
-          ok: false,
-          error: {
-            code: "DESK_UNAVAILABLE",
-            message: `image and OCR targets are off on a ${rawBackend.kind} desk: nothing checks that its screenshots are masked`,
-            detail: { reason: "capture_check_missing" },
-          },
-        };
-      }
-
-      if (context.signal.aborted) {
+      if (options.wrapperSignal?.aborted || context.signal.aborted) {
         return {
           ok: false,
           error: {
@@ -358,71 +531,160 @@ export function wrapWithVision(
         };
       }
 
-      const shot = await rawBackend.act(action, context);
+      // Re-check admission immediately before any mutating input reaches the
+      // underlying provider so a mid-vision revocation or kill never clicks.
       if (
-        !shot.ok ||
-        !shot.screenshotPng ||
-        shot.screenshotPng.byteLength === 0
+        MUTATING_VISION_ACTIONS.has(action.type) &&
+        options.recheckAdmission
       ) {
-        return shot;
+        const refusedBy = options.recheckAdmission(rawContext);
+        if (refusedBy) {
+          return {
+            ok: false,
+            error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+          };
+        }
+      }
+
+      // Every non-screenshot action and every direct (top-level) screenshot
+      // passes straight through untouched with the real deskId.
+      if (
+        action.type !== "screenshot" ||
+        options.topLevelScreenshots?.has(action)
+      ) {
+        return rawBackend.act(action, rawContext);
+      }
+
+      // Internal vision capture initiated by desk-vision.
+      if (!eligible) {
+        return unavailable(
+          "capture_check_missing",
+          `image and OCR targets are off on a ${rawBackend.kind} desk: nothing checks that its screenshots are masked`,
+        );
+      }
+
+      // Pre-capture provenance check: refuse BEFORE taking a screenshot if
+      // required scope or capability evidence is missing (DR10).
+      if (!evaluateMaskingProvenance(rawBackend, rawContext)) {
+        return unavailable(
+          "capture_inconclusive",
+          "the on-machine check could not verify screenshot masking provenance",
+        );
+      }
+
+      const shot = await rawBackend.act(action, rawContext);
+      if (!shot.ok) {
+        // Never leak partial screenshot bytes inside an error result.
+        return stripScreenshot(shot);
+      }
+      if (!shot.screenshotPng || shot.screenshotPng.byteLength === 0) {
+        return unavailable("screenshot_empty", "the screenshot was empty");
       }
       // Drop any stale verdict if a provider reused the same Uint8Array buffer.
       prepared.delete(shot.screenshotPng);
 
       if (shot.screenshotPng.byteLength > VISION_MAX_PNG_BYTES) {
-        return shot;
+        return unavailable(
+          "screenshot_too_large",
+          "the screenshot exceeds the maximum allowed size",
+        );
       }
       // A non-empty `text` warns that the provider could not mask secret fields.
       if (shot.text !== undefined && shot.text !== "") {
-        return shot;
+        return unavailable(
+          "screenshot_unmasked",
+          "the desk could not mask secret fields, so the screenshot is not used",
+        );
       }
-      if (!evaluateMaskingProvenance(rawBackend, context)) {
-        return shot;
+      // Re-verify provenance post-capture (e.g., Windows helper startup may
+      // have just detected that UIA is unavailable).
+      if (!evaluateMaskingProvenance(rawBackend, rawContext)) {
+        return unavailable(
+          "capture_inconclusive",
+          "the on-machine check could not verify screenshot masking provenance",
+        );
       }
 
-      // Single-decoder step: decode once with the exact decoder and memory
-      // budgets used by desk-vision, judge the decoded RGB Raster, then hand
-      // desk-vision a canonical 8-bit RGB filter-0 single-IDAT PNG.
+      // Single-decoder step: strictly validate and decode once with the exact
+      // decoder and memory budgets used by desk-vision, judge the decoded RGB
+      // Raster, preflight the canonical RGB budget, then emit a canonical
+      // 8-bit RGB filter-0 single-IDAT PNG.
       let raster: Raster;
       try {
         raster = decodePng(shot.screenshotPng, VISION_SCREEN_LIMITS);
       } catch {
-        return shot;
+        return unavailable(
+          "capture_inconclusive",
+          "the screenshot failed strict PNG validation and was not used",
+        );
+      }
+
+      // Preflight canonical 8-bit RGB memory budget before re-encoding so a
+      // large low-bit-depth PNG cannot exceed desk-vision's RGB decode budget.
+      if (
+        estimateDecodedBytes(raster.width, raster.height, 2, 8) >
+        VISION_MAX_DECODED_BYTES
+      ) {
+        return unavailable(
+          "capture_inconclusive",
+          "the decoded screenshot exceeds the canonical RGB memory budget",
+        );
       }
 
       let verdict: VisionCaptureVerdict;
       try {
         verdict = options.checkDecodedPixels
           ? await options.checkDecodedPixels(raster, {
-              deskId: context.deskId,
+              deskId: realDeskId,
               kind: rawBackend.kind,
-              signal: context.signal,
+              signal: rawContext.signal,
             })
           : defaultPixelCheck(raster);
       } catch {
-        return shot;
+        return unavailable(
+          "capture_inconclusive",
+          "the on-machine check failed to inspect the decoded screenshot",
+        );
       }
 
-      if (context.signal.aborted || !isUsableVerdict(verdict)) {
-        return shot;
+      if (
+        options.wrapperSignal?.aborted ||
+        rawContext.signal.aborted ||
+        !isUsableVerdict(verdict)
+      ) {
+        return unavailable(
+          "capture_inconclusive",
+          "the on-machine check did not approve the screenshot, so it is not used",
+        );
       }
 
       if (verdict.verdict !== "approved") {
-        prepared.set(shot.screenshotPng, { deskId: context.deskId, verdict });
-        return shot;
+        return unavailable(
+          `capture_${verdict.verdict}`,
+          "the on-machine check did not approve the screenshot, so it is not used",
+        );
       }
 
       let canonicalPng: Uint8Array;
       try {
-        canonicalPng = encodePng(raster, { level: 1 });
+        canonicalPng = encodePng(raster, {
+          level: 1,
+          maxOutputLength: VISION_MAX_PNG_BYTES - CANONICAL_PNG_OVERHEAD_BYTES,
+        });
       } catch {
-        return shot;
+        return unavailable(
+          "capture_inconclusive",
+          "the canonicalized screenshot exceeded the maximum allowed size",
+        );
       }
       if (canonicalPng.byteLength > VISION_MAX_PNG_BYTES) {
-        return shot;
+        return unavailable(
+          "capture_inconclusive",
+          "the canonicalized screenshot exceeded the maximum allowed size",
+        );
       }
 
-      prepared.set(canonicalPng, { deskId: context.deskId, verdict });
+      prepared.set(canonicalPng, { deskId: realDeskId, verdict });
       return { ...shot, screenshotPng: canonicalPng };
     },
   };
@@ -432,14 +694,133 @@ export function wrapWithVision(
   }
 
   const captureCheck: VisionCaptureCheck = async (png, { deskId, signal }) => {
-    if (signal.aborted) return { verdict: "inconclusive" };
+    if (options.wrapperSignal?.aborted || signal.aborted) {
+      return { verdict: "inconclusive" };
+    }
     const entry = prepared.get(png);
     prepared.delete(png);
-    if (!entry || entry.deskId !== deskId) {
+    if (!entry || entry.deskId !== realDeskIdOf(deskId)) {
       return { verdict: "inconclusive" };
     }
     return entry.verdict;
   };
 
-  return vision.wrap(adapter, { captureCheck });
+  const inner = vision.wrap(adapter, { captureCheck });
+  // Belt-and-suspenders ref ownership map: maps each issued `vis:g<gen>:<id>`
+  // to the exact `scopedDeskId` (`realDeskId\0scope\0leaseGen`) that created
+  // it, so even a vision implementation that ignores `deskId` cannot leak refs
+  // across app scopes or leases.
+  const refOwners = new Map<string, string>();
+  const MAX_TRACKED_REFS = 2_000;
+  const recordOwnedRef = (ref: string, owner: string): void => {
+    refOwners.set(ref, owner);
+    if (refOwners.size > MAX_TRACKED_REFS) {
+      const oldest = refOwners.keys().next().value;
+      if (oldest !== undefined) refOwners.delete(oldest);
+    }
+  };
+  const recordOwnedRefsFrom = (
+    result: DeskBackendResult,
+    owner: string,
+  ): void => {
+    for (const m of result.matches ?? []) {
+      if (m.ref.startsWith(genPrefix)) recordOwnedRef(m.ref, owner);
+    }
+    const candidates = result.error?.detail?.["candidates"];
+    if (Array.isArray(candidates)) {
+      for (const c of candidates as DeskMatch[]) {
+        if (typeof c?.ref === "string" && c.ref.startsWith(genPrefix)) {
+          recordOwnedRef(c.ref, owner);
+        }
+      }
+    }
+  };
+  const requestedVisionRef = (action: DeskAction): string | null => {
+    if ("target" in action && action.target?.by === "ref") {
+      return action.target.ref.startsWith(VISION_REF_PREFIX)
+        ? action.target.ref
+        : null;
+    }
+    if (
+      action.type === "snapshot" &&
+      action.scope &&
+      "target" in action.scope &&
+      action.scope.target.by === "ref"
+    ) {
+      return action.scope.target.ref.startsWith(VISION_REF_PREFIX)
+        ? action.scope.target.ref
+        : null;
+    }
+    return null;
+  };
+
+  // Outer proxy around VisionDesk that:
+  // 1. partitions VisionDesk's internal `deskId` ref cache by
+  //    `(realDeskId, normalizedAppScope, leaseGeneration)`;
+  // 2. namespaces `vis:*` refs by monotonic `wrapperGeneration` so reloading
+  //    desk-vision can never alias an old ref onto a newly created ref;
+  // 3. binds calls to `wrapperSignal` so reload/unload aborts in-flight work.
+  const proxy: DeskBackend & { readonly enforcesAppScope: boolean } = {
+    get kind() {
+      return inner.kind;
+    },
+    get actions() {
+      return inner.actions;
+    },
+    get enforcesAppScope() {
+      return backendEnforcesAppScope(inner);
+    },
+    ...(typeof inner.capabilities === "function"
+      ? { capabilities: () => inner.capabilities!() }
+      : {}),
+    async act(action, context): Promise<DeskBackendResult> {
+      if (options.wrapperSignal?.aborted || context.signal.aborted) {
+        return {
+          ok: false,
+          error: {
+            code: "TIMEOUT",
+            message: "the action was cancelled before it finished",
+          },
+        };
+      }
+      const rewritten = rewriteActionVisionRef(action, genPrefix);
+      if (!rewritten.ok) {
+        return {
+          ok: false,
+          error: {
+            code: "TARGET_NOT_FOUND",
+            message: "the ref is from an older vision session; find it again",
+            detail: { matches: 0 },
+          },
+        };
+      }
+      const scope = readAppScope(context);
+      const leaseGen = options.leaseGeneration?.(context.deskId) ?? "";
+      const scopedDeskId = `${context.deskId}\0${normalizedScopeKey(scope)}\0${leaseGen}`;
+      const incomingRef = requestedVisionRef(action);
+      if (incomingRef !== null && refOwners.get(incomingRef) !== scopedDeskId) {
+        return {
+          ok: false,
+          error: {
+            code: "TARGET_NOT_FOUND",
+            message: "the ref is from another scope or lease; find it again",
+            detail: { matches: 0 },
+          },
+        };
+      }
+      const signal = options.wrapperSignal
+        ? AbortSignal.any([context.signal, options.wrapperSignal])
+        : context.signal;
+      const result = await inner.act(rewritten.action, {
+        ...context,
+        deskId: scopedDeskId,
+        signal,
+      });
+      const tagged = tagResultRefs(result, genPrefix);
+      recordOwnedRefsFrom(tagged, scopedDeskId);
+      return tagged;
+    },
+  };
+
+  return proxy;
 }

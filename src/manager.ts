@@ -196,6 +196,8 @@ export interface DeskViewingState {
  */
 /** Key of the scope tag on a provider's result; a symbol, so it never reaches a caller's JSON. */
 const SCOPE_TAG: unique symbol = Symbol("desk.appScope");
+/** Key of the per-call admission re-check on a context passed into desk-vision. */
+const ADMIT_TAG: unique symbol = Symbol("desk.admit");
 
 /**
  * Call the provider at once, right after the safety checks (no microtask gap in
@@ -412,11 +414,29 @@ export class DeskManager {
   // persist across actions until either the provider or desk-vision reloads.
   private readonly wrappedBackends = new Map<
     string,
-    { raw: DeskBackend; vision: DeskVisionProvider; wrapped: DeskBackend }
+    {
+      raw: DeskBackend;
+      vision: DeskVisionProvider;
+      wrapped: DeskBackend;
+      controller: AbortController;
+    }
   >();
   // Direct top-level `screenshot` actions dispatched through the guard; the
   // vision capture adapter passes these straight through to the raw provider.
   private readonly topLevelScreenshots = new WeakSet<DeskAction>();
+  // Per-(provider, deskId) fence abort signal and lease generation: raising the
+  // fence aborts any in-flight standalone action and partitions vision refs.
+  private readonly deskFenceControllers = new Map<string, AbortController>();
+  private readonly deskLeaseGenerations = new Map<string, number>();
+  private killGeneration = 0;
+  // Per-call fence abort signal for standalone `act` calls.
+  private readonly standaloneFenceSignals = new WeakMap<
+    DeskAction,
+    AbortSignal
+  >();
+  // In-flight deduplication for concurrent standalone `act` calls with the same
+  // (provider, deskId, idempotencyKey).
+  private readonly inFlightActs = new Map<string, Promise<void>>();
   // Refreshed from agent config before each action; the guard reads them
   // synchronously.
   private consent = false;
@@ -505,9 +525,48 @@ export class DeskManager {
   stop(): void {
     this.stopped = true;
     this.guards.clear();
+    for (const entry of this.wrappedBackends.values()) {
+      entry.controller.abort();
+    }
     this.wrappedBackends.clear();
+    for (const controller of this.deskFenceControllers.values()) {
+      controller.abort();
+    }
+    this.deskFenceControllers.clear();
     this.inputListeners.clear();
     this.syncInputSubscriptions();
+  }
+
+  private deskKey(pluginName: string, deskId: string): string {
+    return `${pluginName}\0${deskId}`;
+  }
+
+  private deskFenceSignal(pluginName: string, deskId: string): AbortSignal {
+    const key = this.deskKey(pluginName, deskId);
+    let controller = this.deskFenceControllers.get(key);
+    if (!controller || controller.signal.aborted) {
+      controller = new AbortController();
+      this.deskFenceControllers.set(key, controller);
+    }
+    return controller.signal;
+  }
+
+  private bumpDeskLease(pluginName: string, deskId: string): void {
+    const key = this.deskKey(pluginName, deskId);
+    this.deskLeaseGenerations.set(
+      key,
+      (this.deskLeaseGenerations.get(key) ?? 0) + 1,
+    );
+    const previous = this.deskFenceControllers.get(key);
+    this.deskFenceControllers.set(key, new AbortController());
+    previous?.abort();
+  }
+
+  private dropWrappedBackend(pluginName: string): void {
+    const existing = this.wrappedBackends.get(pluginName);
+    if (!existing) return;
+    this.wrappedBackends.delete(pluginName);
+    existing.controller.abort();
   }
 
   get workspaceFolder(): string | undefined {
@@ -574,9 +633,14 @@ export class DeskManager {
    */
   engageKillSwitch(): void {
     this.localKill = true;
+    this.killGeneration += 1;
     const previous = this.epoch;
     this.epoch = new AbortController();
     previous.abort();
+    for (const controller of this.deskFenceControllers.values()) {
+      controller.abort();
+    }
+    this.deskFenceControllers.clear();
     for (const guard of this.guards.values()) guard.killRuns();
   }
 
@@ -692,6 +756,7 @@ export class DeskManager {
     const guard = this.guardFor(pluginName);
     // A token above every one seen is a newer lease, as `desk.fence` says it.
     guard.raiseFence(request.deskId, request.fencingToken);
+    this.bumpDeskLease(pluginName, request.deskId);
     return guard.resume(
       request.jobId,
       request.fencingToken,
@@ -942,24 +1007,17 @@ export class DeskManager {
   private visionProvider(): DeskVisionProvider | undefined {
     const registry = this.registry;
     if (!registry) return undefined;
-    const named = registry.getProviderByName?.<unknown>(
-      DESK_VISION_PROVIDER_TYPE,
-      DESK_VISION_PLUGIN_NAME,
-    );
-    if (isDeskVisionProvider(named)) return named;
-    const fallback = registry.getProvider?.<unknown>(DESK_VISION_PROVIDER_TYPE);
-    if (isDeskVisionProvider(fallback)) return fallback;
-    const listed =
-      registry.listProvidersForType?.(DESK_VISION_PROVIDER_TYPE) ?? [];
-    for (const entry of listed) {
-      const name = typeof entry === "string" ? entry : entry.pluginName;
-      const candidate = registry.getProviderByName?.<unknown>(
+    // Resolve ONLY the canonical `desk-vision` plugin name when the registry
+    // supports named lookups; never accept arbitrary unknown plugin names.
+    if (typeof registry.getProviderByName === "function") {
+      const named = registry.getProviderByName<unknown>(
         DESK_VISION_PROVIDER_TYPE,
-        name,
+        DESK_VISION_PLUGIN_NAME,
       );
-      if (isDeskVisionProvider(candidate)) return candidate;
+      return isDeskVisionProvider(named) ? named : undefined;
     }
-    return undefined;
+    const fallback = registry.getProvider?.<unknown>(DESK_VISION_PROVIDER_TYPE);
+    return isDeskVisionProvider(fallback) ? fallback : undefined;
   }
 
   /**
@@ -970,12 +1028,12 @@ export class DeskManager {
   private activeBackendOf(pluginName: string): DeskBackend | undefined {
     const raw = this.backendOf(pluginName);
     if (!raw) {
-      this.wrappedBackends.delete(pluginName);
+      this.dropWrappedBackend(pluginName);
       return undefined;
     }
     const vision = this.visionProvider();
     if (!vision) {
-      this.wrappedBackends.delete(pluginName);
+      this.dropWrappedBackend(pluginName);
       return raw;
     }
     // Keep v2-only providers without a masked-capture contract completely
@@ -985,34 +1043,50 @@ export class DeskManager {
       !supportsVisionCaptureCheck(raw) &&
       typeof raw.capabilities !== "function"
     ) {
-      this.wrappedBackends.delete(pluginName);
+      this.dropWrappedBackend(pluginName);
       return raw;
     }
     const cached = this.wrappedBackends.get(pluginName);
     if (cached && cached.raw === raw && cached.vision === vision) {
       return cached.wrapped;
     }
+    this.dropWrappedBackend(pluginName);
+    const controller = new AbortController();
     try {
       const wrapped = wrapWithVision(raw, vision, {
         topLevelScreenshots: this.topLevelScreenshots,
+        wrapperSignal: controller.signal,
+        leaseGeneration: (deskId) =>
+          `${this.killGeneration}:${this.deskLeaseGenerations.get(this.deskKey(pluginName, deskId)) ?? 0}`,
+        recheckAdmission: (ctx) => {
+          if (this.killSwitchEngaged) return "the kill switch was pressed";
+          if (!this.consent) return "remote control is off on this machine";
+          const fn = (ctx as { [ADMIT_TAG]?: () => string | null })[ADMIT_TAG];
+          return fn?.() ?? null;
+        },
         ...(this.options.checkDecodedPixels
           ? { checkDecodedPixels: this.options.checkDecodedPixels }
           : {}),
       });
       if (!isDeskBackend(wrapped)) {
+        controller.abort();
         this.options.logger?.warn(
           `desk-vision returned an invalid backend for '${pluginName}'; using raw provider`,
         );
-        this.wrappedBackends.delete(pluginName);
         return raw;
       }
-      this.wrappedBackends.set(pluginName, { raw, vision, wrapped });
+      this.wrappedBackends.set(pluginName, {
+        raw,
+        vision,
+        wrapped,
+        controller,
+      });
       return wrapped;
     } catch (err) {
+      controller.abort();
       this.options.logger?.warn(
         `desk-vision could not wrap '${pluginName}': ${err instanceof Error ? err.message : String(err)}`,
       );
-      this.wrappedBackends.delete(pluginName);
       return raw;
     }
   }
@@ -1143,17 +1217,33 @@ export class DeskManager {
   ): Promise<DeskBackendResult> {
     const epoch = this.callEpochs.get(action) ?? this.epoch.signal;
     const caller = this.callerSignals.get(action);
+    const fenceSignal = this.standaloneFenceSignals.get(action);
     const appScope = this.appScopes.get(action);
-    const signals = [context.signal, epoch, ...(caller ? [caller] : [])];
+    const admit = this.admissions.get(action);
+    const signals = [
+      context.signal,
+      epoch,
+      ...(caller ? [caller] : []),
+      ...(fenceSignal ? [fenceSignal] : []),
+    ];
     const signal = AbortSignal.any(signals);
     if (epoch.aborted || this.killSwitchEngaged) {
       return Promise.resolve(killed());
     }
-    const refusedBy = this.admissions.get(action)?.();
+    const refusedBy = admit?.();
     if (refusedBy) {
       return Promise.resolve({
         ok: false,
         error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+      });
+    }
+    if (fenceSignal?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "STALE_FENCING_TOKEN",
+          message: "fencing token was fenced out before the action ran",
+        },
       });
     }
     // Cancelled before it got here (its session ended while the guard
@@ -1185,23 +1275,34 @@ export class DeskManager {
         resolve(
           epoch.aborted
             ? killed()
-            : {
-                ok: false,
-                error: {
-                  code: "TIMEOUT",
-                  message: "the request was cancelled",
+            : fenceSignal?.aborted
+              ? {
+                  ok: false,
+                  error: {
+                    code: "STALE_FENCING_TOKEN",
+                    message: "fencing token was fenced out during the action",
+                  },
+                }
+              : {
+                  ok: false,
+                  error: {
+                    code: "TIMEOUT",
+                    message: "the request was cancelled",
+                  },
                 },
-              },
         );
       epoch.addEventListener("abort", onAbort, { once: true });
       caller?.addEventListener("abort", onAbort, { once: true });
+      fenceSignal?.addEventListener("abort", onAbort, { once: true });
     });
     // A provider that does not know `appScope` ignores the extra field; the
     // safety layer only sends it to providers that declare support.
-    const scoped: Parameters<DeskBackend["act"]>[1] & DeskAppScopedContext = {
+    const scoped: Parameters<DeskBackend["act"]>[1] &
+      DeskAppScopedContext & { [ADMIT_TAG]?: () => string | null } = {
       ...context,
       signal,
       ...(appScope ? { appScope } : {}),
+      ...(admit ? { [ADMIT_TAG]: admit } : {}),
     };
     // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
     const signature = scopeSignature(action, appScope);
@@ -1232,8 +1333,50 @@ export class DeskManager {
       if (onAbort) {
         epoch.removeEventListener("abort", onAbort);
         caller?.removeEventListener("abort", onAbort);
+        fenceSignal?.removeEventListener("abort", onAbort);
       }
     });
+  }
+
+  private preActRefusal(
+    request: DeskActRequest,
+    admit: (() => string | null) | undefined,
+  ): DeskActResult | null {
+    if (this.killSwitchEngaged) {
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: { code: "KILL_SWITCH", message: "the kill switch is engaged" },
+        },
+        request.deskContractVersion,
+      );
+    }
+    if (!this.consent) {
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: {
+            code: "LOCAL_CONSENT_OFF",
+            message: "remote control is off on this machine",
+          },
+        },
+        request.deskContractVersion,
+      );
+    }
+    const refusedBy = admit?.();
+    if (refusedBy) {
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+        },
+        request.deskContractVersion,
+      );
+    }
+    return null;
   }
 
   /** Run one action on a desk. Never throws for desk-level failures. */
@@ -1287,7 +1430,66 @@ export class DeskManager {
     if (options.signal) this.callerSignals.set(call.action, options.signal);
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
-    const guarded = await this.guardFor(pluginName).act(call);
+
+    // Deduplicate concurrent standalone calls sharing (provider, deskId,
+    // idempotencyKey) so retries cannot execute twice while a slow vision
+    // action is still in flight. Reserve the key synchronously right after the
+    // wait loop with no intervening await so two callers can never race.
+    const flightKey = request.idempotencyKey
+      ? `${pluginName}\0${request.deskId}\0${request.idempotencyKey}`
+      : null;
+    while (flightKey && this.inFlightActs.has(flightKey)) {
+      await this.inFlightActs.get(flightKey);
+    }
+    let doneFlight: (() => void) | undefined;
+    if (flightKey) {
+      this.inFlightActs.set(
+        flightKey,
+        new Promise<void>((resolve) => {
+          doneFlight = resolve;
+        }),
+      );
+    }
+
+    let guarded: DeskActResult;
+    try {
+      // Enforce current kill switch, remote control, and admission BEFORE
+      // guard.act so an idempotent replay can never return cached observations
+      // (such as OCR text) after a stop or consent withdrawal.
+      await this.refreshSafety();
+      const early = this.preActRefusal(request, options.admit);
+      if (early) {
+        this.host?.audit?.emit("desk.act", {
+          provider: pluginName,
+          deskId: request.deskId,
+          action: request.action.type,
+          ok: false,
+          error: early.error?.code,
+        });
+        return early;
+      }
+
+      const guard = this.guardFor(pluginName);
+      const parsedToken = parseFencingToken(request.fencingToken);
+      const currentFence = guard.fenceOf(request.deskId);
+      if (
+        parsedToken !== null &&
+        currentFence !== null &&
+        parsedToken > currentFence
+      ) {
+        // A strictly higher fencing token advances the lease: abort any older
+        // standalone action on this desk and partition vision refs.
+        this.bumpDeskLease(pluginName, request.deskId);
+      }
+      this.standaloneFenceSignals.set(
+        call.action,
+        this.deskFenceSignal(pluginName, request.deskId),
+      );
+      guarded = await guard.act(call);
+    } finally {
+      if (flightKey) this.inFlightActs.delete(flightKey);
+      doneFlight?.();
+    }
     const inScope = this.withinScope(guarded, call.action, options.appScope);
     const result = inScope ?? scopeChanged();
     // Audit the decision, never the payload: no typed text, file content,
@@ -1499,6 +1701,7 @@ export class DeskManager {
     }
     // The takeover's token is the desk's fence from now on.
     guard.raiseFence(deskId, fencingToken);
+    this.bumpDeskLease(pluginName, deskId);
     this.observer?.fenceRaised(pluginName, deskId, "takeover");
     // The person and the robot never drive the screen at the same time
     // (contract section 10): input waits until the script has paused.
@@ -1558,6 +1761,7 @@ export class DeskManager {
   ): Promise<void> {
     const pluginName = await this.resolveProviderName(provider);
     this.guardFor(pluginName).raiseFence(deskId, token);
+    this.bumpDeskLease(pluginName, deskId);
     this.observer?.fenceRaised(pluginName, deskId, "takeover");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,
@@ -1582,6 +1786,7 @@ export class DeskManager {
    */
   fenceOut(pluginName: string, deskId: string, token: bigint): void {
     this.guardFor(pluginName).raiseFence(deskId, token);
+    this.bumpDeskLease(pluginName, deskId);
     this.observer?.fenceRaised(pluginName, deskId, "user_input");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,
@@ -1611,6 +1816,12 @@ export class DeskManager {
       providers: this.entries().length,
     };
   }
+}
+
+function parseFencingToken(value: bigint | string): bigint | null {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (!/^\d{1,30}$/.test(value)) return null;
+  return BigInt(value);
 }
 
 function killed(): DeskBackendResult {
