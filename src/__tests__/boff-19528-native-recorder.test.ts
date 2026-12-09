@@ -1463,6 +1463,164 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     expect(summary).toMatchObject({ ok: true, reason: "stopped" });
     expect(Date.now() - startedStop).toBeLessThan(1_000);
   });
+
+  it("Round-3 #1 & #5: keeps isActive true during flush, blocks overlapping start, and protects newer indicator ownership", async () => {
+    const t = await setupNative({ limits: { lookMs: 120 } });
+    await t.start({ recordingId: "rec-old" });
+    t.emitLocal({ kind: "text", text: "buffered", fieldSecret: "plain" });
+    await Bun.sleep(20);
+    // Stall activeApp so graceful stop stays in flushing state.
+    t.backend.activeApp = () =>
+      new Promise<DeskAppInfo | null>(() => undefined);
+    const stopPromise = t.stop({ recordingId: "rec-old" });
+    expect(t.recorder.isActive()).toBe(true);
+    // Concurrent start while previous recording is still flushing is refused.
+    const overlap = await t.start({ recordingId: "rec-new" });
+    expect(overlap).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+    // Also verify manager.showRecording ownership guard directly: clearing with
+    // an older recordingId never wipes a newer recording's active indicator.
+    t.manager.showRecording(
+      "desk-native",
+      {
+        recordingId: "rec-owned",
+        label: "FluidGrids recording — Stop",
+        since: new Date().toISOString(),
+        holderKind: "workflow",
+      },
+      t.backend,
+    );
+    const beforeLen = t.indicatorHistory.length;
+    t.manager.showRecording("desk-native", null, t.backend, "rec-stale");
+    expect(t.indicatorHistory.length).toBe(beforeLen);
+    expect(t.indicatorHistory.at(-1)?.recordingId).toBe("rec-owned");
+    t.manager.showRecording("desk-native", null, t.backend, "rec-owned");
+    expect(t.indicatorHistory.at(-1)).toBeNull();
+
+    await stopPromise;
+    expect(t.recorder.isActive()).toBe(false);
+  });
+
+  it("Round-3 #4: respects armedPickId 'none' for ordinary clicks and swallows stale numeric pick clicks", async () => {
+    const clicks: DeskAction[] = [];
+    const t = await setupNative({
+      answer: (action) => {
+        if (action.type === "click") clicks.push(action);
+        return undefined;
+      },
+    });
+    // Arm a live-view pick.
+    const pendingPick = t.pick({ timeoutMs: 2_000 });
+    await Bun.sleep(20);
+    const capturedId = t.manager.capturePickId(
+      "desk-native",
+      { type: "click", target: { by: "point", ...EDITOR } },
+      "default",
+    );
+    expect(typeof capturedId).toBe("number");
+
+    // An ordinary click stamped "none" at ingress must reach the desk even
+    // while a pick is armed!
+    const ordinary = await t.manager.input(
+      "default",
+      "10",
+      { type: "click", target: { by: "point", x: 12, y: 14 } },
+      { provider: "desk-native", timeoutMs: 1_000, armedPickId: "none" },
+    );
+    expect(ordinary.ok).toBe(true);
+    expect(clicks).toHaveLength(1);
+
+    // Complete the pick so its tap is unregistered.
+    await t.manager.input(
+      "default",
+      "11",
+      { type: "click", target: { by: "point", ...EDITOR } },
+      { provider: "desk-native", timeoutMs: 1_000, armedPickId: capturedId },
+    );
+    expect(await pendingPick).toMatchObject({ ok: true, point: EDITOR });
+
+    // A second click stamped with the settled numeric pickId must STILL be
+    // swallowed even though the pick tap is already gone!
+    const stalePickClick = await t.manager.input(
+      "default",
+      "12",
+      { type: "click", target: { by: "point", x: 50, y: 60 } },
+      { provider: "desk-native", timeoutMs: 1_000, armedPickId: capturedId },
+    );
+    expect(stalePickClick.ok).toBe(true);
+    expect(clicks).toHaveLength(1);
+  });
+
+  it("Round-3 #6: keeps scoped local recording fail-closed when spoofed recovery window fails live visible()", async () => {
+    const t = await setupNative();
+    await t.start();
+    // Switch to disallowed app, then emit a spoofed allow-listed window event
+    // while live OS foreground is STILL the disallowed app.
+    t.front.app = { name: "1Password", bundleId: "1password.exe" };
+    t.emitLocal({ kind: "window", app: "1password.exe", title: "Vault" });
+    t.emitLocal({ kind: "window", app: APP, title: "Spoofed Notepad" });
+    t.emitLocal({
+      kind: "text",
+      text: "MustNeverLeakFromSpoofedWindow",
+      fieldSecret: "plain",
+    });
+    const summary = await t.stop();
+    expect(JSON.stringify(t.events)).not.toContain(
+      "MustNeverLeakFromSpoofedWindow",
+    );
+    expect(summary["outside"]).toBeGreaterThanOrEqual(2);
+  });
+
+  it("Round-3 #3: vision wrapper rechecks enforcesExpectedWindow after admission before rawBackend.act", async () => {
+    let enforce = true;
+    let rawTyped = 0;
+    const rawBackend: DeskBackend = {
+      kind: "windows",
+      actions: ["type", "screenshot"],
+      capabilities: () => ({
+        actions: ["type", "screenshot"],
+        targetKinds: ["ref", "point"],
+        selectorPlatforms: [],
+        ...(enforce ? { enforcesExpectedWindow: true } : {}),
+      }),
+      act: async (action) => {
+        if (action.type === "type") rawTyped += 1;
+        return { ok: true };
+      },
+    };
+    const { wrapWithVision } = await import("../vision.js");
+    const wrapped = wrapWithVision(
+      rawBackend,
+      {
+        kind: "vision",
+        deskContractVersion: 3,
+        ocrVersion: "1.0.0",
+        wrap: (inner) => inner,
+      },
+      {
+        topLevelScreenshots: new WeakSet(),
+        wrapperSignal: new AbortController().signal,
+        recheckAdmission: async () => {
+          // Flip capability mid-admission!
+          enforce = false;
+          return null;
+        },
+      },
+    );
+    const res = await wrapped.act(
+      {
+        type: "type",
+        text: "secret",
+        expectedWindow: { app: APP, processName: APP },
+      },
+      { deskId: "default", signal: new AbortController().signal, paths: {} },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe("UNSUPPORTED_ON_DESK");
+    expect(rawTyped).toBe(0);
+  });
 });
 
 describe("SDK runDeskRecordContractSuite compatibility", () => {

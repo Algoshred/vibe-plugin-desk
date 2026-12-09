@@ -251,7 +251,17 @@ function pickOwnStringArray<T extends string>(
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   if (!desc || !("value" in desc) || !Array.isArray(desc.value)) return [];
   const arr = desc.value as unknown[];
-  const len = Math.min(arr.length, 256);
+  const lenDesc = Object.getOwnPropertyDescriptor(arr, "length");
+  if (
+    !lenDesc ||
+    !("value" in lenDesc) ||
+    typeof lenDesc.value !== "number" ||
+    !Number.isInteger(lenDesc.value) ||
+    lenDesc.value <= 0
+  ) {
+    return [];
+  }
+  const len = Math.min(lenDesc.value, 256);
   const out: T[] = [];
   for (let i = 0; i < len; i += 1) {
     const elDesc = Object.getOwnPropertyDescriptor(arr, i);
@@ -592,7 +602,10 @@ export function wrapWithVision(
       return backendEnforcesAppScope(rawBackend);
     },
     ...(typeof rawBackend.capabilities === "function"
-      ? { capabilities: () => rawBackend.capabilities!() }
+      ? {
+          capabilities: () =>
+            mergeAdditiveCapabilities(undefined, rawBackend.capabilities!()),
+        }
       : {}),
     ...(typeof extras.sessions === "function"
       ? { sessions: (signal?: AbortSignal) => extras.sessions!(signal) }
@@ -651,11 +664,32 @@ export function wrapWithVision(
       }
 
       // Every non-screenshot action and every direct (top-level) screenshot
-      // passes straight through untouched with the real deskId.
+      // passes straight through untouched with the real deskId. For atomic
+      // `expectedWindow`-bound `type` actions, re-verify atomic enforcement
+      // synchronously right before `rawBackend.act` after the admission await (Finding #3).
       if (
         action.type !== "screenshot" ||
         options.topLevelScreenshots?.has(action)
       ) {
+        if (action.type === "type" && action.expectedWindow !== undefined) {
+          let liveRawCaps:
+            ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined;
+          try {
+            liveRawCaps = rawBackend.capabilities?.();
+          } catch {
+            liveRawCaps = undefined;
+          }
+          if (pickOwnBool(liveRawCaps, "enforcesExpectedWindow") !== true) {
+            return {
+              ok: false,
+              error: {
+                code: "UNSUPPORTED_ON_DESK",
+                message:
+                  "the desk provider changed and cannot enforce expectedWindow on type",
+              },
+            };
+          }
+        }
         return rawBackend.act(action, rawContext);
       }
 

@@ -587,14 +587,16 @@ export class DeskStreamSession {
     }
     this.pendingInputs += 1;
     const action = parsed.value;
-    // Snapshot any armed pick generation at socket ingress before queueing so
-    // a pick-intended click is still swallowed if a racing native pick settles
-    // while earlier inputs drain (M9).
-    const armedPickId = this.manager.capturePickId(
-      this.request.provider,
-      action,
-      this.request.deskId,
-    );
+    // Snapshot any armed pick generation (or explicit "none") at socket ingress
+    // before queueing so a pick-intended click is still swallowed if the pick
+    // settles while earlier inputs drain, and an ordinary click is never
+    // claimed by a pick armed later (Finding #4).
+    const armedPickId: number | "none" =
+      this.manager.capturePickId(
+        this.request.provider,
+        action,
+        this.request.deskId,
+      ) ?? "none";
     // Input runs one at a time, in the order it was sent.
     this.inputChain = this.inputChain
       .then(() => this.runInput(action, armedPickId))
@@ -605,7 +607,7 @@ export class DeskStreamSession {
 
   private async runInput(
     action: DeskAction,
-    armedPickId: number | null,
+    armedPickId: number | "none",
   ): Promise<void> {
     if (this.closed) return;
     const { deskId, fencingToken, provider } = this.request;
@@ -616,7 +618,7 @@ export class DeskStreamSession {
         ...(provider ? { provider } : {}),
         timeoutMs: this.options.inputTimeoutMs,
         signal: this.inputAbort.signal,
-        ...(armedPickId !== null ? { armedPickId } : {}),
+        armedPickId,
       });
     } catch {
       this.close(DESK_STREAM_CLOSE.UNAVAILABLE);

@@ -479,11 +479,12 @@ export class DeskManager {
     string,
     { backend: DeskBackend; stop: () => void }
   >();
-  // Track which backend currently displays a recording indicator so clearing
-  // always reaches it even if the provider reloads or the manager stops.
+  // Track which backend and recording currently own a recording indicator so
+  // clearing reaches it across reloads/stops and a stale recording can never
+  // wipe a newer recording's indicator (Finding #1).
   private readonly activeRecordingIndicators = new Map<
     string,
-    DeskBackend & DeskSafetyHooks
+    { backend: DeskBackend & DeskSafetyHooks; recordingId: string }
   >();
   // Shared capture suppression state (P2-17c / DR4): prevents both job
   // screenshots and live-view frames from capturing during secret steps.
@@ -545,6 +546,7 @@ export class DeskManager {
     pluginName: string,
     state: DeskRecordingState | null,
     targetBackend?: DeskBackend,
+    recordingId?: string,
   ): boolean {
     if (state !== null) {
       const parsed = parseDeskRecordingState(state);
@@ -559,7 +561,10 @@ export class DeskManager {
       if (typeof backend?.showRecording !== "function") return false;
       try {
         backend.showRecording(parsed.value);
-        this.activeRecordingIndicators.set(pluginName, backend);
+        this.activeRecordingIndicators.set(pluginName, {
+          backend,
+          recordingId: parsed.value.recordingId,
+        });
         return true;
       } catch (err) {
         this.options.logger?.warn(
@@ -574,13 +579,34 @@ export class DeskManager {
       }
     }
     const tracked = this.activeRecordingIndicators.get(pluginName);
+    if (
+      recordingId !== undefined &&
+      tracked &&
+      tracked.recordingId !== recordingId
+    ) {
+      // A newer recording owns the indicator on this provider: never clear its
+      // active overlay; only clean up a distinct stale backend instance if given.
+      if (
+        targetBackend &&
+        targetBackend !== tracked.backend &&
+        typeof (targetBackend as DeskBackend & DeskSafetyHooks)
+          .showRecording === "function"
+      ) {
+        try {
+          (targetBackend as DeskBackend & DeskSafetyHooks).showRecording!(null);
+        } catch {
+          // Best-effort cleanup of stale backend only.
+        }
+      }
+      return true;
+    }
     this.activeRecordingIndicators.delete(pluginName);
     const current = this.backendOf(pluginName) as
       (DeskBackend & DeskSafetyHooks) | undefined;
     const targets = new Set<DeskBackend & DeskSafetyHooks>();
     if (targetBackend)
       targets.add(targetBackend as DeskBackend & DeskSafetyHooks);
-    if (tracked) targets.add(tracked);
+    if (tracked) targets.add(tracked.backend);
     if (current) targets.add(current);
     let ok = true;
     for (const target of targets) {
@@ -620,7 +646,7 @@ export class DeskManager {
   /** Forget every guard. In-flight actions finish; new ones are refused. */
   stop(): void {
     this.stopped = true;
-    for (const [pluginName, backend] of this.activeRecordingIndicators) {
+    for (const [pluginName, { backend }] of this.activeRecordingIndicators) {
       if (typeof backend.showRecording !== "function") continue;
       try {
         backend.showRecording(null);
@@ -2326,8 +2352,14 @@ export class DeskManager {
       appScope?: DeskAppScope;
       /** Checked synchronously after async preflight and right before dispatch. */
       admit?: () => string | null;
-      /** Pick generation captured at socket/bridge ingress before queueing (M9). */
-      armedPickId?: number | null;
+      /**
+       * Pick generation captured at socket/bridge ingress before queueing:
+       * a number binds the click strictly to that pick (and still swallows it
+       * if that pick already settled); `"none"` marks an ordinary click that
+       * arrived before any pick was armed and must not be claimed by a later
+       * pick (M9 / Finding #4).
+       */
+      armedPickId?: number | "none" | null;
     },
   ): Promise<DeskActResult> {
     const refuse = (
@@ -2350,17 +2382,21 @@ export class DeskManager {
       return refuse("TIMEOUT", "the input request was cancelled");
     }
     // Capture any armed pick generation at receipt (or preserve one already
-    // captured at WebSocket/bridge ingress before queueing, M9).
+    // captured at WebSocket/bridge ingress before queueing, M9 / Finding #4).
+    const skipPickIntercept = options.armedPickId === "none";
+    const preCapturedPickId =
+      typeof options.armedPickId === "number" ? options.armedPickId : null;
     const armedPickIds = new Map<DeskInputTap, number | null>();
-    const preCapturedPickId = options.armedPickId ?? null;
-    for (const tap of this.inputTaps) {
-      try {
-        const id =
-          preCapturedPickId ??
-          tap.capturePickId?.(options.provider, action, deskId);
-        if (id !== undefined && id !== null) armedPickIds.set(tap, id);
-      } catch {
-        // Ignore tap failure at capture time.
+    if (!skipPickIntercept) {
+      for (const tap of this.inputTaps) {
+        try {
+          const id =
+            preCapturedPickId ??
+            tap.capturePickId?.(options.provider, action, deskId);
+          if (id !== undefined && id !== null) armedPickIds.set(tap, id);
+        } catch {
+          // Ignore tap failure at capture time.
+        }
       }
     }
     const pluginName = await this.resolveProviderName(options.provider);
@@ -2407,26 +2443,37 @@ export class DeskManager {
       return refuse("DESK_UNAVAILABLE", "the robot is pausing; try again");
     }
     // The picker takes the click the person aimed at an element (P2-04b):
-    // it is answered as done and never reaches the app. Check both currently
-    // registered taps and any tap that saw an armed pick at input receipt.
-    const interceptCandidates = new Set<DeskInputTap>([
-      ...this.inputTaps,
-      ...armedPickIds.keys(),
-    ]);
-    for (const tap of interceptCandidates) {
-      let taken = false;
-      try {
-        taken =
-          tap.intercept?.(
-            pluginName,
-            action,
-            deskId,
-            armedPickIds.get(tap) ?? preCapturedPickId,
-          ) === true;
-      } catch {
-        // A picker that fails lets the input through, as if it were not there.
+    // it is answered as done and never reaches the app. Ordinary clicks marked
+    // `"none"` at ingress are never claimed by a later-armed pick, while clicks
+    // stamped with a numeric pick id at ingress are still swallowed even if the
+    // original pick settled and unregistered its tap while queued (Finding #4).
+    if (!skipPickIntercept) {
+      const interceptCandidates = new Set<DeskInputTap>([
+        ...this.inputTaps,
+        ...armedPickIds.keys(),
+      ]);
+      for (const tap of interceptCandidates) {
+        let taken = false;
+        try {
+          taken =
+            tap.intercept?.(
+              pluginName,
+              action,
+              deskId,
+              armedPickIds.get(tap) ?? preCapturedPickId,
+            ) === true;
+        } catch {
+          // A picker that fails lets the input through, as if it were not there.
+        }
+        if (taken) return { ok: true, provenance: "UNTRUSTED" };
       }
-      if (taken) return { ok: true, provenance: "UNTRUSTED" };
+      if (
+        preCapturedPickId !== null &&
+        action.type === "click" &&
+        action.target.by === "point"
+      ) {
+        return { ok: true, provenance: "UNTRUSTED" };
+      }
     }
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const caller = options.signal

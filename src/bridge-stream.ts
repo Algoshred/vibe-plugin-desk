@@ -885,9 +885,19 @@ export class DeskBridgeStreams {
         "the desk stream belongs to another session",
       );
     }
+    // Snapshot any armed pick generation (or explicit "none") synchronously at
+    // ingress before queueing on `stream.inputChain` and before `fenceOf` so a
+    // pick-intended click is still swallowed if the pick settles while queued,
+    // and an ordinary click is never claimed by a pick armed later (Finding #4).
+    const ingressPickId: number | "none" =
+      this.manager.capturePickId(
+        stream.provider,
+        { type: "click", target: { by: "point", x: 0, y: 0 } },
+        stream.start.sessionKey,
+      ) ?? "none";
     // One message at a time per stream, in the order they came.
     const run = stream.inputChain.then(() =>
-      this.runInput(stream, input, context.signal),
+      this.runInput(stream, input, context.signal, ingressPickId),
     );
     stream.inputChain = run.then(
       () => undefined,
@@ -900,6 +910,7 @@ export class DeskBridgeStreams {
     stream: RunningStream,
     input: BridgeStreamInput,
     signal: AbortSignal,
+    ingressPickId: number | "none",
   ): Promise<Record<string, unknown>> {
     if (stream.closed) {
       throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
@@ -949,18 +960,12 @@ export class DeskBridgeStreams {
       actions.push(parsed.value);
     }
     stream.input = state;
-    const armedPickIds = actions.map((action) =>
-      this.manager.capturePickId(
-        stream.provider,
-        action,
-        stream.start.sessionKey,
-      ),
-    );
     const stop = AbortSignal.any([signal, stream.abort.signal]);
     let applied = 0;
     for (let i = 0; i < actions.length; i += 1) {
       const action = actions[i]!;
-      const armedPickId = armedPickIds[i] ?? null;
+      const armedPickId: number | "none" =
+        action.type === "click" ? ingressPickId : "none";
       if (stream.closed || stream.abort.signal.aborted) {
         throw new DeskStreamError("STREAM_CLOSED", "the desk stream ended");
       }
@@ -986,7 +991,7 @@ export class DeskBridgeStreams {
             provider: stream.provider,
             timeoutMs: this.limits.inputTimeoutMs,
             signal: stop,
-            ...(armedPickId !== null ? { armedPickId } : {}),
+            armedPickId,
             ...(stream.appScope ? { appScope: stream.appScope } : {}),
             admit: () => {
               if (stream.closed || stream.abort.signal.aborted) {

@@ -238,11 +238,24 @@ interface Recording {
   lastWindowTitle: string | null;
   /** Set synchronously when a native `window` event names a disallowed app. */
   inDisallowedWindow: boolean;
+  /**
+   * False on a scoped recording after a disallowed/malformed/dropped window
+   * boundary until an allow-listed window event passes live `visible()` checks
+   * at the current `scopeEpoch` (Finding #6).
+   */
+  scopeVerified: boolean;
+  scopeEpoch: number;
   /** Coalesce chain invalidations so drops never grow the chain unboundedly (Low #9). */
   targetResetQueued: boolean;
   fullResetQueued: boolean;
+  /** One-shot guard so each recording clears its indicator at most once (Finding #1). */
+  indicatorCleared: boolean;
+  /** True during graceful stop while awaiting final async safety verification (Finding #8). */
+  holdDrain: boolean;
   /** Aborted when a hard stop preempts a graceful stop wait (Finding #8). */
   stopAbort: AbortController;
+  /** Kill-switch listener kept active through flushing until `finish()` completes (Finding #5). */
+  killUnsub: (() => void) | null;
   queue: Array<{ envelope: RecordEnvelope; bytes: number }>;
   queueBytes: number;
   mask: RecordingMask;
@@ -443,6 +456,7 @@ export class DeskRecorder {
   private readonly limits: RecorderLimits;
   private readonly now: () => number;
   private recording: Recording | null = null;
+  private readonly flushing = new Set<Recording>();
   private readonly ended = new Map<string, RecordingSummary>();
   private pick: Pick | null = null;
   private nextPickId = 1;
@@ -458,7 +472,7 @@ export class DeskRecorder {
 
   /** True while a recording or element pick is active or flushing events. */
   isActive(): boolean {
-    return this.recording !== null || this.picking;
+    return this.recording !== null || this.flushing.size > 0 || this.picking;
   }
 
   /** The running recording, for `desk.health`; null when none runs. */
@@ -520,6 +534,18 @@ export class DeskRecorder {
         "a recording is already running on this machine",
       );
     }
+    if (this.flushing.size > 0) {
+      return refuse(
+        "DESK_UNAVAILABLE",
+        "a previous recording is still finishing on this machine",
+      );
+    }
+    if (this.flushing.size > 0) {
+      return refuse(
+        "DESK_UNAVAILABLE",
+        "a previous recording is still finishing on this machine",
+      );
+    }
     if (this.ended.has(recordingId)) {
       return refuse("DESK_UNAVAILABLE", "this recording has already ended");
     }
@@ -577,6 +603,12 @@ export class DeskRecorder {
       return refuse(
         "DESK_UNAVAILABLE",
         "a recording is already running on this machine",
+      );
+    }
+    if (this.flushing.size > 0) {
+      return refuse(
+        "DESK_UNAVAILABLE",
+        "a previous recording is still finishing on this machine",
       );
     }
 
@@ -650,9 +682,14 @@ export class DeskRecorder {
       lastApp: null,
       lastWindowTitle: null,
       inDisallowedWindow: false,
+      scopeVerified: true,
+      scopeEpoch: 0,
       targetResetQueued: false,
       fullResetQueued: false,
+      indicatorCleared: false,
+      holdDrain: false,
       stopAbort: new AbortController(),
+      killUnsub: null,
       queue: [],
       queueBytes: 0,
       mask: new RecordingMask({
@@ -671,6 +708,8 @@ export class DeskRecorder {
       recording.accepting = false;
       recording.closing = true;
       recording.ended = true;
+      recording.killUnsub?.();
+      recording.killUnsub = null;
       for (const stop of recording.unsubscribe.splice(0)) {
         try {
           stop();
@@ -678,7 +717,15 @@ export class DeskRecorder {
           // Ignore rollback cleanup failure.
         }
       }
-      this.options.manager.showRecording(provider, null, backend);
+      if (!recording.indicatorCleared) {
+        recording.indicatorCleared = true;
+        this.options.manager.showRecording(
+          provider,
+          null,
+          backend,
+          recording.id,
+        );
+      }
       if (this.recording === recording) this.recording = null;
       this.syncTap();
     };
@@ -715,8 +762,11 @@ export class DeskRecorder {
             recording.dropped += 1;
             if (boundaryLost && recording.apps !== null) {
               // Rejected or uninspectable window boundary on a scoped recording:
-              // fail closed until a valid allowed window event arrives (Finding #2).
+              // fail closed until a valid allowed window event passes live
+              // foreground verification (Finding #2 / Finding #6).
               recording.inDisallowedWindow = true;
+              recording.scopeVerified = false;
+              recording.scopeEpoch += 1;
               this.queueReset(recording, "full");
               return;
             }
@@ -744,9 +794,7 @@ export class DeskRecorder {
     this.syncTap();
     const onKill = () => void this.end(recording, "kill_switch");
     killSignal.addEventListener("abort", onKill, { once: true });
-    recording.unsubscribe.push(() =>
-      killSignal.removeEventListener("abort", onKill),
-    );
+    recording.killUnsub = () => killSignal.removeEventListener("abort", onKill);
     recording.timer = setInterval(
       () => void this.tick(recording),
       this.limits.tickMs,
@@ -775,8 +823,11 @@ export class DeskRecorder {
       payload["subject"] !== undefined || payload["steward"] !== undefined
         ? parseRequester(payload)
         : null;
-    const running = this.recording;
-    if (running && running.id === recordingId) {
+    const running =
+      (this.recording?.id === recordingId ? this.recording : null) ??
+      [...this.flushing].find((item) => item.id === recordingId) ??
+      null;
+    if (running) {
       if (named && holderKey(named) !== running.holderKey) {
         return refuse(
           "LOCAL_CONSENT_OFF",
@@ -795,6 +846,9 @@ export class DeskRecorder {
   stopAll(): void {
     this.stopped = true;
     if (this.recording) void this.end(this.recording, "plugin_stopped");
+    for (const r of [...this.flushing]) {
+      void this.end(r, "plugin_stopped");
+    }
     this.pickAbort?.abort();
     this.pick?.resolve(null);
     this.untap?.();
@@ -934,12 +988,16 @@ export class DeskRecorder {
   /** Process one already-validated native local user input event from `onRecordInput`. */
   private takeLocal(r: Recording, input: DeskProviderRecordInput): void {
     if (!r.accepting || r.ended || r.closing) return;
+    if (this.now() >= r.deadline) {
+      void this.end(r, "time_limit");
+      return;
+    }
     if (this.options.manager.backendInstanceOf(r.provider) !== r.backend) {
       void this.end(r, "plugin_stopped");
       return;
     }
     // Enforce disallowed window switches synchronously at receipt so backlog
-    // saturation can never drop a focus boundary (H1).
+    // saturation can never drop a focus boundary (H1 / Finding #6).
     if (input.kind === "window") {
       if (
         r.apps !== null &&
@@ -952,22 +1010,32 @@ export class DeskRecorder {
         )
       ) {
         r.inDisallowedWindow = true;
+        r.scopeVerified = false;
+        r.scopeEpoch += 1;
         r.outside += 1;
         this.queueReset(r, "full");
         return;
       }
+      const epochAtReceipt = r.scopeEpoch;
       r.inDisallowedWindow = false;
-    } else if (r.apps !== null && r.inDisallowedWindow) {
+      this.take(r, input, "local", epochAtReceipt);
+      return;
+    }
+    if (r.apps !== null && r.inDisallowedWindow) {
       r.outside += 1;
       this.queueReset(r, "full");
       return;
     }
-    this.take(r, input, "local");
+    this.take(r, input, "local", r.scopeEpoch);
   }
 
   /** Takeover input that ran on the desk: the bound recording hears it. */
   private appliedTo(r: Recording, action: DeskAction): void {
     if (!r.accepting || r.ended || r.closing || this.recording !== r) return;
+    if (this.now() >= r.deadline) {
+      void this.end(r, "time_limit");
+      return;
+    }
     if (this.options.manager.backendInstanceOf(r.provider) !== r.backend) {
       void this.end(r, "plugin_stopped");
       return;
@@ -1004,19 +1072,32 @@ export class DeskRecorder {
     r: Recording,
     input: DeskProviderRecordInput,
     source: InputSource,
+    epochAtReceipt = r.scopeEpoch,
   ): void {
     if (!r.accepting || r.ended) return;
+    if (this.now() >= r.deadline) {
+      void this.end(r, "time_limit");
+      return;
+    }
     if (r.backlog >= this.limits.backlog) {
       r.dropped += 1;
       if (r.apps !== null && input.kind === "window") {
         r.inDisallowedWindow = true;
+        r.scopeVerified = false;
+        r.scopeEpoch += 1;
       }
       this.queueReset(r, "full");
       return;
     }
+    // Reset coalescing flags once an accepted item enters the chain so any
+    // later drop queues a fresh invalidation after this capture (Finding #9).
+    r.targetResetQueued = false;
+    r.fullResetQueued = false;
     r.backlog += 1;
     r.chain = r.chain
-      .then(() => (r.closing ? undefined : this.capture(r, input, source)))
+      .then(() =>
+        r.closing ? undefined : this.capture(r, input, source, epochAtReceipt),
+      )
       .catch((err: unknown) => {
         r.dropped += 1;
         this.options.log?.warn(
@@ -1032,6 +1113,7 @@ export class DeskRecorder {
     r: Recording,
     input: DeskProviderRecordInput,
     source: InputSource,
+    epochAtReceipt = r.scopeEpoch,
   ): Promise<void> {
     if (this.options.manager.backendInstanceOf(r.provider) !== r.backend) {
       void this.end(r, "plugin_stopped");
@@ -1048,6 +1130,9 @@ export class DeskRecorder {
           },
         )
       ) {
+        r.inDisallowedWindow = true;
+        r.scopeVerified = false;
+        r.scopeEpoch += 1;
         r.pending = null;
         r.lastTarget = null;
         r.lastTargetSource = null;
@@ -1060,10 +1145,17 @@ export class DeskRecorder {
       r.lastTarget = null;
       r.lastTargetSource = null;
       if (!(await this.visible(r))) {
+        if (r.apps !== null) {
+          r.inDisallowedWindow = true;
+          r.scopeVerified = false;
+        }
         r.pending = null;
         r.lastApp = null;
         r.lastWindowTitle = null;
         return;
+      }
+      if (r.apps !== null && epochAtReceipt === r.scopeEpoch) {
+        r.scopeVerified = true;
       }
       const title = input.title?.trim() || null;
       if (
@@ -1083,6 +1175,15 @@ export class DeskRecorder {
           ...(title ? { title: r.mask.scrub(title) } : {}),
         },
       });
+      return;
+    }
+    if (r.apps !== null && source === "local" && !r.scopeVerified) {
+      // Do not process local input until a live-verified allow-listed window
+      // event has cleared the unverified scope state (Finding #6).
+      r.pending = null;
+      r.lastTarget = null;
+      r.lastTargetSource = null;
+      r.outside += 1;
       return;
     }
     if (input.kind === "text") {
@@ -1491,7 +1592,7 @@ export class DeskRecorder {
       r.queueBytes -= lost.bytes;
       r.dropped += 1;
     }
-    this.drain(r);
+    if (!r.holdDrain) this.drain(r);
   }
 
   /** The event within the size cap: without its crop, then its selector. */
@@ -1608,8 +1709,12 @@ export class DeskRecorder {
     }
   }
 
-  /** Synchronously detach hooks, timers, taps, and the recording indicator (Finding #8). */
-  private detachRecording(r: Recording): void {
+  /**
+   * Synchronously detach ingress, timers, native input hooks, taps, and this
+   * recording's indicator while keeping `r.killUnsub` active until `finish()`
+   * completes (Finding #1 / Finding #5 / Finding #8).
+   */
+  private detachInput(r: Recording): void {
     r.accepting = false;
     if (r.timer) clearInterval(r.timer);
     r.timer = null;
@@ -1620,8 +1725,14 @@ export class DeskRecorder {
         // Ignore individual unsubscribe failures so remaining cleanups run.
       }
     }
-    this.options.manager.showRecording(r.provider, null, r.backend);
-    if (this.recording === r) this.recording = null;
+    if (!r.indicatorCleared) {
+      r.indicatorCleared = true;
+      this.options.manager.showRecording(r.provider, null, r.backend, r.id);
+    }
+    if (this.recording === r) {
+      this.recording = null;
+      if (!r.ended) this.flushing.add(r);
+    }
     this.syncTap();
   }
 
@@ -1647,7 +1758,7 @@ export class DeskRecorder {
     reason: RecordingEndReason,
   ): Promise<RecordingSummary> {
     if (r.ending && reason !== "stopped") {
-      // Preempt an in-flight graceful stop immediately on kill/revoke/disposal (Finding #8).
+      // Preempt an in-flight graceful stop immediately on kill/revoke/disposal (Finding #5/#8).
       r.closing = true;
       r.ended = true;
       r.pending = null;
@@ -1655,7 +1766,7 @@ export class DeskRecorder {
       r.queue = [];
       r.queueBytes = 0;
       r.stopAbort.abort();
-      this.detachRecording(r);
+      this.detachInput(r);
       return r.ending;
     }
     r.ending ??= this.finish(r, reason);
@@ -1669,21 +1780,67 @@ export class DeskRecorder {
     // Detach ingress, native hook, and indicator SYNCHRONOUSLY at the cutoff
     // so a slow foreground lookup can never delay hook/indicator cleanup (Finding #8).
     const snapshotChain = r.chain;
-    this.detachRecording(r);
+    if (reason === "stopped") {
+      // Defer bridge publishing during graceful stop until the final async
+      // authorization check confirms remote control and consent are still on.
+      r.holdDrain = true;
+    }
+    this.detachInput(r);
     if (reason !== "stopped") {
       r.closing = true;
       r.stopAbort.abort();
     }
     try {
-      if (reason === "stopped") {
-        // Keep only the snapshot accepted before the cutoff, bounded by lookMs
-        // and interruptible immediately by a hard stop.
-        await Promise.race([
-          snapshotChain.catch(() => undefined),
-          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
-        ]);
+      try {
+        if (reason === "stopped") {
+          // Keep only the snapshot accepted before the cutoff, bounded by lookMs
+          // and interruptible immediately by a hard stop.
+          await Promise.race([
+            snapshotChain.catch(() => undefined),
+            this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
+          ]);
+        }
+        r.closing = true;
+        if (
+          reason === "stopped" &&
+          !r.stopAbort.signal.aborted &&
+          !this.stopped &&
+          this.now() < r.deadline &&
+          this.options.safety.watchEndedSync(r.requester, r.revision) === null
+        ) {
+          await Promise.race([
+            this.flushText(r).catch(() => undefined),
+            this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
+          ]);
+        }
+        if (
+          reason === "stopped" &&
+          !r.stopAbort.signal.aborted &&
+          !this.stopped &&
+          this.now() < r.deadline
+        ) {
+          // Refresh async remote-control master switch before final drain (Finding #7/#8).
+          const asyncStop = await Promise.race([
+            this.options.safety
+              .watchEnded(r.requester, r.revision)
+              .catch(() => "kill_switch" as const),
+            this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
+              () => "kill_switch" as const,
+            ),
+          ]);
+          if (asyncStop !== null) {
+            r.stopAbort.abort();
+          }
+        }
+      } finally {
+        r.closing = true;
+        r.ended = true;
+        r.pending = null;
+        r.holdDrain = false;
+        this.detachInput(r);
       }
-      r.closing = true;
+      // Only drain remaining queued envelopes on graceful stop while still
+      // authorized and within deadline; hard stops discard unsent data (Finding #7/#8).
       if (
         reason === "stopped" &&
         !r.stopAbort.signal.aborted &&
@@ -1691,80 +1848,47 @@ export class DeskRecorder {
         this.now() < r.deadline &&
         this.options.safety.watchEndedSync(r.requester, r.revision) === null
       ) {
-        await Promise.race([
-          this.flushText(r).catch(() => undefined),
-          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal),
-        ]);
+        this.drain(r);
       }
-      if (
-        reason === "stopped" &&
-        !r.stopAbort.signal.aborted &&
-        !this.stopped &&
-        this.now() < r.deadline
-      ) {
-        // Refresh async remote-control master switch before final drain (Finding #7).
-        const asyncStop = await Promise.race([
-          this.options.safety
-            .watchEnded(r.requester, r.revision)
-            .catch(() => "kill_switch" as const),
-          this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
-            () => "kill_switch" as const,
-          ),
-        ]);
-        if (asyncStop !== null) {
-          r.stopAbort.abort();
-        }
+      // What the bridge never took is lost with the recording.
+      r.dropped += r.queue.length;
+      r.queue = [];
+      r.queueBytes = 0;
+      const summary: RecordingSummary = {
+        recordingId: r.id,
+        reason,
+        startedAt: r.startedAt,
+        stoppedAt: this.at(),
+        events: r.sent,
+        dropped: r.dropped,
+        masked: r.masked,
+        outside: r.outside,
+      };
+      this.ended.set(r.id, summary);
+      while (this.ended.size > this.limits.endedRecordings) {
+        this.ended.delete(this.ended.keys().next().value!);
       }
+      this.options.manager.audit("desk.record.stopped", {
+        ...r.audit,
+        provider: r.provider,
+        recordingId: r.id,
+        reason,
+        events: summary.events,
+        dropped: summary.dropped,
+        masked: summary.masked,
+        outside: summary.outside,
+      });
+      this.options.log?.info(
+        `desk recording ${r.id} ended (${reason}): ${summary.events} events, ${summary.dropped} dropped`,
+      );
+      return summary;
     } finally {
-      r.closing = true;
-      r.ended = true;
-      r.pending = null;
-      this.detachRecording(r);
+      r.killUnsub?.();
+      r.killUnsub = null;
+      this.flushing.delete(r);
+      this.detachInput(r);
+      if (!this.isActive()) this.options.onIdle?.();
     }
-    // Only drain remaining queued envelopes on graceful stop while still
-    // authorized and within deadline; hard stops discard unsent data (Finding #7/#8).
-    if (
-      reason === "stopped" &&
-      !r.stopAbort.signal.aborted &&
-      !this.stopped &&
-      this.now() < r.deadline &&
-      this.options.safety.watchEndedSync(r.requester, r.revision) === null
-    ) {
-      this.drain(r);
-    }
-    // What the bridge never took is lost with the recording.
-    r.dropped += r.queue.length;
-    r.queue = [];
-    r.queueBytes = 0;
-    const summary: RecordingSummary = {
-      recordingId: r.id,
-      reason,
-      startedAt: r.startedAt,
-      stoppedAt: this.at(),
-      events: r.sent,
-      dropped: r.dropped,
-      masked: r.masked,
-      outside: r.outside,
-    };
-    this.ended.set(r.id, summary);
-    while (this.ended.size > this.limits.endedRecordings) {
-      this.ended.delete(this.ended.keys().next().value!);
-    }
-    this.options.manager.audit("desk.record.stopped", {
-      ...r.audit,
-      provider: r.provider,
-      recordingId: r.id,
-      reason,
-      events: summary.events,
-      dropped: summary.dropped,
-      masked: summary.masked,
-      outside: summary.outside,
-    });
-    this.options.log?.info(
-      `desk recording ${r.id} ended (${reason}): ${summary.events} events, ${summary.dropped} dropped`,
-    );
-    if (!this.isActive()) this.options.onIdle?.();
-    return summary;
   }
 
   // Picking -------------------------------------------------------------------
@@ -1823,6 +1947,7 @@ export class DeskRecorder {
     const opController = new AbortController();
     this.pickAbort = opController;
     const killSignal = this.options.manager.killSignal();
+    const deadlineAt = this.now() + waitMs;
     const deadline = AbortSignal.timeout(waitMs);
     const opSignal = AbortSignal.any([
       deadline,
@@ -1875,10 +2000,39 @@ export class DeskRecorder {
         );
       }
       // The point is checked again: the approval may have changed meanwhile.
-      const still = await this.options.safety.watchEnded(
-        requester,
-        permit.revision,
-      );
+      const preFindRemainingMs = Math.max(0, deadlineAt - this.now());
+      const still =
+        preFindRemainingMs === 0 || opSignal.aborted
+          ? ("timeout" as const)
+          : await Promise.race([
+              this.options.safety
+                .watchEnded(requester, permit.revision)
+                .catch(() => "kill_switch" as const),
+              this.waitOrAbort(
+                Math.min(this.limits.lookMs, preFindRemainingMs),
+                opSignal,
+              ).then(() => "timeout" as const),
+            ]);
+      if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
+        return refuse("KILL_SWITCH", "the kill switch is engaged");
+      }
+      if (this.stopped) {
+        return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+      }
+      if (
+        still === "timeout" ||
+        this.now() >= deadlineAt ||
+        deadline.aborted ||
+        signal?.aborted ||
+        opSignal.aborted
+      ) {
+        return refuse(
+          "TIMEOUT",
+          signal?.aborted
+            ? "the pick was cancelled"
+            : "the pick timed out before finishing",
+        );
+      }
       if (still) {
         if (still === "kill_switch") {
           return refuse("KILL_SWITCH", "the kill switch is engaged");
@@ -1948,32 +2102,50 @@ export class DeskRecorder {
       ) {
         answer["cropPngBase64"] = crop;
       }
-      // Final authorization & cancellation gate: await full async refresh FIRST,
-      // then synchronously recheck kill, disposal, deadline/opSignal, and
-      // approval revision immediately before returning match data (Finding #6).
-      const finalCheck = await this.options.safety.watchEnded(
-        requester,
-        permit.revision,
-      );
+      // Final authorization & cancellation gate: bound async refresh by the
+      // remaining pick budget and `opSignal`, then synchronously recheck kill,
+      // disposal, deadline/clock, and approval revision before returning (Finding #6/#7).
+      const remainingMs = Math.max(0, deadlineAt - this.now());
+      const finalCheck =
+        remainingMs === 0 ||
+        deadline.aborted ||
+        signal?.aborted ||
+        opSignal.aborted
+          ? ("timeout" as const)
+          : await Promise.race([
+              this.options.safety
+                .watchEnded(requester, permit.revision)
+                .catch(() => "kill_switch" as const),
+              this.waitOrAbort(
+                Math.min(this.limits.lookMs, remainingMs),
+                opSignal,
+              ).then(() => "timeout" as const),
+            ]);
       if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
         return refuse("KILL_SWITCH", "the kill switch is engaged");
       }
       if (this.stopped) {
         return refuse("DESK_OFFLINE", "the desk plugin is stopping");
       }
-      if (finalCheck) {
-        if (finalCheck === "kill_switch") {
-          return refuse("KILL_SWITCH", "the kill switch is engaged");
-        }
-        return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${finalCheck}`);
-      }
-      if (deadline.aborted || signal?.aborted || opSignal.aborted) {
+      if (
+        finalCheck === "timeout" ||
+        this.now() >= deadlineAt ||
+        deadline.aborted ||
+        signal?.aborted ||
+        opSignal.aborted
+      ) {
         return refuse(
           "TIMEOUT",
           signal?.aborted
             ? "the pick was cancelled"
             : "the pick timed out before finishing",
         );
+      }
+      if (finalCheck) {
+        if (finalCheck === "kill_switch") {
+          return refuse("KILL_SWITCH", "the kill switch is engaged");
+        }
+        return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${finalCheck}`);
       }
       const syncStill = this.options.safety.watchEndedSync(
         requester,
