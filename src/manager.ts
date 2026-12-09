@@ -226,10 +226,12 @@ function dispatch(
 function scopeSignature(
   action: DeskAction,
   appScope: DeskAppScope | undefined,
+  leaseGeneration: string,
 ): string {
   return JSON.stringify([
     action.type,
     appScope ? [...appScope.apps].sort() : null,
+    leaseGeneration,
   ]);
 }
 
@@ -434,6 +436,9 @@ export class DeskManager {
     DeskAction,
     AbortSignal
   >();
+  // Per-call lease generation string attached before guard execution so cached
+  // results cannot replay across leases or kill epochs.
+  private readonly callLeaseGenerations = new WeakMap<DeskAction, string>();
   // In-flight deduplication for concurrent standalone `act` calls with the same
   // (provider, deskId, idempotencyKey).
   private readonly inFlightActs = new Map<string, Promise<void>>();
@@ -551,6 +556,10 @@ export class DeskManager {
     return controller.signal;
   }
 
+  private leaseGenerationOf(pluginName: string, deskId: string): string {
+    return `${this.killGeneration}:${this.deskLeaseGenerations.get(this.deskKey(pluginName, deskId)) ?? 0}`;
+  }
+
   private bumpDeskLease(pluginName: string, deskId: string): void {
     const key = this.deskKey(pluginName, deskId);
     this.deskLeaseGenerations.set(
@@ -560,6 +569,25 @@ export class DeskManager {
     const previous = this.deskFenceControllers.get(key);
     this.deskFenceControllers.set(key, new AbortController());
     previous?.abort();
+  }
+
+  /**
+   * Rotate the desk's lease generation and abort pending standalone calls ONLY
+   * when the SDK guard's fence actually advanced (no-op or lower tokens leave
+   * current work untouched).
+   */
+  private syncFenceAdvance(
+    pluginName: string,
+    deskId: string,
+    beforeFence: bigint | null,
+  ): void {
+    const afterFence = this.guardFor(pluginName).fenceOf(deskId);
+    if (
+      afterFence !== null &&
+      (beforeFence === null || afterFence > beforeFence)
+    ) {
+      this.bumpDeskLease(pluginName, deskId);
+    }
   }
 
   private dropWrappedBackend(pluginName: string): void {
@@ -691,6 +719,7 @@ export class DeskManager {
     terms: DeskRunTerms,
   ): Promise<DeskRunHandle> {
     const guard = this.guardFor(pluginName);
+    const beforeFence = guard.fenceOf(request.deskId);
     let refused: DeskActError | null = null;
     this.runTerms = {
       ...terms,
@@ -700,6 +729,9 @@ export class DeskManager {
       const running = guard.run(request, executor);
       this.runTerms = null;
       const handle = await running;
+      if (handle.ack.accepted) {
+        this.syncFenceAdvance(pluginName, request.deskId, beforeFence);
+      }
       return refused && !handle.ack.accepted
         ? { ...handle, ack: { ...handle.ack, error: refused } }
         : handle;
@@ -722,14 +754,17 @@ export class DeskManager {
     },
   ): Promise<DeskActResult> {
     const call: DeskAction = { ...action };
+    const leaseGen = this.leaseGenerationOf(pluginName, run.request.deskId);
     this.callEpochs.set(call, this.epoch.signal);
     this.callerSignals.set(call, options.signal);
     this.callTrackers.set(call, options.track);
+    this.callLeaseGenerations.set(call, leaseGen);
     if (options.appScope) this.appScopes.set(call, options.appScope);
     if (options.admit) this.admissions.set(call, options.admit);
     const guarded = await run.act(call, step);
     const result =
-      this.withinScope(guarded, call, options.appScope) ?? scopeChanged();
+      this.withinScope(guarded, call, options.appScope, leaseGen) ??
+      scopeChanged();
     if (!LOOK_ACTIONS.has(action.type)) {
       this.host?.audit?.emit("desk.act", {
         provider: pluginName,
@@ -754,9 +789,10 @@ export class DeskManager {
     },
   ): ReturnType<DeskGuard["resume"]> {
     const guard = this.guardFor(pluginName);
+    const beforeFence = guard.fenceOf(request.deskId);
     // A token above every one seen is a newer lease, as `desk.fence` says it.
     guard.raiseFence(request.deskId, request.fencingToken);
-    this.bumpDeskLease(pluginName, request.deskId);
+    this.syncFenceAdvance(pluginName, request.deskId, beforeFence);
     return guard.resume(
       request.jobId,
       request.fencingToken,
@@ -1056,9 +1092,16 @@ export class DeskManager {
       const wrapped = wrapWithVision(raw, vision, {
         topLevelScreenshots: this.topLevelScreenshots,
         wrapperSignal: controller.signal,
-        leaseGeneration: (deskId) =>
-          `${this.killGeneration}:${this.deskLeaseGenerations.get(this.deskKey(pluginName, deskId)) ?? 0}`,
-        recheckAdmission: (ctx) => {
+        leaseGeneration: (deskId) => this.leaseGenerationOf(pluginName, deskId),
+        isWrapperCurrent: () => {
+          const current =
+            this.backendOf(pluginName) === raw &&
+            this.visionProvider() === vision;
+          if (!current) this.dropWrappedBackend(pluginName);
+          return current;
+        },
+        recheckAdmission: async (ctx) => {
+          await this.refreshSafety();
           if (this.killSwitchEngaged) return "the kill switch was pressed";
           if (!this.consent) return "remote control is off on this machine";
           const fn = (ctx as { [ADMIT_TAG]?: () => string | null })[ADMIT_TAG];
@@ -1304,8 +1347,13 @@ export class DeskManager {
       ...(appScope ? { appScope } : {}),
       ...(admit ? { [ADMIT_TAG]: admit } : {}),
     };
-    // Tagged with the scope it ran under, so the guard's stored copy carries it (`withinScope`).
-    const signature = scopeSignature(action, appScope);
+    // Tagged with the scope and lease it ran under, so the guard's stored copy
+    // carries it (`withinScope`) and cannot replay across scopes or leases.
+    const signature = scopeSignature(
+      action,
+      appScope,
+      this.callLeaseGenerations.get(action) ?? "",
+    );
     if (action.type === "screenshot") {
       this.topLevelScreenshots.add(action);
     }
@@ -1431,6 +1479,21 @@ export class DeskManager {
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
 
+    const guard = this.guardFor(pluginName);
+    const parsedToken = parseFencingToken(request.fencingToken);
+    const preFlightFence = guard.fenceOf(request.deskId);
+    if (
+      parsedToken !== null &&
+      preFlightFence !== null &&
+      parsedToken > preFlightFence
+    ) {
+      // A strictly higher fencing token advances the lease immediately (before
+      // waiting on any older in-flight same-key call): abort any older
+      // standalone action on this desk and partition vision refs.
+      guard.raiseFence(request.deskId, parsedToken);
+      this.syncFenceAdvance(pluginName, request.deskId, preFlightFence);
+    }
+
     // Deduplicate concurrent standalone calls sharing (provider, deskId,
     // idempotencyKey) so retries cannot execute twice while a slow vision
     // action is still in flight. Reserve the key synchronously right after the
@@ -1451,6 +1514,7 @@ export class DeskManager {
       );
     }
 
+    let leaseGen: string;
     let guarded: DeskActResult;
     try {
       // Enforce current kill switch, remote control, and admission BEFORE
@@ -1469,18 +1533,17 @@ export class DeskManager {
         return early;
       }
 
-      const guard = this.guardFor(pluginName);
-      const parsedToken = parseFencingToken(request.fencingToken);
       const currentFence = guard.fenceOf(request.deskId);
       if (
         parsedToken !== null &&
         currentFence !== null &&
         parsedToken > currentFence
       ) {
-        // A strictly higher fencing token advances the lease: abort any older
-        // standalone action on this desk and partition vision refs.
-        this.bumpDeskLease(pluginName, request.deskId);
+        guard.raiseFence(request.deskId, parsedToken);
+        this.syncFenceAdvance(pluginName, request.deskId, currentFence);
       }
+      leaseGen = this.leaseGenerationOf(pluginName, request.deskId);
+      this.callLeaseGenerations.set(call.action, leaseGen);
       this.standaloneFenceSignals.set(
         call.action,
         this.deskFenceSignal(pluginName, request.deskId),
@@ -1490,7 +1553,12 @@ export class DeskManager {
       if (flightKey) this.inFlightActs.delete(flightKey);
       doneFlight?.();
     }
-    const inScope = this.withinScope(guarded, call.action, options.appScope);
+    const inScope = this.withinScope(
+      guarded,
+      call.action,
+      options.appScope,
+      leaseGen,
+    );
     const result = inScope ?? scopeChanged();
     // Audit the decision, never the payload: no typed text, file content,
     // command or screenshot leaves through the audit log.
@@ -1519,11 +1587,12 @@ export class DeskManager {
     result: DeskActResult,
     action: DeskAction,
     appScope: DeskAppScope | undefined,
+    leaseGeneration: string,
   ): DeskActResult | null {
     const tagged = result as DeskActResult & { [SCOPE_TAG]?: string };
     const made = tagged[SCOPE_TAG];
     if (made === undefined) return result;
-    if (made !== scopeSignature(action, appScope)) return null;
+    if (made !== scopeSignature(action, appScope, leaseGeneration)) return null;
     const plain: DeskActResult & { [SCOPE_TAG]?: string } = { ...tagged };
     delete plain[SCOPE_TAG];
     return plain;
@@ -1700,8 +1769,9 @@ export class DeskManager {
       );
     }
     // The takeover's token is the desk's fence from now on.
+    const beforeFence = guard.fenceOf(deskId);
     guard.raiseFence(deskId, fencingToken);
-    this.bumpDeskLease(pluginName, deskId);
+    this.syncFenceAdvance(pluginName, deskId, beforeFence);
     this.observer?.fenceRaised(pluginName, deskId, "takeover");
     // The person and the robot never drive the screen at the same time
     // (contract section 10): input waits until the script has paused.
@@ -1760,8 +1830,10 @@ export class DeskManager {
     provider?: string,
   ): Promise<void> {
     const pluginName = await this.resolveProviderName(provider);
-    this.guardFor(pluginName).raiseFence(deskId, token);
-    this.bumpDeskLease(pluginName, deskId);
+    const guard = this.guardFor(pluginName);
+    const beforeFence = guard.fenceOf(deskId);
+    guard.raiseFence(deskId, token);
+    this.syncFenceAdvance(pluginName, deskId, beforeFence);
     this.observer?.fenceRaised(pluginName, deskId, "takeover");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,
@@ -1785,8 +1857,10 @@ export class DeskManager {
    * person at the machine takes control (S-16567).
    */
   fenceOut(pluginName: string, deskId: string, token: bigint): void {
-    this.guardFor(pluginName).raiseFence(deskId, token);
-    this.bumpDeskLease(pluginName, deskId);
+    const guard = this.guardFor(pluginName);
+    const beforeFence = guard.fenceOf(deskId);
+    guard.raiseFence(deskId, token);
+    this.syncFenceAdvance(pluginName, deskId, beforeFence);
     this.observer?.fenceRaised(pluginName, deskId, "user_input");
     this.host?.audit?.emit("desk.fence", {
       provider: pluginName,

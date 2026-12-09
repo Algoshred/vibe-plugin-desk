@@ -182,10 +182,16 @@ export interface WrapWithVisionOptions {
   /**
    * Optional admission re-check run right before dispatching a mutating input
    * (`click`, `type`, `scroll`) from `desk-vision` to the underlying provider.
+   * May be async so master safety config can be refreshed before input lands.
    */
   recheckAdmission?: (
     context: Parameters<DeskBackend["act"]>[1],
-  ) => string | null;
+  ) => string | null | Promise<string | null>;
+  /**
+   * Optional liveness check confirming the wrapped raw provider and
+   * `desk-vision` provider are still the active registrations in the registry.
+   */
+  isWrapperCurrent?: () => boolean;
 }
 
 /** True when `value` matches the `VisionProvider` contract from desk-vision. */
@@ -232,7 +238,9 @@ function normalizedScopeKey(
   scope: ValidatedAppScope | undefined | null,
 ): string {
   if (!scope) return "";
-  return [...new Set(scope.apps)].sort().join(",");
+  // JSON array serialization prevents delimiter collisions when an app name
+  // itself contains a comma (e.g. `["a,b"]` vs `["a","b"]`).
+  return JSON.stringify([...new Set(scope.apps)].sort());
 }
 
 /**
@@ -521,7 +529,11 @@ export function wrapWithVision(
           ? context
           : { ...context, deskId: realDeskId };
 
-      if (options.wrapperSignal?.aborted || context.signal.aborted) {
+      if (
+        options.wrapperSignal?.aborted ||
+        context.signal.aborted ||
+        options.isWrapperCurrent?.() === false
+      ) {
         return {
           ok: false,
           error: {
@@ -531,17 +543,31 @@ export function wrapWithVision(
         };
       }
 
-      // Re-check admission immediately before any mutating input reaches the
-      // underlying provider so a mid-vision revocation or kill never clicks.
+      // Re-check admission (including fresh master switches) immediately before
+      // any mutating input reaches the underlying provider so a mid-vision
+      // revocation, config change, or kill never clicks.
       if (
         MUTATING_VISION_ACTIONS.has(action.type) &&
         options.recheckAdmission
       ) {
-        const refusedBy = options.recheckAdmission(rawContext);
+        const refusedBy = await options.recheckAdmission(rawContext);
         if (refusedBy) {
           return {
             ok: false,
             error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+          };
+        }
+        if (
+          options.wrapperSignal?.aborted ||
+          context.signal.aborted ||
+          options.isWrapperCurrent?.() === false
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: "TIMEOUT",
+              message: "the action was cancelled before it finished",
+            },
           };
         }
       }
@@ -774,7 +800,11 @@ export function wrapWithVision(
       ? { capabilities: () => inner.capabilities!() }
       : {}),
     async act(action, context): Promise<DeskBackendResult> {
-      if (options.wrapperSignal?.aborted || context.signal.aborted) {
+      if (
+        options.wrapperSignal?.aborted ||
+        context.signal.aborted ||
+        options.isWrapperCurrent?.() === false
+      ) {
         return {
           ok: false,
           error: {

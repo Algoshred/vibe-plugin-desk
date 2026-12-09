@@ -180,6 +180,12 @@ function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
           depth: view.getUint8(start + 8),
           colorType: view.getUint8(start + 9),
         };
+        if (
+          limits.strict &&
+          (view.getUint8(start + 10) !== 0 || view.getUint8(start + 11) !== 0)
+        ) {
+          throw new PngError("unsupported PNG compression or filter method");
+        }
         if (view.getUint8(start + 12) !== 0) {
           throw new PngError("interlaced PNG files are not supported");
         }
@@ -235,6 +241,10 @@ function parseChunks(png: Uint8Array, limits: PngLimits): Parsed {
         offset = png.length;
         continue;
       default:
+        // Bit 5 of the first type byte is 0 for critical chunks (W3C PNG spec §5.4).
+        if (limits.strict && ((type >>> 24) & 0x20) === 0) {
+          throw new PngError("unknown critical PNG chunk");
+        }
         break;
     }
     offset = start + length + 4;

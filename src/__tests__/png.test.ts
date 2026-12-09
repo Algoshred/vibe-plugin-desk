@@ -131,6 +131,66 @@ describe("PNG round trip", () => {
     expect(() =>
       encodePng(gradient(32, 32), { level: 1, maxOutputLength: 8 }),
     ).toThrow("size budget");
+
+    // Non-zero IHDR compression/filter method and unknown critical chunks are
+    // refused under strict mode.
+    const badMethod = valid.slice();
+    badMethod[26] = 1; // compression method byte inside IHDR
+    expect(() =>
+      decodePng(badMethod, { ...SCREEN_PNG_LIMITS, strict: false }),
+    ).not.toThrow();
+    // Recompute valid IHDR CRC so we specifically hit the compression-method check.
+    const ihdrBad = new Uint8Array(13);
+    const ihdrView = new DataView(ihdrBad.buffer);
+    ihdrView.setUint32(0, 1);
+    ihdrView.setUint32(4, 1);
+    ihdrBad.set([8, 2, 1, 0, 0], 8);
+    const crcTable = Array.from({ length: 256 }, (_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k += 1)
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      return c >>> 0;
+    });
+    const crcOf = (bytes: Uint8Array) => {
+      let c = 0xffffffff;
+      for (const b of bytes) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const mk = (type: string, data: Uint8Array) => {
+      const out = new Uint8Array(12 + data.length);
+      const v = new DataView(out.buffer);
+      v.setUint32(0, data.length);
+      out.set(new TextEncoder().encode(type), 4);
+      out.set(data, 8);
+      v.setUint32(8 + data.length, crcOf(out.subarray(4, 8 + data.length)));
+      return out;
+    };
+    const withBadMethod = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mk("IHDR", ihdrBad),
+        mk("IDAT", new Uint8Array(deflateSync(Uint8Array.from([0, 1, 2, 3])))),
+        mk("IEND", new Uint8Array()),
+      ]),
+    );
+    expect(() =>
+      decodePng(withBadMethod, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("compression or filter");
+
+    const ihdrOk = ihdrBad.slice();
+    ihdrOk[10] = 0;
+    const withUnknownCritical = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        mk("IHDR", ihdrOk),
+        mk("CRIT", Uint8Array.from([1, 2, 3])),
+        mk("IDAT", new Uint8Array(deflateSync(Uint8Array.from([0, 1, 2, 3])))),
+        mk("IEND", new Uint8Array()),
+      ]),
+    );
+    expect(() =>
+      decodePng(withUnknownCritical, { ...SCREEN_PNG_LIMITS, strict: true }),
+    ).toThrow("unknown critical");
   });
 
   it("decodes greyscale as RGB", () => {

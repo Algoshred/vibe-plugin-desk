@@ -1097,6 +1097,120 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
     );
     expect(crossLease.ok).toBe(false);
     expect(crossLease.error?.code).toBe("TARGET_NOT_FOUND");
+
+    // Comma in an app name cannot collide with a two-app scope (`["a,b"]` vs `["a","b"]`).
+    const foundComma = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "2",
+        idempotencyKey: "scope-comma-1",
+        timeoutMs: 5_000,
+        action: { type: "find", target: SAMPLE_OCR_TARGET },
+      },
+      pluginName,
+      { appScope: { apps: ["a,b"] } },
+    );
+    expect(foundComma.ok).toBe(true);
+    const commaRef = foundComma.matches![0]!.ref;
+
+    // A no-op raiseFence (equal/lower token) does NOT invalidate the live ref.
+    await manager.raiseFence("d1", "2", pluginName);
+    const stillValid = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "2",
+        idempotencyKey: "scope-comma-ok",
+        timeoutMs: 5_000,
+        action: {
+          type: "get",
+          what: "text",
+          target: { by: "ref", ref: commaRef },
+        },
+      },
+      pluginName,
+      { appScope: { apps: ["a,b"] } },
+    );
+    expect(stillValid.ok).toBe(true);
+
+    // Distinct two-app scope `["a", "b"]` MUST NOT see `["a,b"]`'s ref.
+    const collided = await manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "2",
+        idempotencyKey: "scope-comma-2",
+        timeoutMs: 5_000,
+        action: {
+          type: "get",
+          what: "text",
+          target: { by: "ref", ref: commaRef },
+        },
+      },
+      pluginName,
+      { appScope: { apps: ["a", "b"] } },
+    );
+    expect(collided.ok).toBe(false);
+    expect(collided.error?.code).toBe("TARGET_NOT_FOUND");
+  });
+
+  it("refreshes master remote-control setting and wrapper liveness before vision dispatches input", async () => {
+    // 1. Turning desk.remote-control off mid-capture blocks the translated click.
+    const cfgCtx = await setupManager({
+      kind: "x11",
+      enforcesAppScope: true,
+      withVision: true,
+      checkDecodedPixels: () => {
+        cfgCtx.h.config[DESK_CONFIG.remoteControl] = "off";
+        return { verdict: "approved", origin: { x: 0, y: 0 }, pixelRatio: 1 };
+      },
+    });
+    const blockedClick = await cfgCtx.manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "mid-off",
+        timeoutMs: 5_000,
+        action: { type: "click", target: SAMPLE_IMAGE_TARGET },
+      },
+      cfgCtx.pluginName,
+    );
+    expect(blockedClick.ok).toBe(false);
+    expect(blockedClick.error?.code).toBe("LOCAL_CONSENT_OFF");
+    expect(cfgCtx.desk.calls.filter((c) => c.action.type === "click")).toEqual(
+      [],
+    );
+
+    // 2. Unloading desk-vision mid-capture blocks the translated click immediately.
+    const unloadCtx = await setupManager({
+      kind: "x11",
+      enforcesAppScope: true,
+      withVision: true,
+      checkDecodedPixels: () => {
+        unloadCtx.h.byType
+          .get(DESK_VISION_PROVIDER_TYPE)
+          ?.delete(DESK_VISION_PLUGIN_NAME);
+        return { verdict: "approved", origin: { x: 0, y: 0 }, pixelRatio: 1 };
+      },
+    });
+    const unloadedClick = await unloadCtx.manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "1",
+        idempotencyKey: "mid-unload",
+        timeoutMs: 5_000,
+        action: { type: "click", target: SAMPLE_IMAGE_TARGET },
+      },
+      unloadCtx.pluginName,
+    );
+    expect(unloadedClick.ok).toBe(false);
+    expect(unloadedClick.error?.code).toBe("TIMEOUT");
+    expect(
+      unloadCtx.desk.calls.filter((c) => c.action.type === "click"),
+    ).toEqual([]);
   });
 
   it("enforces desk guard fencing, idempotency, kill switch, consent, concurrent dedup, and mid-flight takeover abort", async () => {
