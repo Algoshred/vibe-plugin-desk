@@ -1832,25 +1832,6 @@ export class DeskRecorder {
     const point = { x: Math.round(input.x), y: Math.round(input.y) };
     const hit = await (eagerHit ??
       this.elementAt(r.provider, r.deskId, point, r.appScope, r.apps, source));
-    // Eager click-time `find` skips `refreshSafety()` at receipt so a popup
-    // cannot dismiss itself first; perform a bounded fresh authorization check
-    // before publishing the pointer event (Medium #4).
-    if (eagerHit) {
-      const freshRevoked = await Promise.race([
-        this.options.safety
-          .watchEnded(r.requester, r.revision)
-          .catch(() => "kill_switch" as const),
-        this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
-          () => "remote_control_off" as const,
-        ),
-      ]);
-      if (freshRevoked) {
-        r.lastTarget = null;
-        r.lastTargetSource = null;
-        void this.end(r, freshRevoked);
-        return;
-      }
-    }
     if (hit.status === "refused") {
       // An app-scoped provider: the click landed outside the allow list.
       r.outside += 1;
@@ -1882,6 +1863,25 @@ export class DeskRecorder {
       r.lastTarget = null;
       r.lastTargetSource = null;
       return;
+    }
+    // Eager click-time `find` skips `refreshSafety()` at receipt so a popup
+    // cannot dismiss itself first; perform a bounded fresh authorization check
+    // AFTER the final lookup, immediately before emitting the pointer event.
+    if (eagerHit) {
+      const freshRevoked = await Promise.race([
+        this.options.safety
+          .watchEnded(r.requester, r.revision)
+          .catch(() => "kill_switch" as const),
+        this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
+          () => "remote_control_off" as const,
+        ),
+      ]);
+      if (freshRevoked) {
+        r.lastTarget = null;
+        r.lastTargetSource = null;
+        void this.end(r, freshRevoked);
+        return;
+      }
     }
     if (
       r.apps !== null &&
