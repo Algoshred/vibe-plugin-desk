@@ -70,6 +70,7 @@ import {
   type DeskRunRequest,
   type DeskRunResult,
   type DeskSession,
+  type DeskTarget,
   type DeskWindow,
   parseDeskCancelRequest,
   parseDeskResumeRequest,
@@ -147,13 +148,13 @@ const DISABLED_SECRET_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * UI actions whose completion genuinely navigates or closes the view after a
- * secret step. Read-only steps (`log`, `set`, `waitFor`, `screenshot`) and
- * same-screen edits (`type`, `setValue`, `clear`, `select`, `check`, etc.)
- * keep screenshot & live-view suppression active while a secret may still be
- * visible. Suppression is released ONLY after one of these actions completes
- * (`STEP_PASSED`), never on `STEP_STARTED` (while element lookup runs) or on
- * `STEP_FAILED`.
+ * UI actions whose completion genuinely navigates, closes, or switches focus
+ * away from the screen after a secret step. Same-screen actions (`click`,
+ * `doubleClick`, `invoke`, `type`, `setValue`, `clear`, `select`, `check`, etc.)
+ * and read-only steps (`log`, `set`, `waitFor`, `screenshot`) keep screenshot
+ * & live-view suppression active while a secret may still be visible (for
+ * example, clicking "show password" or a checkbox). Suppression is released
+ * ONLY after one of these actions completes (`STEP_PASSED`) or on job finish.
  */
 const CAPTURE_SUPPRESSION_RELEASE_ACTIONS: ReadonlySet<string> = new Set([
   "navigate",
@@ -167,10 +168,33 @@ const CAPTURE_SUPPRESSION_RELEASE_ACTIONS: ReadonlySet<string> = new Set([
   "focus_window",
   "openApp",
   "windowState",
-  "click",
-  "doubleClick",
-  "invoke",
 ]);
+
+/**
+ * Whether a target carries an explicit app or non-wildcard window binding.
+ * Unscoped `find` targets (`text`, `image`, `point`, or `selector` without
+ * `app`/`window`) must not be stamped with post-hoc focused window provenance.
+ */
+function hasExplicitWindowScope(target: DeskTarget | undefined): boolean {
+  if (!target) return false;
+  if (target.by === "window") {
+    return target.app.trim().length > 0;
+  }
+  if (target.by === "selector") {
+    const hasApp = target.app !== undefined && target.app.trim().length > 0;
+    const hasWindow =
+      target.window !== undefined &&
+      ((target.window.title !== undefined &&
+        target.window.title.trim().length > 0 &&
+        target.window.titleMatch !== "wildcard") ||
+        (target.window.processName !== undefined &&
+          target.window.processName.trim().length > 0) ||
+        (target.window.class !== undefined &&
+          target.window.class.trim().length > 0));
+    return hasApp || hasWindow;
+  }
+  return false;
+}
 
 /** Maximum finished-job scrubbers retained while a recorder is active/flushing. */
 const MAX_RETAINED_SCRUBBERS = 8;
@@ -1198,8 +1222,13 @@ export class DeskRunner {
     if (result.ok) {
       if (action.type === "find" && Array.isArray(result.matches)) {
         job.refs.clear();
+        const sourceTargetScoped = hasExplicitWindowScope(action.target);
+        const anyScopedMatch =
+          sourceTargetScoped ||
+          result.matches.some((m) => hasExplicitWindowScope(m.selector));
         let sourceWindow: DeskWindow | undefined;
         if (
+          anyScopedMatch &&
           (job.secretStepActive || job.stepAction === "typeSecret") &&
           this.options.manager.kindOf(job.provider) !== "browser"
         ) {
@@ -1242,10 +1271,12 @@ export class DeskRunner {
           }
         }
         for (const match of result.matches) {
+          const matchScoped =
+            sourceTargetScoped || hasExplicitWindowScope(match.selector);
           job.refs.set(match.ref, {
             match,
             sourceTarget: action.target,
-            ...(sourceWindow ? { sourceWindow } : {}),
+            ...(sourceWindow && matchScoped ? { sourceWindow } : {}),
           });
         }
       } else if (

@@ -1625,6 +1625,31 @@ export class DeskManager {
         request.deskContractVersion,
       );
     }
+    if (
+      request.action.type === "screenshot" &&
+      this.isCaptureSuppressed(pluginName, request.deskId)
+    ) {
+      this.host?.audit?.emit("desk.act", {
+        provider: pluginName,
+        deskId: request.deskId,
+        action: request.action.type,
+        ok: false,
+        error: "DESK_UNAVAILABLE",
+        reason: "secret_capture_suppressed",
+      });
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: {
+            code: "DESK_UNAVAILABLE",
+            message: "capture is suppressed during a secret step",
+            detail: { reason: "secret_capture_suppressed" },
+          },
+        },
+        request.deskContractVersion,
+      );
+    }
     if (options.signal) this.callerSignals.set(call.action, options.signal);
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
@@ -1703,6 +1728,35 @@ export class DeskManager {
         });
         return early;
       }
+      if (
+        request.action.type === "screenshot" &&
+        this.isCaptureSuppressed(pluginName, request.deskId)
+      ) {
+        this.host?.audit?.emit("desk.act", {
+          provider: pluginName,
+          deskId: request.deskId,
+          action: request.action.type,
+          ok: false,
+          error: "DESK_UNAVAILABLE",
+          reason: "secret_capture_suppressed",
+        });
+        return deskResultFor(
+          {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_UNAVAILABLE",
+              message: "capture is suppressed during a secret step",
+              detail: { reason: "secret_capture_suppressed" },
+            },
+          },
+          request.deskContractVersion,
+        );
+      }
+      const captureEpochBefore =
+        request.action.type === "screenshot"
+          ? this.captureEpochOf(pluginName, request.deskId)
+          : undefined;
 
       const currentFence = guard.fenceOf(request.deskId);
       if (
@@ -1724,6 +1778,33 @@ export class DeskManager {
         this.deskFenceSignal(pluginName, request.deskId),
       );
       guarded = await guard.act(call);
+      if (
+        captureEpochBefore !== undefined &&
+        (this.isCaptureSuppressed(pluginName, request.deskId) ||
+          this.captureEpochOf(pluginName, request.deskId) !==
+            captureEpochBefore)
+      ) {
+        this.host?.audit?.emit("desk.act", {
+          provider: pluginName,
+          deskId: request.deskId,
+          action: request.action.type,
+          ok: false,
+          error: "DESK_UNAVAILABLE",
+          reason: "secret_capture_suppressed",
+        });
+        return deskResultFor(
+          {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "DESK_UNAVAILABLE",
+              message: "capture was suppressed during a secret step",
+              detail: { reason: "secret_capture_suppressed" },
+            },
+          },
+          request.deskContractVersion,
+        );
+      }
     } finally {
       if (flightKey) this.inFlightActs.delete(flightKey);
       doneFlight?.();
@@ -1937,6 +2018,8 @@ export class DeskManager {
       timeoutMs: number;
       signal?: AbortSignal;
       appScope?: DeskAppScope;
+      /** Checked synchronously after async preflight and right before dispatch. */
+      admit?: () => string | null;
     },
   ): Promise<DeskActResult> {
     const refuse = (
@@ -1965,6 +2048,10 @@ export class DeskManager {
         "LOCAL_CONSENT_OFF",
         "remote control is off on this machine",
       );
+    }
+    const refusedBy = options.admit?.();
+    if (refusedBy) {
+      return refuse("LOCAL_CONSENT_OFF", refusedBy);
     }
     const guard = this.guardFor(pluginName);
     const fence = guard.fenceOf(deskId);
@@ -2011,6 +2098,7 @@ export class DeskManager {
     // is still answered when the stream ends or the input times out.
     this.callerSignals.set(call, caller);
     if (options.appScope) this.appScopes.set(call, options.appScope);
+    if (options.admit) this.admissions.set(call, options.admit);
     try {
       const result = await this.runCancellable(backend, call, {
         deskId,

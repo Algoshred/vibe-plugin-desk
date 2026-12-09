@@ -963,6 +963,11 @@ export class DeskBridgeStreams {
           "the input request timed out before it reached the desk",
         );
       }
+      let preflightRefusal: {
+        code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+        reason: StreamStopReason;
+        message: string;
+      } | null = null;
       const result = await offlineOnManagerError(() =>
         this.manager.input(
           stream.start.sessionKey,
@@ -973,9 +978,31 @@ export class DeskBridgeStreams {
             timeoutMs: this.limits.inputTimeoutMs,
             signal: stop,
             ...(stream.appScope ? { appScope: stream.appScope } : {}),
+            admit: () => {
+              if (stream.closed || stream.abort.signal.aborted) {
+                preflightRefusal = {
+                  code: "STREAM_CLOSED",
+                  reason: "stopped",
+                  message: "the desk stream ended",
+                };
+                return preflightRefusal.message;
+              }
+              const refusal = this.consentRefusal(stream);
+              if (!refusal) return null;
+              preflightRefusal = refusal;
+              this.end(stream, refusal.reason);
+              return refusal.message;
+            },
           },
         ),
       );
+      if (preflightRefusal !== null) {
+        const refused: {
+          code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+          message: string;
+        } = preflightRefusal;
+        throw new DeskStreamError(refused.code, refused.message);
+      }
       stream.inputs += 1;
       if (result.ok) stream.lastInputAt = this.now();
       if (!result.ok) {
@@ -996,20 +1023,21 @@ export class DeskBridgeStreams {
   }
 
   /**
-   * End the stream and refuse with LOCAL_CONSENT_OFF when the approval it was
-   * opened under no longer holds (BOFF-19310), or with STREAM_CLOSED when a
-   * different session took control. Input checks this itself: the desk's own
-   * input path checks the fence, remote control and the kill switch, not the
-   * approval or narrowed app scope.
+   * Synchronous live-view controller, app-scope, and consent check shared
+   * between `requireConsent` and `DeskManager.input`'s pre-dispatch `admit`.
    */
-  private requireConsent(stream: RunningStream): void {
+  private consentRefusal(stream: RunningStream): {
+    code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+    reason: StreamStopReason;
+    message: string;
+  } | null {
     const terms = this.deps.liveView();
     if (terms !== null && terms.key !== stream.controller) {
-      this.end(stream, "session_ended");
-      throw new DeskStreamError(
-        "STREAM_CLOSED",
-        "another session is now in control of this desk",
-      );
+      return {
+        code: "STREAM_CLOSED",
+        reason: "session_ended",
+        message: "another session is now in control of this desk",
+      };
     }
     if (
       terms !== null &&
@@ -1017,18 +1045,35 @@ export class DeskBridgeStreams {
       JSON.stringify(terms.apps) !==
         JSON.stringify(stream.appScope?.apps ?? null)
     ) {
-      this.end(stream, "consent_revoked");
-      throw new DeskStreamError(
-        "LOCAL_CONSENT_OFF",
-        "the app allow list for this live view changed",
-      );
+      return {
+        code: "LOCAL_CONSENT_OFF",
+        reason: "consent_revoked",
+        message: "the app allow list for this live view changed",
+      };
     }
-    if (this.deps.consentHolds(stream.consent)) return;
-    this.end(stream, "consent_revoked");
-    throw new DeskStreamError(
-      "LOCAL_CONSENT_OFF",
-      "the person withdrew the approval this live view was opened under",
-    );
+    if (!this.deps.consentHolds(stream.consent)) {
+      return {
+        code: "LOCAL_CONSENT_OFF",
+        reason: "consent_revoked",
+        message:
+          "the person withdrew the approval this live view was opened under",
+      };
+    }
+    return null;
+  }
+
+  /**
+   * End the stream and refuse with LOCAL_CONSENT_OFF when the approval it was
+   * opened under no longer holds (BOFF-19310), or with STREAM_CLOSED when a
+   * different session took control. Input checks this itself: the desk's own
+   * input path checks the fence, remote control and the kill switch, not the
+   * approval or narrowed app scope.
+   */
+  private requireConsent(stream: RunningStream): void {
+    const refusal = this.consentRefusal(stream);
+    if (!refusal) return;
+    this.end(stream, refusal.reason);
+    throw new DeskStreamError(refusal.code, refusal.message);
   }
 
   private schedule(stream: RunningStream, elapsedMs: number): void {

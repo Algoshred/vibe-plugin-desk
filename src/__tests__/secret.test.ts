@@ -2336,6 +2336,21 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
     expect(supInspect.error?.detail?.["reason"]).toBe(
       "secret_capture_suppressed",
     );
+    // Standalone DeskManager.act(screenshot) on another deskId is also suppressed.
+    const supAct = await manager.act(
+      {
+        deskContractVersion: 3,
+        deskId: "desk-b",
+        fencingToken: "1",
+        idempotencyKey: "sup-act-shot",
+        timeoutMs: 1_000,
+        action: { type: "screenshot" },
+      },
+      "desk-x11",
+    );
+    expect(supAct.ok).toBe(false);
+    expect(supAct.error?.code).toBe("DESK_UNAVAILABLE");
+    expect(supAct.error?.detail?.["reason"]).toBe("secret_capture_suppressed");
     manager.releaseCaptureSuppression("desk-x11", "desk-a");
     expect(manager.isCaptureSuppressed("desk-x11", "desk-b")).toBe(false);
 
@@ -2485,6 +2500,13 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
           });
           return { ok: true };
         }
+        if (action.type === "focus_window") {
+          suppressedDuring.push({
+            phase: "focus_window",
+            suppressed: mgrRun.isCaptureSuppressed("desk-life", "default"),
+          });
+          return { ok: true };
+        }
         if (action.type === "screenshot") {
           suppressedDuring.push({
             phase: "screenshot",
@@ -2583,6 +2605,15 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
           id: "s-after-click-shot",
           action: "screenshot",
         },
+        {
+          id: "s-focus-win",
+          action: "focusWindow",
+          app: "notepad.exe",
+        },
+        {
+          id: "s-after-focus-shot",
+          action: "screenshot",
+        },
       ]),
       schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
       allowShell: false,
@@ -2599,7 +2630,7 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
     expect(
       runEvents.find((e) => e.event.kind === "finished")?.event,
     ).toMatchObject({ status: "succeeded" });
-    // Secret type, follow-up plain type, and click's lookup + execution MUST ALL be suppressed!
+    // Secret type, follow-up plain type, click, AND focusWindow execution MUST ALL be suppressed!
     expect(
       suppressedDuring.find((x) => x.phase === "type:secret")?.suppressed,
     ).toBe(true);
@@ -2609,14 +2640,19 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
     expect(suppressedDuring.find((x) => x.phase === "click")?.suppressed).toBe(
       true,
     );
+    expect(
+      suppressedDuring.find((x) => x.phase === "focus_window")?.suppressed,
+    ).toBe(true);
     // Every `find` (for secret, plain type, and click) ran while suppressed!
     const findEntries = suppressedDuring.filter((x) => x.phase === "find");
     expect(findEntries.length).toBeGreaterThanOrEqual(3);
     expect(findEntries.every((x) => x.suppressed)).toBe(true);
-    // Only AFTER click completed is screenshot allowed!
-    expect(
-      suppressedDuring.find((x) => x.phase === "screenshot")?.suppressed,
-    ).toBe(false);
+    // Screenshot after `click` was suppressed (never hit backend); only the screenshot
+    // AFTER `focusWindow` completed ran with suppression released!
+    const shotEntries = suppressedDuring.filter(
+      (x) => x.phase === "screenshot",
+    );
+    expect(shotEntries).toEqual([{ phase: "screenshot", suppressed: false }]);
   }, 15_000);
 
   it("M6: RecordingMask.label() scrubs match.name and selector.path[*].name and retains post-job scrubber while recorder flushes", async () => {
@@ -3088,6 +3124,43 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
     ).rejects.toMatchObject({ code: "STREAM_CLOSED" });
     expect(streams.size).toBe(0);
 
+    // Controller change during DeskManager.input() async preflight (refreshSafety)
+    // is caught by `admit` BEFORE backend dispatch!
+    currentKey = "session-3";
+    currentApps = ["Notes"];
+    await streams.start({
+      streamId: "st-preflight-race",
+      sessionKey: "sess-1",
+      provider: "desk-x11",
+      viewer: { holderKind: "person", holderRef: "u1" },
+      maxFps: 1,
+    });
+    await Bun.sleep(50);
+    const beforePreflightInputs = seenInputScopes.length;
+    const origGetConfig = hStr.host.getConfig!;
+    let flipOnNextConfig = true;
+    hStr.host.getConfig = async (key: string) => {
+      if (flipOnNextConfig && key === DESK_CONFIG.remoteControl) {
+        flipOnNextConfig = false;
+        currentKey = "session-4";
+      }
+      return origGetConfig(key);
+    };
+    await expect(
+      streams.input(
+        {
+          streamId: "st-preflight-race",
+          sessionKey: "sess-1",
+          fencingToken: "10",
+          events: [{ kind: "text", text: "b" }],
+        },
+        { signal: new AbortController().signal },
+      ),
+    ).rejects.toMatchObject({ code: "STREAM_CLOSED" });
+    hStr.host.getConfig = origGetConfig;
+    expect(seenInputScopes.length).toBe(beforePreflightInputs);
+    expect(streams.size).toBe(0);
+
     // 4. L8: buffer zeroing on validation failure + JobSecretResolver edge cases.
     const makeL8 = (
       redeem: () => Promise<
@@ -3276,5 +3349,134 @@ describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
       ok: false,
       reason: "empty_secret",
     });
+  }, 15_000);
+
+  it("H1: refuses unscoped find refs for desktop typeSecret when sourceTarget and match.selector lack explicit app/window binding", async () => {
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend();
+    const typed: string[] = [];
+    const currentWin = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const backend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action, ctx) => {
+        if (action.type === "list_windows") {
+          return { ok: true, windows: [currentWin] };
+        }
+        if (action.type === "find") {
+          // Return an unscoped match (no selector app/window).
+          return {
+            ok: true,
+            matches: [
+              {
+                ref: "n-unscoped",
+                role: "Edit",
+                name: "Text editor",
+                enabled: true,
+                visible: true,
+                bounds: { x: 10, y: 50, w: 200, h: 30 },
+              },
+            ],
+          };
+        }
+        if (action.type === "type") {
+          typed.push(action.text);
+          return { ok: true };
+        }
+        return memory.act(action, ctx);
+      },
+    };
+    h.providers.set("desk-unscoped", backend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", null, false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+
+    const events: DeskJobEventEnvelope[] = [];
+    const bridge: JobBridge = {
+      publishJobEvent: (env) => {
+        events.push(env);
+        return "sent";
+      },
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async () => ({
+        ok: true,
+        value: new TextEncoder().encode("UnscopedMustNotType!1"),
+        expectedWindow: {
+          app: "notepad.exe",
+          processName: "notepad.exe",
+          windowTitle: "Untitled - Notepad",
+        },
+      }),
+    };
+    const runner = new DeskRunner({ manager, safety, bridge: () => bridge });
+    const remote = new DeskRemote(manager, safety, undefined, runner);
+    cleanups.push(() => {
+      runner.stop();
+      safety.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    await remote.run({
+      deskContractVersion: 3,
+      jobId: "job-unscoped-find",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-unscoped-find",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "creds-wf",
+        subjectVersion: "1",
+        displayName: "Creds",
+        apps: [],
+      },
+      script: desktopScript([
+        {
+          id: "fill-unscoped",
+          action: "typeSecret",
+          target: {
+            methods: [
+              {
+                kind: "uia",
+                // Intentionally omits `app` and `window`!
+                path: [{ role: "Edit", name: "Text editor" }],
+              },
+            ],
+          },
+          secretRef: "connection:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "fill-unscoped", ref: "sr_unscoped_123" }],
+    });
+
+    const deadline = Date.now() + 8_000;
+    while (
+      !events.some((e) => e.event.kind === "finished") &&
+      Date.now() < deadline
+    ) {
+      await Bun.sleep(10);
+    }
+    const fin = events.find((e) => e.event.kind === "finished")?.event;
+    expect(fin).toMatchObject({
+      kind: "finished",
+      status: "failed",
+      error: { code: "SECRET_UNAVAILABLE" },
+    });
+    expect(typed).toEqual([]);
   }, 15_000);
 });
