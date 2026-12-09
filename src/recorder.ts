@@ -1785,10 +1785,13 @@ export class DeskRecorder {
       const keys = keysOf(input.keys, this.limits);
       if (keys === null) return;
       if (!Array.isArray(keys)) {
+        // Native `onRecordInput` `key` events carry no OS `fieldSecret`
+        // metadata: fail closed as `"secret"` even after clicking a named
+        // Edit/Document target (DR10).
         await this.addText(
           r,
           keys.text,
-          keys.forceSecret ? "secret" : "unknown",
+          source === "local" || keys.forceSecret ? "secret" : "unknown",
           source,
           input.at,
           epochAtReceipt,

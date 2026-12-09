@@ -753,10 +753,13 @@ describe("recording the person at the machine", () => {
     expect(json).not.toContain("cropPngBase64");
     const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
     expect(texts[0]).toMatchObject({ masked: true });
+    // Native `onRecordInput` `key` events carry no `fieldSecret` metadata and
+    // therefore mask fail-closed even after clicking a named Edit field (DR10).
     expect(texts[1]).toMatchObject({
-      text: "A ",
+      masked: true,
       target: { name: "Text editor" },
     });
+    expect("text" in texts[1]!).toBe(false);
     expect(t.hasLocal()).toBe(false);
   });
 });

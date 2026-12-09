@@ -1663,13 +1663,13 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     expect(keys.map((k) => k.keys)).toEqual([["Enter"], ["ctrl", "s"]]);
   });
 
-  it("Round-4 H2: malformed pointer between printable keys flushes pre-boundary text and masks post-boundary text", async () => {
+  it("Round-4 H2: malformed pointer between plain text and printable keys flushes pre-boundary text and masks post-boundary text", async () => {
     const t = await setupNative({ limits: { eventsPerSecond: 100 } });
     await t.start();
-    // Click named Edit field, type 'a'
+    // Click named Edit field, emit affirmative plain text 'a'
     t.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
-    t.emitLocal({ kind: "key", keys: ["a"] });
-    // Malformed pointer (invalid timestamp) between pre-boundary and post-boundary keys
+    t.emitLocal({ kind: "text", text: "a", fieldSecret: "plain" });
+    // Malformed pointer (invalid timestamp) between pre-boundary and post-boundary input
     t.emitLocal({
       kind: "pointer",
       x: 10,
@@ -2215,6 +2215,71 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     expect(shutOrder[1]).toBe("show:done");
     expect(shutOrder.slice(2).every((e) => e === "clear")).toBe(true);
     expect(shutOrder.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("DR10: native onRecordInput printable/keypad/Space key events ALWAYS mask after clicking named Edit and Document targets", async () => {
+    // 1. Named Edit target
+    const tEdit = await setupNative({ limits: { eventsPerSecond: 100 } });
+    await tEdit.start();
+    tEdit.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    tEdit.emitLocal({ kind: "key", keys: ["a"] });
+    tEdit.emitLocal({ kind: "key", keys: ["Numpad7"] });
+    tEdit.emitLocal({ kind: "key", keys: ["Space"] });
+    await tEdit.stop();
+
+    const editTexts = tEdit.events
+      .map((e) => e.event)
+      .filter((e) => e.kind === "text");
+    expect(editTexts).toHaveLength(1);
+    expect(editTexts[0]).toMatchObject({
+      kind: "text",
+      masked: true,
+      target: { role: "Edit", name: "Text editor" },
+    });
+    expect("text" in editTexts[0]!).toBe(false);
+
+    // 2. Named Document target
+    const tDoc = await setupNative({
+      limits: { eventsPerSecond: 100 },
+      answer: (action) =>
+        action.type === "find"
+          ? {
+              ok: true,
+              matches: [
+                {
+                  ref: "doc-1",
+                  role: "Document",
+                  name: "Notes Document",
+                  enabled: true,
+                  visible: true,
+                  bounds: { x: 100, y: 100, w: 400, h: 300 },
+                  window: {
+                    app: APP,
+                    title: "Untitled - Notepad",
+                    processName: APP,
+                  },
+                },
+              ],
+            }
+          : undefined,
+    });
+    await tDoc.start();
+    tDoc.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    tDoc.emitLocal({ kind: "key", keys: ["a"] });
+    tDoc.emitLocal({ kind: "key", keys: ["Numpad7"] });
+    tDoc.emitLocal({ kind: "key", keys: ["Space"] });
+    await tDoc.stop();
+
+    const docTexts = tDoc.events
+      .map((e) => e.event)
+      .filter((e) => e.kind === "text");
+    expect(docTexts).toHaveLength(1);
+    expect(docTexts[0]).toMatchObject({
+      kind: "text",
+      masked: true,
+      target: { role: "Document", name: "Notes Document" },
+    });
+    expect("text" in docTexts[0]!).toBe(false);
   });
 });
 
