@@ -720,7 +720,11 @@ export function wrapWithVision(
   }
 
   const captureCheck: VisionCaptureCheck = async (png, { deskId, signal }) => {
-    if (options.wrapperSignal?.aborted || signal.aborted) {
+    if (
+      options.wrapperSignal?.aborted ||
+      signal.aborted ||
+      options.isWrapperCurrent?.() === false
+    ) {
       return { verdict: "inconclusive" };
     }
     const entry = prepared.get(png);
@@ -846,6 +850,18 @@ export function wrapWithVision(
         deskId: scopedDeskId,
         signal,
       });
+      if (
+        options.wrapperSignal?.aborted ||
+        options.isWrapperCurrent?.() === false
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "TIMEOUT",
+            message: "the action was cancelled before it finished",
+          },
+        };
+      }
       const tagged = tagResultRefs(result, genPrefix);
       recordOwnedRefsFrom(tagged, scopedDeskId);
       return tagged;

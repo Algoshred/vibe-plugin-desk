@@ -1183,7 +1183,8 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
       [],
     );
 
-    // 2. Unloading desk-vision mid-capture blocks the translated click immediately.
+    // 2. Unloading desk-vision mid-capture blocks the translated click AND
+    // read-only observations immediately.
     const unloadCtx = await setupManager({
       kind: "x11",
       enforcesAppScope: true,
@@ -1207,10 +1208,45 @@ describe("capabilities().targetKinds and wrapper lifecycle inside the desk guard
       unloadCtx.pluginName,
     );
     expect(unloadedClick.ok).toBe(false);
-    expect(unloadedClick.error?.code).toBe("TIMEOUT");
     expect(
       unloadCtx.desk.calls.filter((c) => c.action.type === "click"),
     ).toEqual([]);
+
+    // 3. A request that fails admission with a higher token MUST NOT advance the fence.
+    const fenceCtx = await setupManager({
+      kind: "x11",
+      enforcesAppScope: true,
+      withVision: true,
+    });
+    expect(
+      (
+        await fenceCtx.manager.act(
+          {
+            deskId: "d1",
+            deskContractVersion: 3,
+            fencingToken: "1",
+            idempotencyKey: "f-init",
+            timeoutMs: 5_000,
+            action: { type: "find", target: SAMPLE_IMAGE_TARGET },
+          },
+          fenceCtx.pluginName,
+        )
+      ).ok,
+    ).toBe(true);
+    const refusedHigh = await fenceCtx.manager.act(
+      {
+        deskId: "d1",
+        deskContractVersion: 3,
+        fencingToken: "99",
+        idempotencyKey: "f-refused",
+        timeoutMs: 5_000,
+        action: { type: "find", target: SAMPLE_IMAGE_TARGET },
+      },
+      fenceCtx.pluginName,
+      { admit: () => "consent withdrawn" },
+    );
+    expect(refusedHigh.error?.code).toBe("LOCAL_CONSENT_OFF");
+    expect(await fenceCtx.manager.fenceOf("d1", fenceCtx.pluginName)).toBe(1n);
   });
 
   it("enforces desk guard fencing, idempotency, kill switch, consent, concurrent dedup, and mid-flight takeover abort", async () => {

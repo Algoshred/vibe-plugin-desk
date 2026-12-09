@@ -430,6 +430,7 @@ export class DeskManager {
   // fence aborts any in-flight standalone action and partitions vision refs.
   private readonly deskFenceControllers = new Map<string, AbortController>();
   private readonly deskLeaseGenerations = new Map<string, number>();
+  private readonly deskSyncedFences = new Map<string, bigint>();
   private killGeneration = 0;
   // Per-call fence abort signal for standalone `act` calls.
   private readonly standaloneFenceSignals = new WeakMap<
@@ -538,6 +539,7 @@ export class DeskManager {
       controller.abort();
     }
     this.deskFenceControllers.clear();
+    this.deskSyncedFences.clear();
     this.inputListeners.clear();
     this.syncInputSubscriptions();
   }
@@ -573,19 +575,27 @@ export class DeskManager {
 
   /**
    * Rotate the desk's lease generation and abort pending standalone calls ONLY
-   * when the SDK guard's fence actually advanced (no-op or lower tokens leave
-   * current work untouched).
+   * when the SDK guard's fence actually advanced beyond both `beforeFence` and
+   * the highest fence already synced for this desk (idempotent per fence value
+   * so concurrent callers can never double-rotate for a single advance).
    */
   private syncFenceAdvance(
     pluginName: string,
     deskId: string,
     beforeFence: bigint | null,
   ): void {
+    const key = this.deskKey(pluginName, deskId);
     const afterFence = this.guardFor(pluginName).fenceOf(deskId);
-    if (
-      afterFence !== null &&
-      (beforeFence === null || afterFence > beforeFence)
-    ) {
+    if (afterFence === null) return;
+    const synced = this.deskSyncedFences.get(key);
+    const baseline =
+      beforeFence !== null && synced !== undefined
+        ? beforeFence > synced
+          ? beforeFence
+          : synced
+        : (synced ?? beforeFence);
+    if (baseline === null || afterFence > baseline) {
+      this.deskSyncedFences.set(key, afterFence);
       this.bumpDeskLease(pluginName, deskId);
     }
   }
@@ -1479,6 +1489,20 @@ export class DeskManager {
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
 
+    // Check kill switch, remote control, and admission BEFORE advancing the
+    // fence so a refused request can never fence out or cancel live work.
+    const preWaitRefusal = this.preActRefusal(request, options.admit);
+    if (preWaitRefusal) {
+      this.host?.audit?.emit("desk.act", {
+        provider: pluginName,
+        deskId: request.deskId,
+        action: request.action.type,
+        ok: false,
+        error: preWaitRefusal.error?.code,
+      });
+      return preWaitRefusal;
+    }
+
     const guard = this.guardFor(pluginName);
     const parsedToken = parseFencingToken(request.fencingToken);
     const preFlightFence = guard.fenceOf(request.deskId);
@@ -1487,9 +1511,10 @@ export class DeskManager {
       preFlightFence !== null &&
       parsedToken > preFlightFence
     ) {
-      // A strictly higher fencing token advances the lease immediately (before
-      // waiting on any older in-flight same-key call): abort any older
-      // standalone action on this desk and partition vision refs.
+      // A strictly higher fencing token from an admitted caller advances the
+      // lease immediately (before waiting on any older in-flight same-key
+      // call): abort any older standalone action on this desk and partition
+      // vision refs.
       guard.raiseFence(request.deskId, parsedToken);
       this.syncFenceAdvance(pluginName, request.deskId, preFlightFence);
     }
