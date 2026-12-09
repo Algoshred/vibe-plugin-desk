@@ -55,6 +55,7 @@ import { createDeskRoutes } from "./routes.js";
 import { DeskRunner } from "./run.js";
 import { jobBridge } from "./run-events.js";
 import { DeskSafety, SESSION_FILE } from "./safety.js";
+import { DESK_SECRET_PROVIDER_TYPE } from "./secret.js";
 import { createDeskStreamService } from "./stream.js";
 
 const PLUGIN_NAME = "desk";
@@ -183,13 +184,19 @@ export const createPlugin: VibePluginFactory = (
   safety.onSessionEvent((event) => {
     if (event.event === "ended") streams.sessionEnded(event.reason);
   });
-  // The recorder and the element picker (P2-04b).
+  // The recorder and the element picker (P2-04b). Wired with the active job's
+  // secret scrubber once `runner` is constructed below (P2-17c).
+  let activeScrubber: () =>
+    { scrubText(text: string): string } | undefined = () => undefined;
+  let onRecorderIdle: () => void = () => undefined;
   const recorder = new DeskRecorder({
     manager,
     safety,
     bridge: () =>
       recordBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
     log,
+    scrubber: () => activeScrubber(),
+    onIdle: () => onRecorderIdle(),
   });
   // Whole scripts (P2-04a), from the server or from the person here.
   const runner = new DeskRunner({
@@ -199,7 +206,10 @@ export const createPlugin: VibePluginFactory = (
       jobBridge(host?.serviceRegistry?.getService?.("agent", "bridge")),
     log,
     canRecord: (provider) => recorder.canRecord(provider),
+    isRecorderActive: () => recorder.isActive(),
   });
+  activeScrubber = () => runner.activeScrubber();
+  onRecorderIdle = () => runner.clearRetainedScrubbers();
   const localRuns = new LocalRuns(
     runner,
     manager,
@@ -243,6 +253,14 @@ export const createPlugin: VibePluginFactory = (
         PLUGIN_NAME,
         "kill",
         kill,
+      );
+      // Job-scoped `desk-secret` provider (P2-17c, BOFF-19880): serves
+      // one-time secret references for the active job on `desk-browser` and
+      // other providers that resolve secrets through the registry.
+      hostServices.serviceRegistry?.registerProvider?.(
+        DESK_SECRET_PROVIDER_TYPE,
+        runner.secretResolverProvider(),
+        PLUGIN_NAME,
       );
     },
     onShutdown: (context?: PluginStopContext) => {
@@ -322,13 +340,48 @@ export {
 } from "./recorder.js";
 export { isSecretField, RecordingMask } from "./record-mask.js";
 export { DeskRunner, RUN_LIMITS } from "./run.js";
-export { type JobBridge, JobOutbox, OUTBOX_LIMITS } from "./run-events.js";
-export type {
-  PendingSubject,
-  RobotEnrolment,
-  SubjectApproval,
-  SubjectKind,
-  SubjectRef,
+export {
+  type DeskSecretRedeemRequest,
+  type DeskSecretRedeemResponse,
+  type JobBridge,
+  JobOutbox,
+  OUTBOX_LIMITS,
+  type StepStartedFlushResult,
+} from "./run-events.js";
+export {
+  DESK_SECRET_PROVIDER_TYPE,
+  type DeskSecretResolver,
+  desktopOsOf,
+  type DesktopOs,
+  type DesktopWindowBinding,
+  encodeSecretBytes,
+  formatDesktopWindowBindingUri,
+  JobSecretResolver,
+  type JobSecretResolverOptions,
+  type LiveDesktopState,
+  MAX_BINDING_CHARS,
+  MAX_SECRET_BYTES,
+  mergeDesktopWindowBindings,
+  parseDesktopWindowBinding,
+  type RefProvenance,
+  SECRET_REDACTED,
+  type SecretRedeemFailureReason,
+  type SecretRedeemResult,
+  SecretScrubber,
+  verifyDesktopWindowBinding,
+  type WindowBindingFailureReason,
+  type WindowBindingVerdict,
+  withSecretBytes,
+  zeroBuffer,
+} from "./secret.js";
+export {
+  intersectApps,
+  normalizeApps,
+  type PendingSubject,
+  type RobotEnrolment,
+  type SubjectApproval,
+  type SubjectKind,
+  type SubjectRef,
 } from "./subjects.js";
 export {
   DESK_SESSION_TOPIC,

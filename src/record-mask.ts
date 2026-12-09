@@ -66,13 +66,20 @@ export interface MaskedText {
 export class RecordingMask {
   private readonly remembered: string[] = [];
 
+  constructor(
+    private readonly externalScrubber?: { scrubText(text: string): string },
+  ) {}
+
   /**
    * Every value masked so far is replaced, then credential-like fragments.
    * Text the engine already masked keeps its markers as they are: the
    * engine's patterns would otherwise mask a marker again.
    */
   scrub(text: string): string {
-    return this.forget(text)
+    const pre = this.externalScrubber
+      ? this.externalScrubber.scrubText(text)
+      : text;
+    return this.forget(pre)
       .split(REDACTED)
       .map((part) => redactCredentials(part))
       .join(REDACTED);
@@ -104,12 +111,27 @@ export class RecordingMask {
     if (name === undefined) return undefined;
     const trimmed = name.trim();
     if (trimmed.length === 0) return trimmed;
+    const scrubbed = this.externalScrubber
+      ? this.externalScrubber.scrubText(trimmed)
+      : trimmed;
     try {
       const { recording } = captureRecording([
-        { type: "click", element: { role: role || "element", name: trimmed } },
+        {
+          type: "click",
+          element: { role: role || "element", name: scrubbed },
+        },
       ]);
       const step = recording.steps[0];
-      if (step?.action === "click") return this.forget(step.target.name);
+      if (step?.action === "click") {
+        const forgotten = this.forget(step.target.name);
+        if (!this.externalScrubber) return forgotten;
+        return forgotten
+          .split(REDACTED)
+          .map((part) =>
+            part.length > 0 ? this.externalScrubber!.scrubText(part) : part,
+          )
+          .join(REDACTED);
+      }
     } catch {
       // The engine refused the label outright: send none of it.
     }

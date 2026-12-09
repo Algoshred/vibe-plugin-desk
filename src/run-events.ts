@@ -51,9 +51,50 @@ export const OUTBOX_LIMITS = {
   beforeCancelled: 5,
 } as const;
 
+/** Wire request for `desk.secret.redeem` (desk contract v3 section 7.4). */
+export interface DeskSecretRedeemRequest {
+  jobId: string;
+  ref: string;
+  stepId: string;
+}
+
+/** Wire response for `desk.secret.redeem` (desk contract v3 section 7.4). */
+export interface DeskSecretRedeemResponse {
+  ok?: boolean;
+  /** Resolved secret bytes or text; present only when redemption succeeded. */
+  value?: string | Uint8Array;
+  /** Desktop window binding `{ app, processName, windowTitle? }` from the server. */
+  expectedWindow?: {
+    app: string;
+    processName: string;
+    windowTitle?: string;
+  };
+  /** Optional server-enforced expiry in epoch milliseconds. */
+  expiresAtMs?: number;
+  error?: { code: string; message?: string };
+}
+
+/** Outcome of waiting for a step's `step_started` event to leave on the bridge. */
+export type StepStartedFlushResult =
+  | { flushed: true; epoch: number }
+  | {
+      flushed: false;
+      reason:
+        "step_started_not_emitted" | "step_started_not_flushed" | "aborted";
+    };
+
 /** What a job hands its events to. */
 export interface JobEvents {
   push(event: DeskJobEvent): void;
+  /**
+   * Wait until `stepId`'s `step_started` event has been flushed on the live
+   * bridge connection (contract section 7.4). Fails closed if `step_started`
+   * was never emitted, was dropped before sending, or `signal` aborts.
+   */
+  waitStepStartedFlushed(
+    stepId: string,
+    signal?: AbortSignal,
+  ): Promise<StepStartedFlushResult>;
   /** Send the job's end again (a repeated request for a job that is over). */
   resendFinished(): void;
   close(): void;
@@ -72,14 +113,22 @@ export interface JobBridge {
    * server answered, on a monotonic clock. Null before the first answer.
    */
   contactAgeMs(): number | null;
+  /**
+   * Redeem a one-time secret reference over the job channel
+   * (`desk.secret.redeem { jobId, ref, stepId }`, contract section 7.4).
+   * Optional so older agents keep running non-secret scripts.
+   */
+  redeemSecret?(
+    request: DeskSecretRedeemRequest,
+    signal?: AbortSignal,
+  ): Promise<DeskSecretRedeemResponse | string | Uint8Array | null>;
 }
 
 /** Read {@link JobBridge} from the agent's service; null when it is older. */
 export function jobBridge(service: unknown): JobBridge | null {
   if (typeof service !== "object" || service === null) return null;
-  const { publishJobEvent, connectionEpoch, contactAgeMs } = service as Partial<
-    Record<keyof JobBridge, unknown>
-  >;
+  const { publishJobEvent, connectionEpoch, contactAgeMs, redeemSecret } =
+    service as Partial<Record<keyof JobBridge, unknown>>;
   if (
     typeof publishJobEvent !== "function" ||
     typeof connectionEpoch !== "function" ||
@@ -95,6 +144,29 @@ export function jobBridge(service: unknown): JobBridge | null {
       const age: unknown = contactAgeMs.call(service);
       return typeof age === "number" && age >= 0 ? age : null;
     },
+    ...(typeof redeemSecret === "function"
+      ? {
+          redeemSecret: (
+            request: DeskSecretRedeemRequest,
+            signal?: AbortSignal,
+          ) =>
+            Promise.resolve(
+              (
+                redeemSecret as (
+                  req: DeskSecretRedeemRequest,
+                  sig?: AbortSignal,
+                ) =>
+                  | Promise<
+                      DeskSecretRedeemResponse | string | Uint8Array | null
+                    >
+                  | DeskSecretRedeemResponse
+                  | string
+                  | Uint8Array
+                  | null
+              ).call(service, request, signal),
+            ),
+        }
+      : {}),
   };
 }
 
@@ -108,6 +180,8 @@ interface Entry {
   bytes: number;
   queuedAt: number;
   seq: number | null;
+  /** Monotonic token for `step_started` events so older starts never satisfy newer waiters. */
+  startToken?: number;
   /** When and on which connection it was last sent; null: not yet. */
   sent: { at: number; epoch: number } | null;
 }
@@ -147,6 +221,8 @@ export interface JobOutboxOptions {
   /** Looked up per send: the agent registers its service after plugins load. */
   bridge: () => JobBridge | null;
   now?: () => number;
+  /** Optional scrubber applied to every event before it enters the outbox. */
+  scrub?: (event: DeskJobEvent) => DeskJobEvent;
 }
 
 export class JobOutbox implements JobEvents {
@@ -154,8 +230,16 @@ export class JobOutbox implements JobEvents {
   private nextSeq = 1;
   private lastSentAt = Number.NEGATIVE_INFINITY;
   private finished: Entry | null = null;
+  private closed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
+  private readonly emittedStepStarts = new Map<string, number>();
+  private readonly sentStepStarts = new Map<
+    string,
+    { token: number; epoch: number }
+  >();
+  private startTokenSeq = 0;
+  private readonly flushWaiters = new Set<() => void>();
 
   constructor(
     readonly jobId: string,
@@ -172,17 +256,35 @@ export class JobOutbox implements JobEvents {
   push(event: DeskJobEvent): void {
     // Exactly one end per job, and nothing after it.
     if (this.finished) return;
-    const bounded = boundEvent(event);
+    const clean = this.options.scrub ? this.options.scrub(event) : event;
+    const bounded = boundEvent(clean);
     if (!bounded) {
       this.nextSeq += 1;
       return;
     }
     this.dropReplaced(bounded);
+    let startToken: number | undefined;
+    if (bounded.kind === "step_started") {
+      startToken = ++this.startTokenSeq;
+      // Drop any earlier queued/unproven `step_started` for the same stepId so
+      // a reconnect replay of an older attempt can never satisfy a newer waiter.
+      this.entries = this.entries.filter(
+        (existing) =>
+          !(
+            existing.event.kind === "step_started" &&
+            existing.event.stepId === bounded.stepId
+          ),
+      );
+      this.emittedStepStarts.set(bounded.stepId, startToken);
+      // A repeated start for the same step (retry or hand back) must flush fresh.
+      this.sentStepStarts.delete(bounded.stepId);
+    }
     const entry: Entry = {
       event: bounded,
       bytes: bytesOf(bounded),
       queuedAt: this.now(),
       seq: null,
+      ...(startToken !== undefined ? { startToken } : {}),
       sent: null,
     };
     if (OVERTAKING.has(bounded.kind)) {
@@ -201,6 +303,71 @@ export class JobOutbox implements JobEvents {
     this.trim();
     this.start();
     this.flush();
+    this.notifyFlushWaiters();
+  }
+
+  waitStepStartedFlushed(
+    stepId: string,
+    signal?: AbortSignal,
+  ): Promise<StepStartedFlushResult> {
+    const expectedToken = this.emittedStepStarts.get(stepId);
+    if (expectedToken === undefined) {
+      return Promise.resolve({
+        flushed: false,
+        reason: "step_started_not_emitted",
+      });
+    }
+    const check = (): StepStartedFlushResult | null => {
+      if (signal?.aborted) {
+        return { flushed: false, reason: "aborted" };
+      }
+      // If a newer `step_started` superseded this attempt, fail closed.
+      if (this.emittedStepStarts.get(stepId) !== expectedToken) {
+        return { flushed: false, reason: "step_started_not_flushed" };
+      }
+      const bridge = this.options.bridge();
+      const epoch = bridge?.connectionEpoch();
+      const sentInfo = this.sentStepStarts.get(stepId);
+      if (
+        bridge !== null &&
+        epoch !== undefined &&
+        sentInfo !== undefined &&
+        sentInfo.token === expectedToken &&
+        sentInfo.epoch === epoch
+      ) {
+        return { flushed: true, epoch };
+      }
+      if (this.closed || this.finished !== null) {
+        return { flushed: false, reason: "step_started_not_flushed" };
+      }
+      const queued = this.entries.some(
+        (entry) =>
+          entry.event.kind === "step_started" &&
+          entry.event.stepId === stepId &&
+          entry.startToken === expectedToken,
+      );
+      if (!queued) {
+        return { flushed: false, reason: "step_started_not_flushed" };
+      }
+      return null;
+    };
+    this.flush();
+    const immediate = check();
+    if (immediate) return Promise.resolve(immediate);
+    return new Promise<StepStartedFlushResult>((resolve) => {
+      const done = (result: StepStartedFlushResult) => {
+        this.flushWaiters.delete(onTick);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onTick = () => {
+        const verdict = check();
+        if (verdict) done(verdict);
+      };
+      const onAbort = () => done({ flushed: false, reason: "aborted" });
+      this.flushWaiters.add(onTick);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   resendFinished(): void {
@@ -213,8 +380,14 @@ export class JobOutbox implements JobEvents {
   }
 
   close(): void {
+    this.closed = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.notifyFlushWaiters();
+  }
+
+  private notifyFlushWaiters(): void {
+    for (const waiter of [...this.flushWaiters]) waiter();
   }
 
   private start(): void {
@@ -281,7 +454,10 @@ export class JobOutbox implements JobEvents {
   flush(): void {
     const bridge = this.options.bridge();
     this.trim();
-    if (!bridge) return;
+    if (!bridge) {
+      this.notifyFlushWaiters();
+      return;
+    }
     const now = this.now();
     const epoch = bridge.connectionEpoch();
     const age = bridge.contactAgeMs();
@@ -291,6 +467,13 @@ export class JobOutbox implements JobEvents {
       if (entry.sent.epoch !== epoch) {
         // The connection it went out on is gone: send it again.
         entry.sent = null;
+        if (
+          entry.event.kind === "step_started" &&
+          entry.startToken ===
+            this.sentStepStarts.get(entry.event.stepId)?.token
+        ) {
+          this.sentStepStarts.delete(entry.event.stepId);
+        }
         return true;
       }
       return entry.sent.at >= answeredAt;
@@ -299,42 +482,81 @@ export class JobOutbox implements JobEvents {
       this.close();
       return;
     }
-    if (now - this.lastSentAt < OUTBOX_LIMITS.spacingMs - 5) return;
+    if (now - this.lastSentAt < OUTBOX_LIMITS.spacingMs - 5) {
+      this.notifyFlushWaiters();
+      return;
+    }
     const next = this.entries.find((entry) => entry.sent === null);
-    if (!next) return;
+    if (!next) {
+      this.notifyFlushWaiters();
+      return;
+    }
     next.seq ??= this.nextSeq++;
     this.lastSentAt = now;
     const envelope = { jobId: this.jobId, seq: next.seq, event: next.event };
     if (bridge.publishJobEvent(envelope) === "sent") {
       next.sent = { at: now, epoch };
+      if (
+        next.event.kind === "step_started" &&
+        next.startToken !== undefined &&
+        next.startToken === this.emittedStepStarts.get(next.event.stepId)
+      ) {
+        this.sentStepStarts.set(next.event.stepId, {
+          token: next.startToken,
+          epoch,
+        });
+      }
     }
+    this.notifyFlushWaiters();
   }
 }
 
 /** Events of a script the person started on this machine: kept here, sent nowhere. */
 export class LocalJobLog implements JobEvents {
   private readonly events: DeskJobEventEnvelope[] = [];
+  private readonly emittedStepStarts = new Set<string>();
   private seq = 0;
   private ended = false;
 
   constructor(
     readonly jobId: string,
     private readonly onEvent?: (envelope: DeskJobEventEnvelope) => void,
+    private readonly scrub?: (event: DeskJobEvent) => DeskJobEvent,
   ) {}
 
   push(event: DeskJobEvent): void {
     if (this.ended) return;
-    this.ended = event.kind === "finished";
+    const clean = this.scrub ? this.scrub(event) : event;
+    this.ended = clean.kind === "finished";
+    if (clean.kind === "step_started") {
+      this.emittedStepStarts.add(clean.stepId);
+    }
     this.seq += 1;
-    const envelope = { jobId: this.jobId, seq: this.seq, event };
+    const envelope = { jobId: this.jobId, seq: this.seq, event: clean };
     // The images are only for the listener; the log keeps no screen content.
-    if (event.kind !== "screenshot") this.events.push(envelope);
+    if (clean.kind !== "screenshot") this.events.push(envelope);
     if (this.events.length > 1_000) this.events.shift();
     try {
       this.onEvent?.(envelope);
     } catch {
       // A listener that fails (a full disk) must not stop the script's end.
     }
+  }
+
+  waitStepStartedFlushed(
+    stepId: string,
+    signal?: AbortSignal,
+  ): Promise<StepStartedFlushResult> {
+    if (signal?.aborted) {
+      return Promise.resolve({ flushed: false, reason: "aborted" });
+    }
+    if (!this.emittedStepStarts.has(stepId)) {
+      return Promise.resolve({
+        flushed: false,
+        reason: "step_started_not_emitted",
+      });
+    }
+    return Promise.resolve({ flushed: true, epoch: 0 });
   }
 
   list(): readonly DeskJobEventEnvelope[] {

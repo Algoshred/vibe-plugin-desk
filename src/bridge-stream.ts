@@ -963,6 +963,11 @@ export class DeskBridgeStreams {
           "the input request timed out before it reached the desk",
         );
       }
+      let preflightRefusal: {
+        code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+        reason: StreamStopReason;
+        message: string;
+      } | null = null;
       const result = await offlineOnManagerError(() =>
         this.manager.input(
           stream.start.sessionKey,
@@ -972,9 +977,32 @@ export class DeskBridgeStreams {
             provider: stream.provider,
             timeoutMs: this.limits.inputTimeoutMs,
             signal: stop,
+            ...(stream.appScope ? { appScope: stream.appScope } : {}),
+            admit: () => {
+              if (stream.closed || stream.abort.signal.aborted) {
+                preflightRefusal = {
+                  code: "STREAM_CLOSED",
+                  reason: "stopped",
+                  message: "the desk stream ended",
+                };
+                return preflightRefusal.message;
+              }
+              const refusal = this.consentRefusal(stream);
+              if (!refusal) return null;
+              preflightRefusal = refusal;
+              this.end(stream, refusal.reason);
+              return refusal.message;
+            },
           },
         ),
       );
+      if (preflightRefusal !== null) {
+        const refused: {
+          code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+          message: string;
+        } = preflightRefusal;
+        throw new DeskStreamError(refused.code, refused.message);
+      }
       stream.inputs += 1;
       if (result.ok) stream.lastInputAt = this.now();
       if (!result.ok) {
@@ -995,18 +1023,57 @@ export class DeskBridgeStreams {
   }
 
   /**
+   * Synchronous live-view controller, app-scope, and consent check shared
+   * between `requireConsent` and `DeskManager.input`'s pre-dispatch `admit`.
+   */
+  private consentRefusal(stream: RunningStream): {
+    code: "STREAM_CLOSED" | "LOCAL_CONSENT_OFF";
+    reason: StreamStopReason;
+    message: string;
+  } | null {
+    const terms = this.deps.liveView();
+    if (terms !== null && terms.key !== stream.controller) {
+      return {
+        code: "STREAM_CLOSED",
+        reason: "session_ended",
+        message: "another session is now in control of this desk",
+      };
+    }
+    if (
+      terms !== null &&
+      this.manager.kindOf(stream.provider) !== "browser" &&
+      JSON.stringify(terms.apps) !==
+        JSON.stringify(stream.appScope?.apps ?? null)
+    ) {
+      return {
+        code: "LOCAL_CONSENT_OFF",
+        reason: "consent_revoked",
+        message: "the app allow list for this live view changed",
+      };
+    }
+    if (!this.deps.consentHolds(stream.consent)) {
+      return {
+        code: "LOCAL_CONSENT_OFF",
+        reason: "consent_revoked",
+        message:
+          "the person withdrew the approval this live view was opened under",
+      };
+    }
+    return null;
+  }
+
+  /**
    * End the stream and refuse with LOCAL_CONSENT_OFF when the approval it was
-   * opened under no longer holds (BOFF-19310). Input checks this itself: the
-   * desk's own input path checks the fence, remote control and the kill
-   * switch, not the approval.
+   * opened under no longer holds (BOFF-19310), or with STREAM_CLOSED when a
+   * different session took control. Input checks this itself: the desk's own
+   * input path checks the fence, remote control and the kill switch, not the
+   * approval or narrowed app scope.
    */
   private requireConsent(stream: RunningStream): void {
-    if (this.deps.consentHolds(stream.consent)) return;
-    this.end(stream, "consent_revoked");
-    throw new DeskStreamError(
-      "LOCAL_CONSENT_OFF",
-      "the person withdrew the approval this live view was opened under",
-    );
+    const refusal = this.consentRefusal(stream);
+    if (!refusal) return;
+    this.end(stream, refusal.reason);
+    throw new DeskStreamError(refusal.code, refusal.message);
   }
 
   private schedule(stream: RunningStream, elapsedMs: number): void {
@@ -1057,6 +1124,15 @@ export class DeskBridgeStreams {
       this.end(stream, "session_ended");
       return;
     }
+    if (
+      terms !== null &&
+      this.manager.kindOf(stream.provider) !== "browser" &&
+      JSON.stringify(terms.apps) !==
+        JSON.stringify(stream.appScope?.apps ?? null)
+    ) {
+      this.end(stream, "consent_revoked");
+      return;
+    }
     if (!this.deps.consentHolds(stream.consent)) {
       // Withdrawn, also after the session went idle (BOFF-19310).
       this.end(stream, "consent_revoked");
@@ -1073,12 +1149,39 @@ export class DeskBridgeStreams {
       this.end(stream, "max_duration");
       return;
     }
+    // Suppress live-view frames during and right after a secret step (DR4).
+    if (
+      this.manager.isCaptureSuppressed(stream.provider, stream.start.sessionKey)
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      stream.lastFrame = null;
+      return;
+    }
+    const captureEpoch = this.manager.captureEpochOf(
+      stream.provider,
+      stream.start.sessionKey,
+    );
     const result = await this.manager.capture(stream.start.sessionKey, null, {
       provider: stream.provider,
       timeoutMs: this.limits.captureTimeoutMs,
       ...(stream.appScope ? { appScope: stream.appScope } : {}),
     });
     if (stream.closed) return;
+    if (
+      result.error?.detail?.["reason"] === "secret_capture_suppressed" ||
+      this.manager.isCaptureSuppressed(
+        stream.provider,
+        stream.start.sessionKey,
+      ) ||
+      this.manager.captureEpochOf(stream.provider, stream.start.sessionKey) !==
+        captureEpoch
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      stream.lastFrame = null;
+      return;
+    }
     const png = result.ok ? result.screenshotPng : undefined;
     const screen = png ? pngSize(png) : null;
     if (!png || !screen) {
@@ -1112,6 +1215,20 @@ export class DeskBridgeStreams {
         ? stream.lastFrame
         : await this.encode(png, size, stream.start.quality);
     if (stream.closed) return;
+    // Discard frames if a secret step began while encoding was in flight.
+    if (
+      this.manager.isCaptureSuppressed(
+        stream.provider,
+        stream.start.sessionKey,
+      ) ||
+      this.manager.captureEpochOf(stream.provider, stream.start.sessionKey) !==
+        captureEpoch
+    ) {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      stream.lastFrame = null;
+      return;
+    }
     // A frame was made (or the screen is too busy to fit): capture works.
     stream.failures = 0;
     if (!jpeg) {
@@ -1119,15 +1236,26 @@ export class DeskBridgeStreams {
       stream.skipped += 1;
       return;
     }
-    const sent = await this.publish(stream, sink, {
-      streamId: stream.start.streamId,
-      seq: stream.seq,
-      ts: this.now(),
-      w: size.width,
-      h: size.height,
-      jpeg,
-    });
+    const sent = await this.publish(
+      stream,
+      sink,
+      {
+        streamId: stream.start.streamId,
+        seq: stream.seq,
+        ts: this.now(),
+        w: size.width,
+        h: size.height,
+        jpeg,
+      },
+      captureEpoch,
+    );
     if (sent === null) return;
+    if (sent === "suppressed") {
+      stream.skipped += 1;
+      stream.lastHash = null;
+      stream.lastFrame = null;
+      return;
+    }
     if (sent === "closed") {
       this.end(stream, "bridge_closed");
       return;
@@ -1151,17 +1279,31 @@ export class DeskBridgeStreams {
    * Hand a frame to the agent, one at a time for all streams and at least
    * {@link BridgeStreamLimits.publishGapMs} after the last one: the agent and
    * the server allow 5 frames a second per agent, whatever the number of
-   * streams. Null when the stream ended while it waited.
+   * streams. Null when the stream ended while it waited; `"suppressed"` if
+   * secret capture suppression toggled while waiting to publish.
    */
   private publish(
     stream: RunningStream,
     sink: BridgeFrameSink,
     frame: BridgeFrame,
-  ): Promise<FrameSendResult | null> {
+    captureEpoch: number,
+  ): Promise<FrameSendResult | "suppressed" | null> {
     const turn = this.publishChain.then(async () => {
       const gap = this.limits.publishGapMs - (this.now() - this.lastPublishAt);
       if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap));
       if (stream.closed) return null;
+      if (
+        this.manager.isCaptureSuppressed(
+          stream.provider,
+          stream.start.sessionKey,
+        ) ||
+        this.manager.captureEpochOf(
+          stream.provider,
+          stream.start.sessionKey,
+        ) !== captureEpoch
+      ) {
+        return "suppressed" as const;
+      }
       this.lastPublishAt = this.now();
       return sink.publishFrame(frame);
     });

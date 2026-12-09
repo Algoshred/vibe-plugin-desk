@@ -251,6 +251,10 @@ export interface DeskRecorderOptions {
   log?: BoundLogger;
   now?: () => number;
   limits?: Partial<RecorderLimits>;
+  /** Optional dynamic secret scrubber for active job secrets (P2-17c). */
+  scrubber?: () => { scrubText(text: string): string } | undefined;
+  /** Called once no recording or pick is active/flushing (P2-17c). */
+  onIdle?: () => void;
 }
 
 /** A refusal of a valid request, as the bridge answers it. */
@@ -400,6 +404,11 @@ export class DeskRecorder {
     this.now = options.now ?? Date.now;
   }
 
+  /** True while a recording or element pick is active or flushing events. */
+  isActive(): boolean {
+    return this.recording !== null || this.picking;
+  }
+
   /** The running recording, for `desk.health`; null when none runs. */
   current(): {
     recordingId: string;
@@ -528,7 +537,9 @@ export class DeskRecorder {
       lastApp: null,
       queue: [],
       queueBytes: 0,
-      mask: new RecordingMask(),
+      mask: new RecordingMask({
+        scrubText: (text) => this.options.scrubber?.()?.scrubText(text) ?? text,
+      }),
       unsubscribe: [],
       timer: null,
       ticking: false,
@@ -1169,6 +1180,7 @@ export class DeskRecorder {
     this.options.log?.info(
       `desk recording ${r.id} ended (${reason}): ${summary.events} events, ${summary.dropped} dropped`,
     );
+    if (!this.isActive()) this.options.onIdle?.();
     return summary;
   }
 
@@ -1286,7 +1298,9 @@ export class DeskRecorder {
         });
       }
       await this.highlight(provider, lease.deskId, match, permit.appScope);
-      const mask = new RecordingMask();
+      const mask = new RecordingMask({
+        scrubText: (text) => this.options.scrubber?.()?.scrubText(text) ?? text,
+      });
       const answer: Record<string, unknown> = {
         ok: true,
         provenance: "UNTRUSTED",
@@ -1314,6 +1328,7 @@ export class DeskRecorder {
       return answer;
     } finally {
       this.picking = false;
+      if (!this.isActive()) this.options.onIdle?.();
     }
   }
 

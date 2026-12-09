@@ -30,7 +30,12 @@ import {
 import { DeskRemote, DeskRemoteError, parseRequester } from "../remote.js";
 import { createDeskRoutes } from "../routes.js";
 import { DeskSafety, readSessionState, SESSION_FILE } from "../safety.js";
-import { parseSubjectKey, subjectDigest } from "../subjects.js";
+import {
+  checkSubjectConsent,
+  intersectApps,
+  parseSubjectKey,
+  subjectDigest,
+} from "../subjects.js";
 import { fakeBackend, fakeHost, tempDir } from "./helpers.js";
 
 const dirs: string[] = [];
@@ -1044,5 +1049,149 @@ describe("vibe desk for FluidGrids", () => {
     expect(run("resume").out).toContain("Workspace robot of pool p");
     run("robot", "off");
     expect(t.store.read().robot).toBeUndefined();
+  });
+});
+
+describe("private-agent approval.apps ∩ subject.apps intersection (BOFF-19529 / BOFF-19880)", () => {
+  it("intersects approval.apps with subject.apps (narrows, never widens, fails closed on disjoint)", () => {
+    expect(intersectApps(["Notes", "Calculator"], ["notes"])).toEqual([
+      "notes",
+    ]);
+    expect(intersectApps(["Notes"], ["Notes", "Terminal"])).toEqual(["notes"]);
+    expect(intersectApps(["Notes"], ["Terminal"])).toEqual([]);
+
+    const approval = {
+      name: "Invoices",
+      subjectVersion: "3",
+      apps: ["notes", "calculator"],
+      approvedAt: "2026-12-01T00:00:00.000Z",
+      revision: "rev-1",
+    };
+
+    // Narrowing: request asks for a subset of approved apps -> only that subset.
+    const narrowed = checkSubjectConsent(
+      {
+        kind: "workflow",
+        ref: "invoices",
+        version: "3",
+        name: "Invoices",
+        apps: ["Notes"],
+      },
+      approval,
+      undefined,
+    );
+    expect(narrowed).toEqual({
+      ok: true,
+      permit: {
+        name: "Invoices",
+        apps: ["notes"],
+        shell: false,
+        revision: "rev-1",
+      },
+    });
+
+    // Never widens: request asks for approved + unapproved app -> only intersection.
+    const bounded = checkSubjectConsent(
+      {
+        kind: "workflow",
+        ref: "invoices",
+        version: "3",
+        name: "Invoices",
+        apps: ["Notes", "Terminal"],
+      },
+      approval,
+      undefined,
+    );
+    expect(bounded).toEqual({
+      ok: true,
+      permit: {
+        name: "Invoices",
+        apps: ["notes"],
+        shell: false,
+        revision: "rev-1",
+      },
+    });
+
+    // Disjoint lists fail closed with APPS_NOT_APPROVED.
+    const disjoint = checkSubjectConsent(
+      {
+        kind: "workflow",
+        ref: "invoices",
+        version: "3",
+        name: "Invoices",
+        apps: ["Terminal"],
+      },
+      approval,
+      undefined,
+    );
+    expect(disjoint).toEqual({ ok: false, reason: "APPS_NOT_APPROVED" });
+
+    // Non-empty raw array containing only whitespace also fails closed.
+    const blankAsked = checkSubjectConsent(
+      {
+        kind: "workflow",
+        ref: "invoices",
+        version: "3",
+        name: "Invoices",
+        apps: ["   "],
+      },
+      approval,
+      undefined,
+    );
+    expect(blankAsked).toEqual({ ok: false, reason: "APPS_NOT_APPROVED" });
+
+    // Workspace robot with disjoint robot.apps vs subject.apps fails closed too.
+    const robotDisjoint = checkSubjectConsent(
+      {
+        kind: "workflow",
+        ref: "invoices",
+        version: "3",
+        name: "Invoices",
+        apps: ["Terminal"],
+      },
+      undefined,
+      {
+        pool: "p1",
+        apps: ["notes"],
+        enrolledAt: "2026-12-01T00:00:00.000Z",
+        revision: "r-1",
+      },
+    );
+    expect(robotDisjoint).toEqual({ ok: false, reason: "APPS_NOT_APPROVED" });
+  });
+
+  it("enforces narrowed appScope and refuses disjoint requests without queuing pending consent", async () => {
+    const t = await setup();
+    // Initial request queues pending consent, person approves Notes + Calculator.
+    expect(
+      code(await t.asSubject({ ...WORKFLOW, apps: ["Notes", "Calculator"] })),
+    ).toBe("CONSENT_REQUIRED");
+    t.store.approveSubject("workflow", "invoices", {
+      request: t.digest(),
+      apps: ["Notes", "Calculator"],
+    });
+
+    // Request naming only Notes narrows appScope to ["notes"], never widening to Calculator.
+    t.front.app = { name: "Notes" };
+    const narrowedRes = await t.asSubject({ ...WORKFLOW, apps: ["Notes"] });
+    expect(narrowedRes["ok"]).toBe(true);
+    expect(t.scopes.at(-1)).toEqual({ apps: ["notes"] });
+
+    // Request naming approved + unapproved app still narrows to intersection ["notes"].
+    const boundedRes = await t.asSubject({
+      ...WORKFLOW,
+      apps: ["Notes", "Terminal"],
+    });
+    expect(boundedRes["ok"]).toBe(true);
+    expect(t.scopes.at(-1)).toEqual({ apps: ["notes"] });
+
+    // Disjoint app request fails closed with CONSENT_REQUIRED and does NOT queue pending consent.
+    const disjointRes = await t.asSubject({
+      ...WORKFLOW,
+      apps: ["Terminal"],
+    });
+    expect(disjointRes["ok"]).toBe(false);
+    expect(code(disjointRes)).toBe("CONSENT_REQUIRED");
+    expect(t.store.read().pendingSubjects?.[KEY]).toBeUndefined();
   });
 });

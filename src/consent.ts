@@ -64,6 +64,7 @@ import {
   checkSubjectConsent,
   isSubjectId,
   isSubjectVersion,
+  normalizeApps,
   parseSubjectKey,
   type PendingSubject,
   type RobotEnrolment,
@@ -76,6 +77,8 @@ import {
   type SubjectVerdict,
   termsOf,
 } from "./subjects.js";
+
+export { normalizeApps };
 
 export const CONSENT_FILE = "desk-consent.json";
 
@@ -164,7 +167,6 @@ export type ConsentVerdict =
   | { ok: false; reason: "NOT_APPROVED" | "GRANT_CHANGED" };
 
 const MAX_PENDING = 32;
-const MAX_APPS = 64;
 const MAX_FIELD = 256;
 
 /** How long a CLI writer waits for the lock before it gives up. */
@@ -287,17 +289,6 @@ export function requestDigest(
 /** What tells one approval from the next (older files have no revision). */
 export function approvalRevision(approval: Approval): string {
   return approval.revision ?? `at:${approval.approvedAt}`;
-}
-
-/** Lower-cased, trimmed, deduplicated, bounded. */
-export function normalizeApps(apps: readonly string[]): string[] {
-  const out = new Set<string>();
-  for (const app of apps) {
-    const v = app.trim().toLowerCase();
-    if (v && v.length <= MAX_FIELD) out.add(v);
-    if (out.size >= MAX_APPS) break;
-  }
-  return [...out].sort();
 }
 
 function parseApps(v: unknown): string[] | null {
