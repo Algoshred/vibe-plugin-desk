@@ -680,8 +680,25 @@ export class DeskRecorder {
     cancelled: boolean;
     done: Promise<Record<string, unknown>>;
   } | null = null;
+  private readonly preflightStarts = new Map<
+    string,
+    {
+      holderKey: string;
+      startedAt: string;
+      abort: AbortController;
+      cancelled: boolean;
+      count: number;
+    }
+  >();
   private readonly flushing = new Set<Recording>();
   private readonly ended = new Map<string, RecordingSummary>();
+
+  private recordEnded(summary: RecordingSummary): void {
+    this.ended.set(summary.recordingId, summary);
+    while (this.ended.size > this.limits.endedRecordings) {
+      this.ended.delete(this.ended.keys().next().value!);
+    }
+  }
   private pick: Pick | null = null;
   private nextPickId = 1;
   private pickAbort: AbortController | null = null;
@@ -803,381 +820,444 @@ export class DeskRecorder {
         "this agent cannot send recorder events; update the agent",
       );
     }
-    const permit = await this.options.safety.permitWatch(
-      requester,
-      lease.provider,
-      lease.token !== null
-        ? { deskId: lease.deskId, fencingToken: lease.token }
-        : undefined,
-    );
-    if (!permit.ok) return refuse(permit.code, permit.message);
-    const provider = permit.provider;
-    const stale = await this.staleLease(provider, lease);
-    if (stale) return stale;
-    if (!this.canRecord(provider)) {
-      return refuse(
-        "UNSUPPORTED_ON_DESK",
-        `the desk '${provider}' cannot be recorded`,
-      );
-    }
-    // Recheck disposal, kill switch, permission revision, and concurrent starts
-    // after the preflight awaits (H5).
-    if (this.stopped) {
-      return refuse("DESK_OFFLINE", "the desk plugin is stopping");
-    }
-    const postPreflightStop = this.options.safety.watchEndedSync(
-      requester,
-      permit.revision,
-    );
-    if (postPreflightStop === "kill_switch") {
-      return refuse("KILL_SWITCH", "the kill switch is engaged");
-    }
-    if (postPreflightStop) {
-      return refuse(
-        "LOCAL_CONSENT_OFF",
-        `the recording cannot start: ${postPreflightStop}`,
-      );
-    }
-    const winner = this.recording;
-    if (winner) {
-      if (
-        winner.id === recordingId &&
-        winner.holderKey === holderKey(requester)
-      ) {
-        return this.startedAnswer(winner);
-      }
-      return refuse(
-        "DESK_UNAVAILABLE",
-        "a recording is already running on this machine",
-      );
-    }
-    const pendingStart = this.startingEntry();
-    if (pendingStart) {
-      if (
-        pendingStart.id === recordingId &&
-        pendingStart.holderKey === holderKey(requester)
-      ) {
-        return pendingStart.done;
-      }
-      return refuse(
-        "DESK_UNAVAILABLE",
-        "a recording is already starting on this machine",
-      );
-    }
-    if (this.flushing.size > 0) {
-      return refuse(
-        "DESK_UNAVAILABLE",
-        "a previous recording is still finishing on this machine",
-      );
-    }
-
-    const backend = this.options.manager.backendInstanceOf(provider);
-    if (!backend) {
-      return refuse(
-        "DESK_OFFLINE",
-        `desk provider '${provider}' is not available`,
-      );
-    }
-    const now = this.now();
-    const sources: InputSource[] = [];
-    const desk = this.options.manager.capabilitiesOf(provider);
-    const hasLocalHook =
-      typeof (backend as { onRecordInput?: unknown }).onRecordInput ===
-      "function";
-    const hasIndicator = this.options.manager.hasRecordingIndicator(
-      provider,
-      backend,
-    );
-    if (
-      (ownBool(desk, "nativeRecordInput") === true ||
-        ownBool(desk, "recordingIndicator") === true) &&
-      !hasIndicator
-    ) {
-      return refuse(
-        "DESK_UNAVAILABLE",
-        "the desk advertises native recording or indicator support without showRecording",
-      );
-    }
-    if ((desk?.actions ?? []).includes("screenshot")) sources.push("takeover");
-    // Require a visible recording indicator on the same backend before enabling
-    // native local input recording (BOFF-19528 / Finding #1). Takeover-only
-    // recording stays available for older providers.
-    if (hasLocalHook && hasIndicator) sources.push("local");
-    if (sources.length === 0) {
-      return refuse(
-        "UNSUPPORTED_ON_DESK",
-        `the desk '${provider}' cannot be recorded without a recording indicator`,
-      );
-    }
-
-    const recording: Recording = {
-      id: recordingId,
-      requester,
-      holderKey: holderKey(requester),
-      provider,
-      backend,
-      deskId: lease.deskId,
-      revision: permit.revision,
-      apps: permit.apps,
-      ...(permit.appScope ? { appScope: permit.appScope } : {}),
-      audit: permit.audit,
-      crops: terms.crops,
-      sources,
-      startedAt: new Date(now).toISOString(),
-      deadline: now + terms.maxMs,
-      seq: 0,
-      sent: 0,
-      dropped: 0,
-      masked: 0,
-      outside: 0,
-      tokens: this.limits.eventsPerSecond,
-      refilledAt: now,
-      backlog: 0,
-      chain: Promise.resolve(),
-      pending: null,
-      lastTarget: null,
-      lastTargetSource: null,
-      lastTargetAt: 0,
-      lastApp: null,
-      lastWindowTitle: null,
-      // Scoped recordings start closed until initial live foreground check
-      // verifies an allowed app (HIGH-1).
-      inDisallowedWindow: permit.apps !== null,
-      scopeVerified: permit.apps === null,
-      scopeEpoch: 0,
-      targetResetQueued: false,
-      fullResetQueued: false,
-      indicatorCleared: false,
-      holdDrain: false,
-      stopAbort: new AbortController(),
-      killUnsub: null,
-      queue: [],
-      queueBytes: 0,
-      mask: new RecordingMask({
-        scrubText: (text) => this.options.scrubber?.()?.scrubText(text) ?? text,
-      }),
-      unsubscribe: [],
-      timer: null,
-      deadlineTimer: null,
-      ticking: false,
-      accepting: true,
-      closing: false,
-      ending: null,
-      ended: false,
-    };
-
-    const rollbackStart = () => {
-      recording.accepting = false;
-      recording.closing = true;
-      recording.ended = true;
-      if (recording.timer) clearInterval(recording.timer);
-      recording.timer = null;
-      if (recording.deadlineTimer) clearTimeout(recording.deadlineTimer);
-      recording.deadlineTimer = null;
-      recording.killUnsub?.();
-      recording.killUnsub = null;
-      for (const stop of recording.unsubscribe.splice(0)) {
-        try {
-          stop();
-        } catch {
-          // Ignore rollback cleanup failure.
-        }
-      }
-      if (!recording.indicatorCleared) {
-        recording.indicatorCleared = true;
-        this.options.manager.showRecording(
-          provider,
-          null,
-          backend,
-          recording.id,
-        );
-      }
-      if (this.recording === recording) this.recording = null;
-      this.syncTap();
-    };
-
-    const killSignal = this.options.manager.killSignal();
-    if (killSignal.aborted) {
-      rollbackStart();
-      return refuse("KILL_SWITCH", "the kill switch is engaged");
-    }
-    // Reserve startup slot and await positive visibility confirmation of the
-    // recording indicator on the exact backend BEFORE subscribing to local
-    // user input (BOFF-19528 / Finding #1 / H4 / MEDIUM-2). Concurrent
-    // identical retries share this promise, and `stop()` cancels it before any
-    // native hook is attached.
-    const startAbort = new AbortController();
-    const startSignal = AbortSignal.any([killSignal, startAbort.signal]);
-    const startState = {
-      id: recordingId,
-      holderKey: recording.holderKey,
-      startedAt: recording.startedAt,
-      abort: startAbort,
-      cancelled: false,
-      done: Promise.resolve({}) as Promise<Record<string, unknown>>,
-    };
-    const commitStart = async (): Promise<Record<string, unknown>> => {
-      if (hasIndicator) {
-        const indicatorShown = await this.options.manager.showRecordingAsync(
-          provider,
-          recordingIndicatorState(recording),
-          {
-            targetBackend: backend,
-            timeoutMs: this.limits.lookMs,
-            signal: startSignal,
-          },
-        );
-        if (!indicatorShown) {
-          rollbackStart();
-          if (startState.cancelled || startAbort.signal.aborted) {
-            return refuse("DESK_UNAVAILABLE", "the recording was stopped");
-          }
-          return refuse(
-            "DESK_UNAVAILABLE",
-            "the desk could not display the recording indicator",
-          );
-        }
-      }
-      // Establish verified initial foreground boundary for scoped recordings
-      // BEFORE subscribing `onRecordInput` so input typed in an off-list app
-      // at startup is dropped synchronously at receipt (HIGH-1).
-      if (recording.apps !== null) {
-        try {
-          const initialActive = await this.options.manager.activeApp(
-            provider,
-            AbortSignal.any([
-              AbortSignal.timeout(this.limits.lookMs),
-              startSignal,
-            ]),
-          );
-          if (
-            initialActive &&
-            appAllowed({ apps: recording.apps }, initialActive)
-          ) {
-            recording.scopeVerified = true;
-            recording.inDisallowedWindow = false;
-          } else {
-            recording.scopeVerified = false;
-            recording.inDisallowedWindow = true;
-          }
-        } catch {
-          recording.scopeVerified = false;
-          recording.inDisallowedWindow = true;
-        }
-      }
-      // Recheck cancellation, deadline, kill, disposal, consent revision, and
-      // backend identity after startup awaits BEFORE attaching hooks (H4 / MEDIUM-2).
-      if (startState.cancelled || startAbort.signal.aborted) {
-        rollbackStart();
-        return refuse("DESK_UNAVAILABLE", "the recording was stopped");
-      }
-      if (this.now() >= recording.deadline) {
-        rollbackStart();
+    // Track preflight starts by recordingId BEFORE async preflight awaits so
+    // `stop()` can cancel in-flight preflight starts and delayed same-ID
+    // retries can never restart a stopped recording (MEDIUM-2).
+    const reqHolderKey = holderKey(requester);
+    let preflight = this.preflightStarts.get(recordingId);
+    if (preflight) {
+      if (preflight.holderKey !== reqHolderKey) {
         return refuse(
-          "TIMEOUT",
-          "the recording deadline passed while starting",
+          "DESK_UNAVAILABLE",
+          "a recording is already starting on this machine",
         );
       }
+      if (preflight.cancelled) {
+        return refuse("DESK_UNAVAILABLE", "this recording has already ended");
+      }
+      preflight.count += 1;
+    } else {
+      preflight = {
+        holderKey: reqHolderKey,
+        startedAt: new Date(this.now()).toISOString(),
+        abort: new AbortController(),
+        cancelled: false,
+        count: 1,
+      };
+      this.preflightStarts.set(recordingId, preflight);
+    }
+    try {
+      const permit = await this.options.safety.permitWatch(
+        requester,
+        lease.provider,
+        lease.token !== null
+          ? { deskId: lease.deskId, fencingToken: lease.token }
+          : undefined,
+      );
+      if (preflight.cancelled || this.ended.has(recordingId)) {
+        return refuse("DESK_UNAVAILABLE", "this recording has already ended");
+      }
+      if (!permit.ok) return refuse(permit.code, permit.message);
+      const provider = permit.provider;
+      const stale = await this.staleLease(provider, lease);
+      if (preflight.cancelled || this.ended.has(recordingId)) {
+        return refuse("DESK_UNAVAILABLE", "this recording has already ended");
+      }
+      if (stale) return stale;
+      if (!this.canRecord(provider)) {
+        return refuse(
+          "UNSUPPORTED_ON_DESK",
+          `the desk '${provider}' cannot be recorded`,
+        );
+      }
+      // Recheck disposal, kill switch, permission revision, ended IDs, and
+      // concurrent starts after the preflight awaits (H5 / MEDIUM-2).
       if (this.stopped) {
-        rollbackStart();
         return refuse("DESK_OFFLINE", "the desk plugin is stopping");
       }
-      if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
-        rollbackStart();
-        return refuse("KILL_SWITCH", "the kill switch is engaged");
+      if (preflight.cancelled || this.ended.has(recordingId)) {
+        return refuse("DESK_UNAVAILABLE", "this recording has already ended");
       }
-      const postIndStop = this.options.safety.watchEndedSync(
+      const postPreflightStop = this.options.safety.watchEndedSync(
         requester,
         permit.revision,
       );
-      if (postIndStop === "kill_switch") {
+      if (postPreflightStop === "kill_switch") {
+        return refuse("KILL_SWITCH", "the kill switch is engaged");
+      }
+      if (postPreflightStop) {
+        return refuse(
+          "LOCAL_CONSENT_OFF",
+          `the recording cannot start: ${postPreflightStop}`,
+        );
+      }
+      const winner = this.recording;
+      if (winner) {
+        if (
+          winner.id === recordingId &&
+          winner.holderKey === holderKey(requester)
+        ) {
+          return this.startedAnswer(winner);
+        }
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "a recording is already running on this machine",
+        );
+      }
+      const pendingStart = this.startingEntry();
+      if (pendingStart) {
+        if (
+          pendingStart.id === recordingId &&
+          pendingStart.holderKey === holderKey(requester)
+        ) {
+          return pendingStart.done;
+        }
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "a recording is already starting on this machine",
+        );
+      }
+      if (this.flushing.size > 0) {
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "a previous recording is still finishing on this machine",
+        );
+      }
+
+      const backend = this.options.manager.backendInstanceOf(provider);
+      if (!backend) {
+        return refuse(
+          "DESK_OFFLINE",
+          `desk provider '${provider}' is not available`,
+        );
+      }
+      const now = this.now();
+      const sources: InputSource[] = [];
+      const desk = this.options.manager.capabilitiesOf(provider);
+      const hasLocalHook =
+        typeof (backend as { onRecordInput?: unknown }).onRecordInput ===
+        "function";
+      const hasIndicator = this.options.manager.hasRecordingIndicator(
+        provider,
+        backend,
+      );
+      if (
+        (ownBool(desk, "nativeRecordInput") === true ||
+          ownBool(desk, "recordingIndicator") === true) &&
+        !hasIndicator
+      ) {
+        return refuse(
+          "DESK_UNAVAILABLE",
+          "the desk advertises native recording or indicator support without showRecording",
+        );
+      }
+      if ((desk?.actions ?? []).includes("screenshot"))
+        sources.push("takeover");
+      // Require a visible recording indicator on the same backend before enabling
+      // native local input recording (BOFF-19528 / Finding #1). Takeover-only
+      // recording stays available for older providers.
+      if (hasLocalHook && hasIndicator) sources.push("local");
+      if (sources.length === 0) {
+        return refuse(
+          "UNSUPPORTED_ON_DESK",
+          `the desk '${provider}' cannot be recorded without a recording indicator`,
+        );
+      }
+
+      const recording: Recording = {
+        id: recordingId,
+        requester,
+        holderKey: holderKey(requester),
+        provider,
+        backend,
+        deskId: lease.deskId,
+        revision: permit.revision,
+        apps: permit.apps,
+        ...(permit.appScope ? { appScope: permit.appScope } : {}),
+        audit: permit.audit,
+        crops: terms.crops,
+        sources,
+        startedAt: new Date(now).toISOString(),
+        deadline: now + terms.maxMs,
+        seq: 0,
+        sent: 0,
+        dropped: 0,
+        masked: 0,
+        outside: 0,
+        tokens: this.limits.eventsPerSecond,
+        refilledAt: now,
+        backlog: 0,
+        chain: Promise.resolve(),
+        pending: null,
+        lastTarget: null,
+        lastTargetSource: null,
+        lastTargetAt: 0,
+        lastApp: null,
+        lastWindowTitle: null,
+        // Scoped recordings start closed until initial live foreground check
+        // verifies an allowed app AFTER the native hook is attached (HIGH-1).
+        inDisallowedWindow: permit.apps !== null,
+        scopeVerified: permit.apps === null,
+        scopeEpoch: 0,
+        targetResetQueued: false,
+        fullResetQueued: false,
+        indicatorCleared: false,
+        holdDrain: false,
+        stopAbort: new AbortController(),
+        killUnsub: null,
+        queue: [],
+        queueBytes: 0,
+        mask: new RecordingMask({
+          scrubText: (text) =>
+            this.options.scrubber?.()?.scrubText(text) ?? text,
+        }),
+        unsubscribe: [],
+        timer: null,
+        deadlineTimer: null,
+        ticking: false,
+        accepting: true,
+        closing: false,
+        ending: null,
+        ended: false,
+      };
+
+      const rollbackStart = () => {
+        recording.accepting = false;
+        recording.closing = true;
+        recording.ended = true;
+        if (recording.timer) clearInterval(recording.timer);
+        recording.timer = null;
+        if (recording.deadlineTimer) clearTimeout(recording.deadlineTimer);
+        recording.deadlineTimer = null;
+        recording.killUnsub?.();
+        recording.killUnsub = null;
+        for (const stop of recording.unsubscribe.splice(0)) {
+          try {
+            stop();
+          } catch {
+            // Ignore rollback cleanup failure.
+          }
+        }
+        if (!recording.indicatorCleared) {
+          recording.indicatorCleared = true;
+          this.options.manager.showRecording(
+            provider,
+            null,
+            backend,
+            recording.id,
+          );
+        }
+        if (this.recording === recording) this.recording = null;
+        this.syncTap();
+      };
+
+      const killSignal = this.options.manager.killSignal();
+      if (killSignal.aborted) {
         rollbackStart();
         return refuse("KILL_SWITCH", "the kill switch is engaged");
       }
-      if (postIndStop) {
-        rollbackStart();
-        return refuse(
-          "LOCAL_CONSENT_OFF",
-          `the recording cannot start: ${postIndStop}`,
-        );
-      }
-      if (this.options.manager.backendInstanceOf(provider) !== backend) {
-        rollbackStart();
-        return refuse(
-          "DESK_OFFLINE",
-          `desk provider '${provider}' changed while starting the recording`,
-        );
-      }
-      if (sources.includes("local")) {
-        let stop: (() => void) | null;
-        try {
-          stop = this.options.manager.watchRecordInput(
+      // Reserve startup slot and await positive visibility confirmation of the
+      // recording indicator on the exact backend BEFORE subscribing to local
+      // user input (BOFF-19528 / Finding #1 / H4 / MEDIUM-2). Concurrent
+      // identical retries share this promise, and `stop()` cancels it before any
+      // native hook is attached.
+      const startAbort = preflight.abort;
+      const startSignal = AbortSignal.any([killSignal, startAbort.signal]);
+      const startState = {
+        id: recordingId,
+        holderKey: recording.holderKey,
+        startedAt: recording.startedAt,
+        abort: startAbort,
+        cancelled: preflight.cancelled,
+        done: Promise.resolve({}) as Promise<Record<string, unknown>>,
+      };
+      const commitStart = async (): Promise<Record<string, unknown>> => {
+        if (hasIndicator) {
+          const indicatorShown = await this.options.manager.showRecordingAsync(
             provider,
-            (input) => this.takeLocal(recording, input),
-            (boundaryLost) => {
-              if (!recording.accepting || recording.ended) return;
-              recording.dropped += 1;
-              if (boundaryLost && recording.apps !== null) {
-                // Rejected or uninspectable window boundary on a scoped recording:
-                // fail closed until a valid allowed window event passes live
-                // foreground verification (Finding #2 / H3).
-                recording.inDisallowedWindow = true;
-                recording.scopeVerified = false;
-                recording.scopeEpoch += 1;
-                this.queueReset(recording, "full");
-                return;
-              }
-              this.queueReset(recording, "target");
+            recordingIndicatorState(recording),
+            {
+              targetBackend: backend,
+              timeoutMs: this.limits.lookMs,
+              signal: startSignal,
             },
-            backend,
           );
-        } catch (err) {
-          rollbackStart();
-          return refuse(
-            "DESK_UNAVAILABLE",
-            `the desk could not start watching the person's input: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          if (!indicatorShown) {
+            recording.indicatorCleared = true;
+            rollbackStart();
+            if (
+              startState.cancelled ||
+              preflight.cancelled ||
+              startAbort.signal.aborted
+            ) {
+              return refuse("DESK_UNAVAILABLE", "the recording was stopped");
+            }
+            return refuse(
+              "DESK_UNAVAILABLE",
+              "the desk could not display the recording indicator",
+            );
+          }
         }
-        if (!stop) {
-          rollbackStart();
-          return refuse(
-            "DESK_UNAVAILABLE",
-            "the desk could not start watching the person's input",
+        // Recheck cancellation, ended IDs, deadline, kill, disposal, consent
+        // revision, and backend identity BEFORE attaching hooks (H4 / MEDIUM-2).
+        const preHookRefusal = (): RecorderRefusal | null => {
+          if (
+            startState.cancelled ||
+            preflight.cancelled ||
+            startAbort.signal.aborted ||
+            this.ended.has(recordingId)
+          ) {
+            return refuse("DESK_UNAVAILABLE", "the recording was stopped");
+          }
+          if (this.now() >= recording.deadline) {
+            return refuse(
+              "TIMEOUT",
+              "the recording deadline passed while starting",
+            );
+          }
+          if (this.stopped) {
+            return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+          }
+          if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
+            return refuse("KILL_SWITCH", "the kill switch is engaged");
+          }
+          const postIndStop = this.options.safety.watchEndedSync(
+            requester,
+            permit.revision,
           );
+          if (postIndStop === "kill_switch") {
+            return refuse("KILL_SWITCH", "the kill switch is engaged");
+          }
+          if (postIndStop) {
+            return refuse(
+              "LOCAL_CONSENT_OFF",
+              `the recording cannot start: ${postIndStop}`,
+            );
+          }
+          if (this.options.manager.backendInstanceOf(provider) !== backend) {
+            return refuse(
+              "DESK_OFFLINE",
+              `desk provider '${provider}' changed while starting the recording`,
+            );
+          }
+          return null;
+        };
+        const preHookErr = preHookRefusal();
+        if (preHookErr) {
+          rollbackStart();
+          return preHookErr;
         }
-        recording.unsubscribe.push(stop);
-      }
-      this.recording = recording;
-      this.syncTap();
-      const onKill = () => void this.end(recording, "kill_switch");
-      killSignal.addEventListener("abort", onKill, { once: true });
-      recording.killUnsub = () =>
-        killSignal.removeEventListener("abort", onKill);
-      recording.timer = setInterval(
-        () => void this.tick(recording),
-        this.limits.tickMs,
-      );
-      recording.deadlineTimer = setTimeout(
-        () => void this.end(recording, "time_limit"),
-        Math.max(0, recording.deadline - this.now()),
-      );
-      this.options.manager.audit("desk.record.started", {
-        ...recording.audit,
-        provider,
-        recordingId,
-        sources: sources.join(","),
+        if (sources.includes("local")) {
+          let stop: (() => void) | null;
+          try {
+            stop = this.options.manager.watchRecordInput(
+              provider,
+              (input) => this.takeLocal(recording, input),
+              (boundaryLost) => {
+                if (!recording.accepting || recording.ended) return;
+                recording.dropped += 1;
+                if (boundaryLost && recording.apps !== null) {
+                  // Rejected or uninspectable window boundary on a scoped recording:
+                  // fail closed until a valid allowed window event passes live
+                  // foreground verification (Finding #2 / H3).
+                  recording.inDisallowedWindow = true;
+                  recording.scopeVerified = false;
+                  recording.scopeEpoch += 1;
+                  this.queueReset(recording, "full");
+                  return;
+                }
+                this.queueReset(recording, "target");
+              },
+              backend,
+            );
+          } catch (err) {
+            rollbackStart();
+            return refuse(
+              "DESK_UNAVAILABLE",
+              `the desk could not start watching the person's input: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          if (!stop) {
+            rollbackStart();
+            return refuse(
+              "DESK_UNAVAILABLE",
+              "the desk could not start watching the person's input",
+            );
+          }
+          recording.unsubscribe.push(stop);
+        }
+        // Verify initial live foreground AFTER attaching the native hook (while
+        // scoped ingress is still closed) and bind to `initialEpoch`, so any
+        // focus switch during `activeApp` advances `scopeEpoch` and prevents
+        // stale opening of scoped ingress (HIGH-1).
+        if (recording.apps !== null) {
+          const initialEpoch = recording.scopeEpoch;
+          try {
+            const initialActive = await this.options.manager.activeApp(
+              provider,
+              AbortSignal.any([
+                AbortSignal.timeout(this.limits.lookMs),
+                startSignal,
+              ]),
+            );
+            if (
+              initialActive &&
+              appAllowed({ apps: recording.apps }, initialActive) &&
+              recording.scopeEpoch === initialEpoch &&
+              !startState.cancelled &&
+              !preflight.cancelled &&
+              !recording.closing &&
+              !recording.ended
+            ) {
+              recording.scopeVerified = true;
+              recording.inDisallowedWindow = false;
+            }
+          } catch {
+            // Keep scoped ingress closed on lookup failure.
+          }
+          const postInitErr = preHookRefusal();
+          if (postInitErr) {
+            rollbackStart();
+            return postInitErr;
+          }
+        }
+        this.recording = recording;
+        this.syncTap();
+        const onKill = () => void this.end(recording, "kill_switch");
+        killSignal.addEventListener("abort", onKill, { once: true });
+        recording.killUnsub = () =>
+          killSignal.removeEventListener("abort", onKill);
+        recording.timer = setInterval(
+          () => void this.tick(recording),
+          this.limits.tickMs,
+        );
+        recording.deadlineTimer = setTimeout(
+          () => void this.end(recording, "time_limit"),
+          Math.max(0, recording.deadline - this.now()),
+        );
+        this.options.manager.audit("desk.record.started", {
+          ...recording.audit,
+          provider,
+          recordingId,
+          sources: sources.join(","),
+        });
+        this.options.log?.info(
+          `desk recording ${recordingId} started on ${provider} (${sources.join(", ")})`,
+        );
+        return this.startedAnswer(recording);
+      };
+      const done = commitStart().finally(() => {
+        if (this.starting?.done === done) this.starting = null;
       });
-      this.options.log?.info(
-        `desk recording ${recordingId} started on ${provider} (${sources.join(", ")})`,
-      );
-      return this.startedAnswer(recording);
-    };
-    const done = commitStart().finally(() => {
-      if (this.starting?.done === done) this.starting = null;
-    });
-    startState.done = done;
-    this.starting = startState;
-    return done;
+      startState.done = done;
+      this.starting = startState;
+      return await done;
+    } finally {
+      preflight.count -= 1;
+      if (preflight.count <= 0) {
+        this.preflightStarts.delete(recordingId);
+      }
+    }
   }
 
   /** `desk.record.stop`. Stopping takes access away, so it needs no consent. */
@@ -1224,7 +1304,30 @@ export class DeskRecorder {
         masked: 0,
         outside: 0,
       };
-      this.ended.set(recordingId, cancelledSummary);
+      this.recordEnded(cancelledSummary);
+      return { ok: true, provenance: "UNTRUSTED", ...cancelledSummary };
+    }
+    const preflightStart = this.preflightStarts.get(recordingId);
+    if (preflightStart) {
+      if (named && holderKey(named) !== preflightStart.holderKey) {
+        return refuse(
+          "LOCAL_CONSENT_OFF",
+          "this recording belongs to another requester",
+        );
+      }
+      preflightStart.cancelled = true;
+      preflightStart.abort.abort();
+      const cancelledSummary: RecordingSummary = {
+        recordingId,
+        reason: "stopped",
+        startedAt: preflightStart.startedAt,
+        stoppedAt: this.at(),
+        events: 0,
+        dropped: 0,
+        masked: 0,
+        outside: 0,
+      };
+      this.recordEnded(cancelledSummary);
       return { ok: true, provenance: "UNTRUSTED", ...cancelledSummary };
     }
     const running =
@@ -1249,6 +1352,10 @@ export class DeskRecorder {
   /** The plugin stops: end the recording and any pick now. */
   stopAll(): void {
     this.stopped = true;
+    for (const preflight of this.preflightStarts.values()) {
+      preflight.cancelled = true;
+      preflight.abort.abort();
+    }
     if (this.starting) {
       this.starting.cancelled = true;
       this.starting.abort.abort();
@@ -1465,6 +1572,7 @@ export class DeskRecorder {
             r.appScope,
             r.apps,
             "local",
+            true,
           )
         : undefined;
     this.take(r, input, "local", r.scopeEpoch, eagerHit);
@@ -2024,6 +2132,7 @@ export class DeskRecorder {
     appScope: DeskAppScope | undefined,
     allowedApps: string[] | null,
     source: InputSource,
+    eager = false,
   ): Promise<
     | { status: "match"; match: DeskMatch }
     | { status: "empty" }
@@ -2044,7 +2153,11 @@ export class DeskRecorder {
       provider,
       deskId,
       { type: "find", target: { by: "point", x: point.x, y: point.y }, max: 1 },
-      { timeoutMs: this.limits.lookMs, ...(appScope ? { appScope } : {}) },
+      {
+        timeoutMs: this.limits.lookMs,
+        ...(appScope ? { appScope } : {}),
+        ...(eager ? { eager: true } : {}),
+      },
     );
     if (!result.ok) {
       if (result.error?.code === "LOCAL_CONSENT_OFF") {
@@ -2060,8 +2173,11 @@ export class DeskRecorder {
       const ownerApp = match.window?.app ?? match.selector?.app;
       const ownerProc =
         match.window?.processName ?? match.selector?.window?.processName;
-      if (
-        (ownerApp !== undefined || ownerProc !== undefined) &&
+      if (ownerApp === undefined && ownerProc === undefined) {
+        // Scoped native clicks require a positively identified owner window
+        // or selector app (MEDIUM-4).
+        if (source === "local") return { status: "unverified" };
+      } else if (
         !appAllowed(
           { apps: allowedApps },
           {
@@ -2466,10 +2582,7 @@ export class DeskRecorder {
         masked: r.masked,
         outside: r.outside,
       };
-      this.ended.set(r.id, summary);
-      while (this.ended.size > this.limits.endedRecordings) {
-        this.ended.delete(this.ended.keys().next().value!);
-      }
+      this.recordEnded(summary);
       this.options.manager.audit("desk.record.stopped", {
         ...r.audit,
         provider: r.provider,

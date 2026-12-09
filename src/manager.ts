@@ -689,45 +689,73 @@ export class DeskManager {
     target: DeskBackend & DeskSafetyHooks,
   ): boolean {
     if (typeof target.showRecording !== "function") return true;
-    try {
-      const ret = target.showRecording(null);
-      if (
-        ret !== null &&
-        ret !== undefined &&
-        typeof (ret as PromiseLike<unknown>).then === "function"
-      ) {
-        this.pendingIndicatorClears.add(target);
-        const clearDone = Promise.resolve(ret).then(
-          () => {
-            this.pendingIndicatorClears.delete(target);
-          },
-          () => {
-            this.options.logger?.warn(
-              `desk provider ${pluginName} failed to clear the recording indicator asynchronously`,
-            );
-          },
-        );
-        const chainedClear = (
-          this.indicatorChains.get(target) ?? Promise.resolve()
-        )
-          .then(() => clearDone)
-          .finally(() => {
+    const invokeClear = (): boolean => {
+      try {
+        const ret = target.showRecording!(null);
+        if (
+          ret !== null &&
+          ret !== undefined &&
+          typeof (ret as PromiseLike<unknown>).then === "function"
+        ) {
+          this.pendingIndicatorClears.add(target);
+          const clearDone = Promise.resolve(ret).then(
+            () => {
+              this.pendingIndicatorClears.delete(target);
+            },
+            () => {
+              this.options.logger?.warn(
+                `desk provider ${pluginName} failed to clear the recording indicator asynchronously`,
+              );
+            },
+          );
+          const chainedClear = clearDone.finally(() => {
             if (this.indicatorChains.get(target) === chainedClear) {
               this.indicatorChains.delete(target);
             }
           });
-        this.indicatorChains.set(target, chainedClear);
-      } else {
-        this.pendingIndicatorClears.delete(target);
+          this.indicatorChains.set(target, chainedClear);
+        } else {
+          this.pendingIndicatorClears.delete(target);
+        }
+        return true;
+      } catch (err) {
+        this.pendingIndicatorClears.add(target);
+        this.options.logger?.warn(
+          `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
       }
-      return true;
-    } catch (err) {
+    };
+    const prior = this.indicatorChains.get(target);
+    if (prior) {
+      // Serialize the clear invocation strictly AFTER any in-flight async
+      // show/clear on this backend so a cancelled show completing later can
+      // never leave the recording indicator visible (MEDIUM-1).
       this.pendingIndicatorClears.add(target);
-      this.options.logger?.warn(
-        `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return false;
+      const deferred = prior
+        .then(async () => {
+          if (typeof target.showRecording !== "function") {
+            this.pendingIndicatorClears.delete(target);
+            return;
+          }
+          try {
+            await Promise.resolve(target.showRecording(null));
+            this.pendingIndicatorClears.delete(target);
+          } catch {
+            this.options.logger?.warn(
+              `desk provider ${pluginName} failed to clear the recording indicator after prior operation`,
+            );
+          }
+        })
+        .finally(() => {
+          if (this.indicatorChains.get(target) === deferred) {
+            this.indicatorChains.delete(target);
+          }
+        });
+      this.indicatorChains.set(target, deferred);
+      return true;
     }
+    return invokeClear();
   }
 
   showRecording(
@@ -853,19 +881,7 @@ export class DeskManager {
       toClear.add(backend);
     }
     for (const backend of toClear) {
-      if (typeof backend.showRecording !== "function") continue;
-      try {
-        const ret = backend.showRecording(null);
-        if (
-          ret !== null &&
-          ret !== undefined &&
-          typeof (ret as PromiseLike<unknown>).then === "function"
-        ) {
-          void Promise.resolve(ret).catch(() => undefined);
-        }
-      } catch {
-        // Best-effort cleanup on stop.
-      }
+      this.tryClearIndicatorBackend("shutdown", backend);
     }
     this.activeRecordingIndicators.clear();
     this.pendingIndicatorClears.clear();
@@ -1399,12 +1415,16 @@ export class DeskManager {
         localTimer.abort();
         resolve({ kind: "aborted" });
       }, timeoutMs);
-      Promise.resolve()
-        .then(() => hooks.pickPoint!({ timeoutMs, signal }))
-        .then(
+      // Invoke `hooks.pickPoint` synchronously (no deferred microtask gap)
+      // right after the caller's synchronous consent check (LOW-1).
+      try {
+        Promise.resolve(hooks.pickPoint!({ timeoutMs, signal })).then(
           (value) => resolve({ kind: "resolved", value }),
           () => resolve({ kind: "rejected" }),
         );
+      } catch {
+        resolve({ kind: "rejected" });
+      }
     });
 
     try {
@@ -1507,6 +1527,13 @@ export class DeskManager {
       timeoutMs: number;
       appScope?: DeskAppScope;
       signal?: AbortSignal;
+      /**
+       * When true (used ONLY for eager click-time `find` ownership probes),
+       * dispatch synchronously using cached safety state so a non-activating
+       * popup cannot dismiss itself during an async host-config refresh;
+       * callers still perform full safety checks before emitting (MEDIUM-3).
+       */
+      eager?: boolean;
     },
   ): Promise<DeskActResult> {
     const refuse = (
@@ -1535,25 +1562,29 @@ export class DeskManager {
     if (opSignal.aborted) {
       return refuse("TIMEOUT", "the inspect request was cancelled");
     }
-    const refreshed = await new Promise<boolean>((resolve) => {
-      const onAbort = () => resolve(false);
-      opSignal.addEventListener("abort", onAbort, { once: true });
-      this.refreshSafety().then(
-        () => {
-          opSignal.removeEventListener("abort", onAbort);
-          resolve(!opSignal.aborted);
-        },
-        () => {
-          opSignal.removeEventListener("abort", onAbort);
-          resolve(false);
-        },
-      );
-    });
-    if (this.killSwitchEngaged) {
+    if (!options.eager) {
+      const refreshed = await new Promise<boolean>((resolve) => {
+        const onAbort = () => resolve(false);
+        opSignal.addEventListener("abort", onAbort, { once: true });
+        this.refreshSafety().then(
+          () => {
+            opSignal.removeEventListener("abort", onAbort);
+            resolve(!opSignal.aborted);
+          },
+          () => {
+            opSignal.removeEventListener("abort", onAbort);
+            resolve(false);
+          },
+        );
+      });
+      if (this.killSwitchEngaged) {
+        return refuse("KILL_SWITCH", "the kill switch was pressed");
+      }
+      if (!refreshed || opSignal.aborted) {
+        return refuse("TIMEOUT", "the inspect request timed out");
+      }
+    } else if (this.killSwitchEngaged) {
       return refuse("KILL_SWITCH", "the kill switch was pressed");
-    }
-    if (!refreshed || opSignal.aborted) {
-      return refuse("TIMEOUT", "the inspect request timed out");
     }
     if (!this.consent) {
       return refuse(

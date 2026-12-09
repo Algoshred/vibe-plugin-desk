@@ -1188,6 +1188,7 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
                 name: "Sign In",
                 enabled: true,
                 visible: true,
+                window: { app: APP, processName: APP },
                 bounds: Object.defineProperty(
                   { x: 10, y: 10, w: 80, h: 30 },
                   "secretGetter",
@@ -2093,6 +2094,90 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     const summary = await tPopup.stop();
     expect(tPopup.events.some((e) => e.event.kind === "pointer")).toBe(false);
     expect(summary["outside"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("Round-6: rejects ownerless scoped match, serializes cancelled indicator clear after late show, and blocks stale initial foreground open", async () => {
+    // 1. Scoped native click matching an element with NO window/selector owner fails closed (MEDIUM-4)
+    const tNoOwner = await setupNative({
+      answer: (action) =>
+        action.type === "find"
+          ? {
+              ok: true,
+              matches: [
+                {
+                  ref: "anon-1",
+                  role: "Button",
+                  name: "Mystery",
+                  enabled: true,
+                  visible: true,
+                  bounds: { x: 10, y: 10, w: 50, h: 20 },
+                },
+              ],
+            }
+          : undefined,
+    });
+    await tNoOwner.start();
+    tNoOwner.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    const sNoOwner = await tNoOwner.stop();
+    expect(tNoOwner.events.some((e) => e.event.kind === "pointer")).toBe(false);
+    expect(sNoOwner["dropped"]).toBeGreaterThanOrEqual(1);
+
+    // 2. Cancelled async showRecording: rollback clear runs strictly AFTER the in-flight show resolves (MEDIUM-1)
+    const order: string[] = [];
+    const showGate: { resolve: (() => void) | null } = { resolve: null };
+    const tOrder = await setupNative();
+    tOrder.backend.showRecording = (state) => {
+      if (state !== null) {
+        order.push("show:start");
+        return new Promise<void>((resolve) => {
+          showGate.resolve = () => {
+            order.push("show:done");
+            resolve();
+          };
+        });
+      }
+      order.push("clear");
+      return undefined;
+    };
+    const pStart = tOrder.start({ recordingId: "rec-order-1" });
+    await Bun.sleep(15);
+    const pStop = tOrder.stop({ recordingId: "rec-order-1" });
+    await pStop;
+    await pStart;
+    // Clear must NOT have run before the in-flight show settled!
+    expect(order).toEqual(["show:start"]);
+    showGate.resolve?.();
+    await Bun.sleep(15);
+    expect(order).toEqual(["show:start", "show:done", "clear"]);
+
+    // 3. Stale initial activeApp result after focus moved off-list keeps scoped ingress closed (HIGH-1)
+    const initGate: { resolve: ((app: DeskAppInfo | null) => void) | null } = {
+      resolve: null,
+    };
+    const tStale = await setupNative();
+    tStale.backend.activeApp = () =>
+      new Promise<DeskAppInfo | null>((resolve) => {
+        initGate.resolve = resolve;
+      });
+    const pStale = tStale.start({ recordingId: "rec-stale-init" });
+    await Bun.sleep(20);
+    // Native hook is ALREADY attached while initial activeApp is in flight!
+    expect(tStale.hasLocal()).toBe(true);
+    // Focus switches off-list while initial activeApp is still pending!
+    tStale.emitLocal({ kind: "window", app: "1password.exe", title: "Vault" });
+    // Now stale initial activeApp resolves with old allowed Notepad
+    initGate.resolve?.({ name: "Notepad", bundleId: APP });
+    await pStale;
+    // Ingress MUST remain closed; off-list text must be dropped!
+    tStale.emitLocal({
+      kind: "text",
+      text: "StaleInitialForegroundSecret",
+      fieldSecret: "plain",
+    });
+    await tStale.stop({ recordingId: "rec-stale-init" });
+    expect(JSON.stringify(tStale.events)).not.toContain(
+      "StaleInitialForegroundSecret",
+    );
   });
 });
 
