@@ -914,14 +914,14 @@ describe("picking an element", () => {
     const broken = await setup({
       pickPoint: async () => ({ x: Number.NaN, y: 1 }),
     });
-    expect(await broken.pick()).toMatchObject({
+    expect(await broken.pick({ timeoutMs: 1_000 })).toMatchObject({
       ok: false,
       error: { code: "TIMEOUT" },
     });
     const fractional = await setup({
       pickPoint: async () => ({ x: 100.4, y: 99.6 }),
     });
-    expect(await fractional.pick()).toMatchObject({
+    expect(await fractional.pick({ timeoutMs: 1_000 })).toMatchObject({
       ok: false,
       error: { code: "TIMEOUT" },
     });

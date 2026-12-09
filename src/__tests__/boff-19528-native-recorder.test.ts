@@ -557,36 +557,41 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     expect(json).not.toContain("vault-master-pw");
   });
 
-  it("isolates takeover and local sources and deduplicates in-flight synthetic echoes", async () => {
-    let echoDuringAct: (() => void) | null = null;
+  it("isolates takeover and local sources and never suppresses real local input on failed takeover", async () => {
+    let failNextClick = true;
     const t = await setupNative({
       answer: async (action) => {
-        if (action.type === "click") {
-          echoDuringAct?.();
-          return { ok: true };
+        if (action.type === "click" && failNextClick) {
+          failNextClick = false;
+          return {
+            ok: false,
+            error: { code: "DESK_OFFLINE", message: "click failed" },
+          };
         }
         return undefined;
       },
     });
     await t.start();
 
-    // Simulate a buggy provider echoing the synthetic click while takeover is in flight.
-    echoDuringAct = () => {
-      t.emitLocal({
-        kind: "pointer",
-        x: EDITOR.x,
-        y: EDITOR.y,
-        button: "left",
-      });
-    };
-    const res = await t.takeover({
+    // Failed takeover click must NOT record or suppress a real local click at the same coordinates (M8).
+    const failed = await t.takeover({
       type: "click",
       target: { by: "point", ...EDITOR },
     });
-    expect(res.ok).toBe(true);
-    echoDuringAct = null;
+    expect(failed.ok).toBe(false);
+    t.emitLocal({
+      kind: "pointer",
+      x: EDITOR.x,
+      y: EDITOR.y,
+      button: "left",
+    });
 
-    // A genuine local click at the same coordinates right after takeover completes MUST be recorded!
+    // Successful takeover click + genuine local click both record cleanly.
+    const ok = await t.takeover({
+      type: "click",
+      target: { by: "point", ...EDITOR },
+    });
+    expect(ok.ok).toBe(true);
     t.emitLocal({
       kind: "pointer",
       x: EDITOR.x,
@@ -595,10 +600,10 @@ describe("BOFF-19528 native onRecordInput + DR10 masking + allow-list + dedup", 
     });
 
     await t.until(
-      () => t.events.filter((e) => e.event.kind === "pointer").length === 2,
+      () => t.events.filter((e) => e.event.kind === "pointer").length === 3,
     );
     await t.stop();
-    expect(t.events.filter((e) => e.event.kind === "pointer")).toHaveLength(2);
+    expect(t.events.filter((e) => e.event.kind === "pointer")).toHaveLength(3);
   });
 
   it("accepts signed multi-monitor coordinates from onRecordInput", async () => {
@@ -663,16 +668,29 @@ describe("BOFF-19528 showRecording indicator lifecycle", () => {
     expect(t4.indicatorHistory.at(-1)).toBeNull();
     expect(t4.hasLocal()).toBe(false);
 
-    // 5. Throwing showRecording never breaks start or stop
+    // 5. Throwing showRecording on startup fails closed, unsubscribes onRecordInput,
+    //    and attempts showRecording(null) cleanup (M11).
     const t5 = await setupNative({
-      showRecording: () => {
-        throw new Error("overlay window failed");
+      showRecording: (state) => {
+        if (state !== null) throw new Error("overlay window failed");
       },
     });
-    expect(await t5.start()).toMatchObject({ ok: true });
-    expect(await t5.stop()).toMatchObject({ ok: true });
-    expect(t5.indicatorHistory).toHaveLength(2);
-    expect(t5.indicatorHistory[1]).toBeNull();
+    expect(await t5.start()).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+    expect(t5.hasLocal()).toBe(false);
+    expect(t5.recorder.current()).toBeNull();
+    expect(t5.indicatorHistory.at(-1)).toBeNull();
+
+    // 6. Throwing showRecording(null) on stop never crashes stop!
+    const t6 = await setupNative({
+      showRecording: (state) => {
+        if (state === null) throw new Error("clear overlay failed");
+      },
+    });
+    expect(await t6.start()).toMatchObject({ ok: true });
+    expect(await t6.stop()).toMatchObject({ ok: true });
   });
 });
 
@@ -854,6 +872,7 @@ describe("BOFF-19528 capabilities propagation + atomic expectedWindow pass-throu
       const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
       const receivedTypes: Array<{
         action: Extract<DeskAction, { type: "type" }>;
+        actionSymbols: symbol[];
         contextExpectedWindow: unknown;
       }> = [];
       let listWindowsCalls = 0;
@@ -914,6 +933,7 @@ describe("BOFF-19528 capabilities propagation + atomic expectedWindow pass-throu
           if (action.type === "type") {
             receivedTypes.push({
               action,
+              actionSymbols: Object.getOwnPropertySymbols(action),
               contextExpectedWindow: context.expectedWindow,
             });
             if (options.failAtomicWindow) {
@@ -1029,6 +1049,7 @@ describe("BOFF-19528 capabilities propagation + atomic expectedWindow pass-throu
     expect(atomic.finished).toMatchObject({ status: "succeeded" });
     expect(atomic.listWindowsCalls).toBeGreaterThan(0);
     expect(atomic.receivedTypes).toHaveLength(1);
+    expect(atomic.receivedTypes[0]!.actionSymbols).toEqual([]);
     expect(atomic.receivedTypes[0]!.action.expectedWindow).toEqual({
       app: APP,
       processName: APP,
@@ -1074,6 +1095,304 @@ describe("BOFF-19528 capabilities propagation + atomic expectedWindow pass-throu
       windowTitle: "Untitled - Notepad",
     });
   }, 20_000);
+});
+
+describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
+  it("H2: drops scoped pointer clicks when find fails or returns a disallowed owner", async () => {
+    const tTimeout = await setupNative({
+      answer: (action) =>
+        action.type === "find"
+          ? { ok: false, error: { code: "TIMEOUT", message: "find timed out" } }
+          : undefined,
+    });
+    await tTimeout.start();
+    tTimeout.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    const s1 = await tTimeout.stop();
+    expect(tTimeout.events.some((e) => e.event.kind === "pointer")).toBe(false);
+    expect(s1["dropped"]).toBeGreaterThanOrEqual(1);
+
+    const tEvil = await setupNative({
+      answer: (action) =>
+        action.type === "find"
+          ? {
+              ok: true,
+              matches: [
+                {
+                  ref: "e1",
+                  role: "Edit",
+                  name: "Vault",
+                  enabled: true,
+                  visible: true,
+                  bounds: { x: 10, y: 10, w: 100, h: 20 },
+                  window: { app: "keepass.exe", processName: "keepass.exe" },
+                },
+              ],
+            }
+          : undefined,
+    });
+    await tEvil.start();
+    tEvil.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    const s2 = await tEvil.stop();
+    expect(tEvil.events.some((e) => e.event.kind === "pointer")).toBe(false);
+    expect(s2["outside"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("H3 & M7: masks unknown text after non-editable Button click, isolates sources, and remembers mixed secret chunks", async () => {
+    const t = await setupNative({
+      limits: { eventsPerSecond: 100 },
+      answer: (action) => {
+        if (action.type === "find") {
+          return {
+            ok: true,
+            matches: [
+              {
+                ref: "btn-login",
+                role: "Button",
+                name: "Sign In",
+                enabled: true,
+                visible: true,
+                bounds: Object.defineProperty(
+                  { x: 10, y: 10, w: 80, h: 30 },
+                  "secretGetter",
+                  {
+                    enumerable: true,
+                    get: () => {
+                      throw new Error("getter must never be invoked");
+                    },
+                  },
+                ) as unknown as DeskMatch["bounds"],
+              },
+            ],
+          };
+        }
+        return undefined;
+      },
+    });
+    await t.start();
+
+    // Clicking a Button ("Sign In") must NOT release unknown text as cleartext (H3),
+    // and bounds projection must not invoke undeclared getters (M7).
+    t.emitLocal({ kind: "pointer", ...EDITOR, button: "left" });
+    t.emitLocal({
+      kind: "text",
+      text: "AfterButtonPw99",
+      fieldSecret: "unknown",
+    });
+    t.emitLocal({ kind: "key", keys: ["Enter"] });
+
+    // Mixed plain + secret run in one buffer must remember the secret chunk
+    // individually so a later window title repeating only that chunk is scrubbed (M7).
+    t.emitLocal({ kind: "text", text: "prefix-", fieldSecret: "plain" });
+    t.emitLocal({
+      kind: "text",
+      text: "SoloChunkSecret88",
+      fieldSecret: "secret",
+    });
+    t.emitLocal({ kind: "key", keys: ["Tab"] });
+    t.emitLocal({
+      kind: "window",
+      app: APP,
+      title: "Echo SoloChunkSecret88 - Notepad",
+    });
+
+    await t.stop();
+    const json = JSON.stringify(t.events);
+    expect(json).not.toContain("AfterButtonPw99");
+    expect(json).not.toContain("SoloChunkSecret88");
+    const winEv = t.events
+      .map((e) => e.event)
+      .filter((e) => e.kind === "window")
+      .at(-1);
+    expect(winEv).toMatchObject({
+      kind: "window",
+      window: { title: "Echo [REDACTED] - Notepad" },
+    });
+  });
+
+  it("H4: isolates takeover taps by deskId and ignores in-flight actions started before recording", async () => {
+    const gate: { finish: (() => void) | null } = { finish: null };
+    const t = await setupNative({
+      answer: (action) => {
+        if (action.type === "click" && !gate.finish) {
+          return new Promise<DeskBackendResult>((resolve) => {
+            gate.finish = () => resolve({ ok: true });
+          });
+        }
+        return undefined;
+      },
+    });
+
+    // Start a takeover click BEFORE recording begins.
+    const earlyClick = t.takeover({
+      type: "click",
+      target: { by: "point", ...EDITOR },
+    });
+    await Bun.sleep(20);
+    await t.start();
+    // Complete the pre-recording click: must NOT be recorded!
+    gate.finish?.();
+    await earlyClick;
+
+    // Takeover on a DIFFERENT deskId ("session-2") must NOT feed "default" recording!
+    await t.manager.input(
+      "session-2",
+      "6",
+      { type: "key", keys: ["F5"] },
+      { provider: "desk-native", timeoutMs: 1_000 },
+    );
+
+    await t.stop();
+    expect(t.events).toHaveLength(0);
+  });
+
+  it("H5: hard stops discard queued events instead of draining when bridge recovers", async () => {
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend({ kind: "x11" });
+    h.providers.set("desk-native", {
+      ...memory,
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: APP }),
+    });
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", [APP, "notepad"], false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+
+    let open = false;
+    const published: RecordEnvelope[] = [];
+    const recorder = new DeskRecorder({
+      manager,
+      safety,
+      bridge: () => ({
+        publishRecordEvent: (env) => {
+          if (!open) return "closed";
+          published.push(env);
+          return "sent";
+        },
+      }),
+      limits: { tickMs: 20 },
+    });
+    cleanups.push(() => {
+      recorder.stopAll();
+      safety.stop();
+      manager.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    await recorder.start({
+      deskContractVersion: 3,
+      deskId: "default",
+      recordingId: "rec-hard-stop",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "inv",
+        subjectVersion: "1",
+        displayName: "Invoices",
+        apps: [],
+      },
+    });
+    await manager.input(
+      "default",
+      "6",
+      { type: "key", keys: ["F5"] },
+      { provider: "desk-native", timeoutMs: 1_000 },
+    );
+    await Bun.sleep(25);
+    expect(published).toHaveLength(0);
+    // Bridge recovers right as kill switch fires: queued events MUST be discarded!
+    open = true;
+    safety.kill("hotkey");
+    await Bun.sleep(30);
+    expect(published).toHaveLength(0);
+  });
+
+  it("M9 & M10: invalid native pickPoint falls back to takeover click, post-find kill refuses ok, and direct manager.pickPoint bounds hung hooks", async () => {
+    // 1. Invalid native pickPoint result keeps live-view takeover fallback alive (M9)
+    const t1 = await setupNative({
+      pickPoint: async () => ({ x: 100.4, y: 99.6 }),
+    });
+    const pendingFallback = t1.pick({ timeoutMs: 3_000 });
+    await Bun.sleep(25);
+    await t1.takeover({ type: "click", target: { by: "point", ...EDITOR } });
+    expect(await pendingFallback).toMatchObject({ ok: true, point: EDITOR });
+
+    // 2. Kill switch firing after find succeeds still refuses with KILL_SWITCH (M10)
+    const t2 = await setupNative({
+      pickPoint: async () => EDITOR,
+      answer: async (action) => {
+        if (action.type === "highlight") {
+          t2.safety.kill("hotkey");
+          return { ok: true };
+        }
+        return undefined;
+      },
+    });
+    expect(await t2.pick()).toMatchObject({
+      ok: false,
+      error: { code: "KILL_SWITCH" },
+    });
+
+    // 3. Direct manager.pickPoint bounds wait even when provider ignores signal/timeoutMs (M10)
+    const t3 = await setupNative({
+      pickPoint: () => new Promise<DeskPickPointResult | null>(() => undefined),
+    });
+    const started = Date.now();
+    const res = await t3.manager.pickPoint("desk-native", { timeoutMs: 60 });
+    expect(res).toBeNull();
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("M11 & M12: stops recording on provider replacement and contains throwing proxies in onRecordInput", async () => {
+    const t = await setupNative();
+    await t.start();
+
+    // Throwing Proxy passed to onRecordInput must not throw out of callback and increments dropped (M12).
+    const hostileProxy = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error("hostile proxy boom");
+        },
+      },
+    );
+    expect(() => t.emitLocal(hostileProxy)).not.toThrow();
+
+    // Replace the registered backend mid-recording -> ends recording cleanly and clears old indicator (M11).
+    const replacement = createMemoryDeskBackend({ kind: "x11" });
+    t.providers.set("desk-native", {
+      ...replacement,
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: APP }),
+    });
+    await t.until(() => t.recorder.current() === null);
+    expect(t.indicatorHistory.at(-1)).toBeNull();
+    expect(t.hasLocal()).toBe(false);
+    const summary = await t.stop();
+    expect(summary).toMatchObject({ ok: true, reason: "plugin_stopped" });
+    expect(summary["dropped"]).toBeGreaterThanOrEqual(1);
+  });
+
+  it("M13: vision wrapper does not invoke getter capabilities when merging additive flags", async () => {
+    const t = await setupNative({ withVision: true });
+    // Replace raw provider capabilities with a getter-poisoned object: ownBool must ignore getters!
+    t.backend.capabilities = () => {
+      const caps: DeskProviderCapabilities = {
+        actions: [...t.memory.actions],
+        targetKinds: ["ref", "point", "window", "selector"],
+        selectorPlatforms: ["uia"],
+      };
+      Object.defineProperty(caps, "enforcesExpectedWindow", {
+        enumerable: true,
+        get: () => true,
+      });
+      return caps;
+    };
+    const caps = t.runner.capabilities("desk-native");
+    expect(caps.enforcesExpectedWindow).toBeUndefined();
+  });
 });
 
 describe("SDK runDeskRecordContractSuite compatibility", () => {

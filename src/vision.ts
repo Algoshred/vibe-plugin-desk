@@ -230,40 +230,68 @@ function readAppScope(context: object): ValidatedAppScope | undefined | null {
   return { apps: names };
 }
 
+function pickOwnBool(
+  obj: object | undefined,
+  key: string,
+): boolean | undefined {
+  if (!obj) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined &&
+    "value" in desc &&
+    typeof desc.value === "boolean"
+    ? desc.value
+    : undefined;
+}
+
+function pickOwnStringArray<T extends string>(
+  obj: object | undefined,
+  key: string,
+): T[] {
+  if (!obj) return [];
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc || !("value" in desc) || !Array.isArray(desc.value)) return [];
+  return [...(desc.value as T[])];
+}
+
+/**
+ * Project validated capability fields without spreading arbitrary objects
+ * (avoids invoking enumerable getters). Native hook flags always come from the
+ * underlying raw backend that implements those hooks; `enforcesExpectedWindow`
+ * is advertised only when the raw backend enforces it and the wrapper did not
+ * explicitly disable it.
+ */
 function mergeAdditiveCapabilities(
-  innerCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>>,
+  innerCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined,
   rawCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined,
 ): ReturnType<NonNullable<DeskBackend["capabilities"]>> {
-  if (!rawCaps) return innerCaps;
-  const pickBool = (
-    obj: object,
-    key:
-      | "nativeRecordInput"
-      | "nativePickPoint"
-      | "recordingIndicator"
-      | "enforcesExpectedWindow",
-  ): boolean | undefined => {
-    const desc = Object.getOwnPropertyDescriptor(obj, key);
-    return desc !== undefined &&
-      "value" in desc &&
-      typeof desc.value === "boolean"
-      ? desc.value
-      : undefined;
-  };
-  const nativeRecordInput =
-    pickBool(innerCaps, "nativeRecordInput") ??
-    pickBool(rawCaps, "nativeRecordInput");
-  const nativePickPoint =
-    pickBool(innerCaps, "nativePickPoint") ??
-    pickBool(rawCaps, "nativePickPoint");
-  const recordingIndicator =
-    pickBool(innerCaps, "recordingIndicator") ??
-    pickBool(rawCaps, "recordingIndicator");
+  const base = innerCaps ?? rawCaps;
+  const actions = pickOwnStringArray<DeskBackend["actions"][number]>(
+    base,
+    "actions",
+  );
+  const targetKinds = pickOwnStringArray<
+    ReturnType<NonNullable<DeskBackend["capabilities"]>>["targetKinds"][number]
+  >(base, "targetKinds");
+  const selectorPlatforms = pickOwnStringArray<
+    ReturnType<
+      NonNullable<DeskBackend["capabilities"]>
+    >["selectorPlatforms"][number]
+  >(base, "selectorPlatforms");
+  const nativeRecordInput = pickOwnBool(rawCaps, "nativeRecordInput");
+  const nativePickPoint = pickOwnBool(rawCaps, "nativePickPoint");
+  const recordingIndicator = pickOwnBool(rawCaps, "recordingIndicator");
+  const rawEnforces = pickOwnBool(rawCaps, "enforcesExpectedWindow");
+  const innerEnforces = pickOwnBool(innerCaps, "enforcesExpectedWindow");
   const enforcesExpectedWindow =
-    pickBool(innerCaps, "enforcesExpectedWindow") ??
-    pickBool(rawCaps, "enforcesExpectedWindow");
+    rawEnforces === true && innerEnforces !== false
+      ? true
+      : rawEnforces === false || innerEnforces === false
+        ? false
+        : undefined;
   return {
-    ...innerCaps,
+    actions,
+    targetKinds,
+    selectorPlatforms,
     ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
     ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
     ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
@@ -759,17 +787,29 @@ export function wrapWithVision(
   if (!eligible) {
     const wrapped = vision.wrap(adapter);
     if (
-      typeof wrapped.capabilities === "function" &&
-      typeof rawBackend.capabilities === "function"
+      typeof wrapped.capabilities !== "function" &&
+      typeof rawBackend.capabilities !== "function"
     ) {
-      const innerCapsFn = wrapped.capabilities.bind(wrapped);
-      return {
-        ...wrapped,
-        capabilities: () =>
-          mergeAdditiveCapabilities(innerCapsFn(), rawBackend.capabilities?.()),
-      };
+      return wrapped;
     }
-    return wrapped;
+    const forwarded: DeskBackend & { readonly enforcesAppScope: boolean } = {
+      get kind() {
+        return wrapped.kind;
+      },
+      get actions() {
+        return wrapped.actions;
+      },
+      get enforcesAppScope() {
+        return backendEnforcesAppScope(wrapped);
+      },
+      capabilities: () =>
+        mergeAdditiveCapabilities(
+          wrapped.capabilities?.(),
+          rawBackend.capabilities?.(),
+        ),
+      act: (action, context) => wrapped.act(action, context),
+    };
+    return forwarded;
   }
 
   const captureCheck: VisionCaptureCheck = async (png, { deskId, signal }) => {
@@ -853,11 +893,12 @@ export function wrapWithVision(
     get enforcesAppScope() {
       return backendEnforcesAppScope(inner);
     },
-    ...(typeof inner.capabilities === "function"
+    ...(typeof inner.capabilities === "function" ||
+    typeof rawBackend.capabilities === "function"
       ? {
           capabilities: () =>
             mergeAdditiveCapabilities(
-              inner.capabilities!(),
+              inner.capabilities?.(),
               rawBackend.capabilities?.(),
             ),
         }

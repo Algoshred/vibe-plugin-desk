@@ -142,19 +142,37 @@ export type DeskRecordInput = DeskProviderRecordInput;
  */
 export interface DeskInputTap {
   /**
+   * Snapshot an active pick generation at input receipt (before async
+   * preflight) so a pick-intended click is still swallowed if a racing native
+   * pick resolves before preflight completes.
+   */
+  capturePickId?(
+    provider: string | undefined,
+    action: DeskAction,
+    deskId: string,
+  ): number | null;
+  /**
    * True takes the action, so it never reaches the provider: the picker's
    * click on the element the person points at.
    */
-  intercept?(provider: string, action: DeskAction): boolean;
+  intercept?(
+    provider: string,
+    action: DeskAction,
+    deskId: string,
+    armedPickId?: number | null,
+  ): boolean;
   /**
-   * Called right before a takeover action is dispatched to the provider and
-   * returns a cleanup callback invoked once dispatch completes. Lets the
-   * recorder suppress any synthetic echo a native hook might emit while the
-   * takeover call is in flight.
+   * Called at dispatch admission (right before `backend.act`) to bind the
+   * action to the recording active at admission time. Returns an optional
+   * completion callback invoked only when `backend.act` succeeds.
    */
-  beforeApply?(provider: string, action: DeskAction): (() => void) | void;
-  /** The provider ran the action and answered ok. */
-  applied?(provider: string, action: DeskAction): void;
+  beforeApply?(
+    provider: string,
+    action: DeskAction,
+    deskId: string,
+  ): (() => void) | void;
+  /** The provider ran the action and answered ok (legacy fallback when `beforeApply` is absent). */
+  applied?(provider: string, action: DeskAction, deskId: string): void;
 }
 
 /**
@@ -179,6 +197,7 @@ interface CallMeta {
   standaloneFenceSignal?: AbortSignal;
   appScope?: DeskAppScope;
   expectedWindow?: DesktopWindowBinding;
+  pinnedBackend?: DeskBackend;
   admit?: () => string | null;
   tracker?: (ended: Promise<void>) => void;
   leaseGeneration?: string;
@@ -518,30 +537,37 @@ export class DeskManager {
 
   /**
    * Show or hide the "being recorded" indicator on a provider (BOFF-19528).
-   * Independent of `showIndicator` and `showViewing`. Providers without
-   * `showRecording` are skipped silently.
+   * Independent of `showIndicator` and `showViewing`. Returns `true` when the
+   * indicator updated (or the provider has no `showRecording` hook), and
+   * `false` if the state was invalid or the provider threw while showing it.
    */
-  showRecording(pluginName: string, state: DeskRecordingState | null): void {
+  showRecording(pluginName: string, state: DeskRecordingState | null): boolean {
     if (state !== null) {
       const parsed = parseDeskRecordingState(state);
       if (!parsed.ok) {
         this.options.logger?.warn(
-          `refusing malformed recording indicator state for ${pluginName}: ${parsed.error}`,
+          `refusing malformed recording indicator state for ${pluginName}`,
         );
-        return;
+        return false;
       }
       const backend = this.backendOf(pluginName) as
         (DeskBackend & DeskSafetyHooks) | undefined;
-      if (typeof backend?.showRecording !== "function") return;
+      if (typeof backend?.showRecording !== "function") return true;
       try {
         backend.showRecording(parsed.value);
         this.activeRecordingIndicators.set(pluginName, backend);
+        return true;
       } catch (err) {
         this.options.logger?.warn(
           `desk provider ${pluginName} could not show the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
         );
+        try {
+          backend.showRecording(null);
+        } catch {
+          // Best-effort cleanup after partial failure.
+        }
+        return false;
       }
-      return;
     }
     const tracked = this.activeRecordingIndicators.get(pluginName);
     this.activeRecordingIndicators.delete(pluginName);
@@ -550,16 +576,29 @@ export class DeskManager {
     const targets = new Set<DeskBackend & DeskSafetyHooks>();
     if (tracked) targets.add(tracked);
     if (current) targets.add(current);
+    let ok = true;
     for (const target of targets) {
       if (typeof target.showRecording !== "function") continue;
       try {
         target.showRecording(null);
       } catch (err) {
+        ok = false;
         this.options.logger?.warn(
           `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
+    return ok;
+  }
+
+  /** True when the provider implements the native recording indicator hook. */
+  hasRecordingIndicator(pluginName: string): boolean {
+    return typeof this.hooksOf(pluginName)?.showRecording === "function";
+  }
+
+  /** The currently registered raw backend object for identity comparison. */
+  backendInstanceOf(pluginName: string): DeskBackend | undefined {
+    return this.backendOf(pluginName);
   }
 
   /** Signal aborted immediately whenever the kill switch is engaged. */
@@ -884,8 +923,9 @@ export class DeskManager {
     },
   ): Promise<DeskActResult> {
     const leaseGen = this.leaseGenerationOf(pluginName, run.request.deskId);
-    // Resolve active backend first so wrapperGeneration reflects any reload.
-    this.activeBackendOf(pluginName);
+    // Resolve active backend first so wrapperGeneration reflects any reload,
+    // and pin the exact backend instance for expectedWindow-bound calls.
+    const activeBackend = this.activeBackendOf(pluginName);
     const wrapperGen = this.wrapperGenerationOf(pluginName);
     const call = attachCallMeta(action, {
       epoch: this.epoch.signal,
@@ -895,7 +935,10 @@ export class DeskManager {
       wrapperGeneration: wrapperGen,
       ...(options.appScope ? { appScope: options.appScope } : {}),
       ...(options.expectedWindow
-        ? { expectedWindow: options.expectedWindow }
+        ? {
+            expectedWindow: options.expectedWindow,
+            ...(activeBackend ? { pinnedBackend: activeBackend } : {}),
+          }
         : {}),
       ...(options.admit ? { admit: options.admit } : {}),
     });
@@ -951,29 +994,48 @@ export class DeskManager {
   /**
    * Listen to the person's own input in detail on one provider (P2-04b /
    * BOFF-19528). Null when the provider cannot report it. Every incoming
-   * event is validated fail-closed via `parseDeskProviderRecordInput`; a
-   * malformed event or throwing listener is ignored so one bad event cannot
-   * stop the provider's reports.
+   * event is validated fail-closed via `parseDeskProviderRecordInput` inside
+   * a protected boundary so malformed events or proxies never throw out of
+   * the provider callback or log raw input text.
    */
   watchRecordInput(
     pluginName: string,
     listener: (input: DeskProviderRecordInput) => void,
+    onMalformed?: () => void,
   ): (() => void) | null {
     const hooks = this.hooksOf(pluginName);
     if (typeof hooks?.onRecordInput !== "function") return null;
     const stop = hooks.onRecordInput((rawInput: unknown) => {
-      const parsed = parseDeskProviderRecordInput(rawInput);
+      let parsed: ReturnType<typeof parseDeskProviderRecordInput>;
+      try {
+        parsed = parseDeskProviderRecordInput(rawInput);
+      } catch {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} emitted malformed record input`,
+        );
+        try {
+          onMalformed?.();
+        } catch {
+          // Ignore malformed-counter failure.
+        }
+        return;
+      }
       if (!parsed.ok) {
         this.options.logger?.warn(
-          `desk provider ${pluginName} emitted malformed record input: ${parsed.error}`,
+          `desk provider ${pluginName} emitted malformed record input`,
         );
+        try {
+          onMalformed?.();
+        } catch {
+          // Ignore malformed-counter failure.
+        }
         return;
       }
       try {
         listener(parsed.value);
-      } catch (err) {
+      } catch {
         this.options.logger?.warn(
-          `desk recorder could not take an input event: ${err instanceof Error ? err.message : String(err)}`,
+          `desk recorder could not process a native input event from ${pluginName}`,
         );
       }
     });
@@ -987,6 +1049,101 @@ export class DeskManager {
   }
 
   /**
+   * Ask the provider for the point the person picks (P2-04b / BOFF-19528)
+   * with a bounded wait enforced by the manager itself so a stubborn hook can
+   * never hang. Distinguishes explicit cancellation (`cancelled`) from
+   * malformed results (`invalid`) and thrown hooks (`error`).
+   */
+  async pickPointDetailed(
+    pluginName: string,
+    options: DeskPickPointOptions | AbortSignal,
+  ): Promise<
+    | { status: "point"; point: DeskPoint }
+    | { status: "cancelled" }
+    | { status: "invalid" }
+    | { status: "error" }
+  > {
+    const hooks = this.hooksOf(pluginName);
+    if (typeof hooks?.pickPoint !== "function") return { status: "cancelled" };
+    const rawTimeoutMs =
+      options instanceof AbortSignal
+        ? DESK_V3_LIMITS.pickTimeoutDefaultMs
+        : options.timeoutMs;
+    if (!Number.isFinite(rawTimeoutMs) || rawTimeoutMs <= 0) {
+      return { status: "cancelled" };
+    }
+    const timeoutMs = Math.min(
+      Math.round(rawTimeoutMs),
+      DESK_V3_LIMITS.pickTimeoutMaxMs,
+    );
+    const callerSignal =
+      options instanceof AbortSignal ? options : options.signal;
+    const localTimer = new AbortController();
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, this.epoch.signal, localTimer.signal])
+      : AbortSignal.any([this.epoch.signal, localTimer.signal]);
+    if (signal.aborted) return { status: "cancelled" };
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | undefined;
+    const bounded = new Promise<
+      | { kind: "aborted" }
+      | { kind: "resolved"; value: unknown }
+      | { kind: "rejected" }
+    >((resolve) => {
+      onAbort = () => resolve({ kind: "aborted" });
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        localTimer.abort();
+        resolve({ kind: "aborted" });
+      }, timeoutMs);
+      Promise.resolve()
+        .then(() => hooks.pickPoint!({ timeoutMs, signal }))
+        .then(
+          (value) => resolve({ kind: "resolved", value }),
+          () => resolve({ kind: "rejected" }),
+        );
+    });
+
+    try {
+      const outcome = await bounded;
+      if (outcome.kind === "aborted") return { status: "cancelled" };
+      if (outcome.kind === "rejected") {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} native pickPoint failed`,
+        );
+        return { status: "error" };
+      }
+      const picked = outcome.value;
+      if (picked === null || picked === undefined) {
+        return { status: "cancelled" };
+      }
+      let parsed: ReturnType<typeof parseDeskPickPointResult>;
+      try {
+        parsed = parseDeskPickPointResult(picked);
+      } catch {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} returned malformed pickPoint result`,
+        );
+        return { status: "invalid" };
+      }
+      if (!parsed.ok) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} returned malformed pickPoint result`,
+        );
+        return { status: "invalid" };
+      }
+      return {
+        status: "point",
+        point: { x: parsed.value.x, y: parsed.value.y },
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
    * Ask the provider for the point the person picks (P2-04b / BOFF-19528);
    * null if it cannot, timed out, was aborted, or returned invalid data.
    */
@@ -994,32 +1151,8 @@ export class DeskManager {
     pluginName: string,
     options: DeskPickPointOptions | AbortSignal,
   ): Promise<DeskPoint | null> {
-    const hooks = this.hooksOf(pluginName);
-    if (typeof hooks?.pickPoint !== "function") return null;
-    const rawTimeoutMs =
-      options instanceof AbortSignal
-        ? DESK_V3_LIMITS.pickTimeoutDefaultMs
-        : options.timeoutMs;
-    if (!Number.isFinite(rawTimeoutMs) || rawTimeoutMs <= 0) return null;
-    const timeoutMs = Math.min(
-      Math.round(rawTimeoutMs),
-      DESK_V3_LIMITS.pickTimeoutMaxMs,
-    );
-    const callerSignal =
-      options instanceof AbortSignal ? options : options.signal;
-    const signal = callerSignal
-      ? AbortSignal.any([callerSignal, this.epoch.signal])
-      : this.epoch.signal;
-    const picked = await hooks.pickPoint({ timeoutMs, signal });
-    if (picked === null || picked === undefined) return null;
-    const parsed = parseDeskPickPointResult(picked);
-    if (!parsed.ok) {
-      this.options.logger?.warn(
-        `desk provider ${pluginName} returned malformed pickPoint result: ${parsed.error}`,
-      );
-      return null;
-    }
-    return { x: parsed.value.x, y: parsed.value.y };
+    const res = await this.pickPointDetailed(pluginName, options);
+    return res.status === "point" ? res.point : null;
   }
 
   /** Hear takeover input on the live view (P2-04b). Returns the function that stops. */
@@ -1510,6 +1643,42 @@ export class DeskManager {
             "the desk provider changed and cannot hold the app allow list; try again",
         },
       });
+    }
+    // Pin the exact backend instance and synchronously re-verify atomic
+    // `expectedWindow` enforcement right before dispatch (H6).
+    if (meta?.pinnedBackend && backend !== meta.pinnedBackend) {
+      return Promise.resolve({
+        ok: false,
+        error: {
+          code: "DESK_OFFLINE",
+          message:
+            "the desk provider changed during secret typing; refusing action",
+        },
+      });
+    }
+    if (
+      cleanAction.type === "type" &&
+      cleanAction.expectedWindow !== undefined
+    ) {
+      let liveCaps: DeskProviderCapabilities | undefined;
+      try {
+        liveCaps = backend.capabilities?.();
+      } catch {
+        liveCaps = undefined;
+      }
+      const desc = liveCaps
+        ? Object.getOwnPropertyDescriptor(liveCaps, "enforcesExpectedWindow")
+        : undefined;
+      if (!desc || !("value" in desc) || desc.value !== true) {
+        return Promise.resolve({
+          ok: false,
+          error: {
+            code: "UNSUPPORTED_ON_DESK",
+            message:
+              "the desk provider changed and cannot enforce expectedWindow on type",
+          },
+        });
+      }
     }
     let onAbort: (() => void) | undefined;
     const cancelled = new Promise<DeskBackendResult>((resolve) => {
@@ -2110,8 +2279,26 @@ export class DeskManager {
     }
     if (this.stopped)
       return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+    if (options.signal?.aborted) {
+      return refuse("TIMEOUT", "the input request was cancelled");
+    }
+    // Capture any armed pick generation at receipt (before async preflight) so
+    // a pick-intended click is still swallowed if a racing native pick settles
+    // while preflight awaits.
+    const armedPickIds = new Map<DeskInputTap, number | null>();
+    for (const tap of this.inputTaps) {
+      try {
+        const id = tap.capturePickId?.(options.provider, action, deskId);
+        if (id !== undefined && id !== null) armedPickIds.set(tap, id);
+      } catch {
+        // Ignore tap failure at capture time.
+      }
+    }
     const pluginName = await this.resolveProviderName(options.provider);
     await this.refreshSafety();
+    if (options.signal?.aborted) {
+      return refuse("TIMEOUT", "the input request was cancelled");
+    }
     if (this.killSwitchEngaged) {
       return refuse("KILL_SWITCH", "the kill switch was pressed");
     }
@@ -2151,11 +2338,22 @@ export class DeskManager {
       return refuse("DESK_UNAVAILABLE", "the robot is pausing; try again");
     }
     // The picker takes the click the person aimed at an element (P2-04b):
-    // it is answered as done and never reaches the app.
-    for (const tap of this.inputTaps) {
+    // it is answered as done and never reaches the app. Check both currently
+    // registered taps and any tap that saw an armed pick at input receipt.
+    const interceptCandidates = new Set<DeskInputTap>([
+      ...this.inputTaps,
+      ...armedPickIds.keys(),
+    ]);
+    for (const tap of interceptCandidates) {
       let taken = false;
       try {
-        taken = tap.intercept?.(pluginName, action) === true;
+        taken =
+          tap.intercept?.(
+            pluginName,
+            action,
+            deskId,
+            armedPickIds.get(tap) ?? null,
+          ) === true;
       } catch {
         // A picker that fails lets the input through, as if it were not there.
       }
@@ -2172,11 +2370,21 @@ export class DeskManager {
       ...(options.appScope ? { appScope: options.appScope } : {}),
       ...(options.admit ? { admit: options.admit } : {}),
     });
-    const afterHooks: Array<() => void> = [];
-    for (const tap of this.inputTaps) {
+    // Snapshot taps active at admission time so a recording started while this
+    // action was already in flight never receives its late completion (H4).
+    const admittedTaps = [...this.inputTaps];
+    const onAppliedCallbacks: Array<() => void> = [];
+    for (const tap of admittedTaps) {
       try {
-        const done = tap.beforeApply?.(pluginName, action);
-        if (typeof done === "function") afterHooks.push(done);
+        const cb = tap.beforeApply?.(pluginName, action, deskId);
+        if (typeof cb === "function") {
+          onAppliedCallbacks.push(cb);
+        } else if (typeof tap.applied === "function") {
+          const legacyApplied = tap.applied.bind(tap);
+          onAppliedCallbacks.push(() =>
+            legacyApplied(pluginName, action, deskId),
+          );
+        }
       } catch {
         // A recorder's failure never fails the person's input.
       }
@@ -2188,9 +2396,9 @@ export class DeskManager {
         paths: {},
       });
       if (result.ok) {
-        for (const tap of this.inputTaps) {
+        for (const cb of onAppliedCallbacks) {
           try {
-            tap.applied?.(pluginName, action);
+            cb();
           } catch {
             // A recorder's failure never fails the person's input.
           }
@@ -2202,14 +2410,6 @@ export class DeskManager {
         "DESK_OFFLINE",
         err instanceof Error ? err.message : "the input failed",
       );
-    } finally {
-      for (const done of afterHooks) {
-        try {
-          done();
-        } catch {
-          // Ignore recorder cleanup failure.
-        }
-      }
     }
   }
 

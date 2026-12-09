@@ -1526,6 +1526,31 @@ export class DeskSafety {
   }
 
   /**
+   * Synchronous check for whether a watch begun under `revision` may still
+   * proceed right now (kill switch, consent revision, busy). Does not re-read
+   * async host config; pair with {@link watchEnded} for full checks.
+   */
+  watchEndedSync(
+    requester: DeskRequester,
+    revision: string,
+  ): "kill_switch" | "consent_revoked" | "busy" | null {
+    const manager = this.options.manager;
+    try {
+      if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
+        return "kill_switch";
+      }
+      const verdict = this.permitOf(requester);
+      if (!verdict.ok || verdict.permit.revision !== revision) {
+        return "consent_revoked";
+      }
+      if (this.busyRefusal(requester, undefined)) return "busy";
+      return null;
+    } catch {
+      return "kill_switch";
+    }
+  }
+
+  /**
    * Why a watch begun under `revision` must end now, or null while it may go
    * on: the kill switch, remote control turned off, the approval withdrawn or
    * replaced, or another holder in control of the machine.
@@ -1536,16 +1561,11 @@ export class DeskSafety {
   ): Promise<
     "kill_switch" | "remote_control_off" | "consent_revoked" | "busy" | null
   > {
-    const manager = this.options.manager;
-    if (this.options.store.read().killSwitch || manager.killSwitchEngaged) {
-      return "kill_switch";
+    const syncReason = this.watchEndedSync(requester, revision);
+    if (syncReason) return syncReason;
+    if (!(await this.options.manager.remoteControlOn())) {
+      return "remote_control_off";
     }
-    const verdict = this.permitOf(requester);
-    if (!verdict.ok || verdict.permit.revision !== revision) {
-      return "consent_revoked";
-    }
-    if (this.busyRefusal(requester, undefined)) return "busy";
-    if (!(await manager.remoteControlOn())) return "remote_control_off";
     return null;
   }
 
