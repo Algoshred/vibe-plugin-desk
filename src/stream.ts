@@ -457,8 +457,10 @@ export class DeskStreamSession {
     const { deskId, fencingToken, provider } = this.request;
     // The lease moved on when the desk's fence passed this stream's token.
     let fence: bigint | null;
+    let resolvedProvider: string;
     try {
-      fence = await this.manager.fenceOf(deskId, provider);
+      resolvedProvider = await this.manager.resolveProviderName(provider);
+      fence = await this.manager.fenceOf(deskId, resolvedProvider);
     } catch {
       this.close(DESK_STREAM_CLOSE.UNAVAILABLE);
       return;
@@ -472,10 +474,17 @@ export class DeskStreamSession {
       this.skipped += 1;
       return;
     }
+    // Suppress live-view frames during and right after a secret step without
+    // counting them as capture failures (DR4).
+    if (this.manager.isCaptureSuppressed(resolvedProvider, deskId)) {
+      this.skipped += 1;
+      return;
+    }
+    const captureEpoch = this.manager.captureEpochOf(resolvedProvider, deskId);
     let result;
     try {
       result = await this.manager.capture(deskId, fencingToken, {
-        ...(provider ? { provider } : {}),
+        provider: resolvedProvider,
         timeoutMs: this.options.captureTimeoutMs,
       });
     } catch {
@@ -483,6 +492,14 @@ export class DeskStreamSession {
       return;
     }
     if (this.closed) return;
+    if (
+      result.error?.detail?.["reason"] === "secret_capture_suppressed" ||
+      this.manager.isCaptureSuppressed(resolvedProvider, deskId) ||
+      this.manager.captureEpochOf(resolvedProvider, deskId) !== captureEpoch
+    ) {
+      this.skipped += 1;
+      return;
+    }
     if (result.ok && result.screenshotPng && result.screenshotPng.length > 0) {
       this.failures = 0;
       // Input positions are scaled to the captured screen, whatever the
@@ -491,6 +508,14 @@ export class DeskStreamSession {
       if (size) this.state.screen = size;
       const frame = await this.encode(result.screenshotPng, size !== null);
       if (this.closed) return;
+      // Discard frames if capture suppression toggled while encoding ran.
+      if (
+        this.manager.isCaptureSuppressed(resolvedProvider, deskId) ||
+        this.manager.captureEpochOf(resolvedProvider, deskId) !== captureEpoch
+      ) {
+        this.skipped += 1;
+        return;
+      }
       this.frames += 1;
       this.socket.sendBinary(frame);
       return;

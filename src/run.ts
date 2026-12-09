@@ -70,6 +70,7 @@ import {
   type DeskRunRequest,
   type DeskRunResult,
   type DeskSession,
+  type DeskWindow,
   parseDeskCancelRequest,
   parseDeskResumeRequest,
   parseDeskRunRequest,
@@ -100,8 +101,10 @@ import {
   type DesktopWindowBinding,
   JobSecretResolver,
   type LiveDesktopState,
+  mergeDesktopWindowBindings,
   parseDesktopWindowBinding,
   type RefProvenance,
+  SECRET_REDACTED,
   SecretScrubber,
   verifyDesktopWindowBinding,
 } from "./secret.js";
@@ -144,32 +147,33 @@ const DISABLED_SECRET_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * UI actions that change screen state after a secret step. Read-only and
- * non-interactive steps (`log`, `set`, `waitFor`, `screenshot`, etc.) keep
- * screenshot & live-view suppression active while a secret may still be visible.
+ * UI actions whose completion genuinely navigates or closes the view after a
+ * secret step. Read-only steps (`log`, `set`, `waitFor`, `screenshot`) and
+ * same-screen edits (`type`, `setValue`, `clear`, `select`, `check`, etc.)
+ * keep screenshot & live-view suppression active while a secret may still be
+ * visible. Suppression is released ONLY after one of these actions completes
+ * (`STEP_PASSED`), never on `STEP_STARTED` (while element lookup runs) or on
+ * `STEP_FAILED`.
  */
-const SCREEN_CHANGING_ACTIONS: ReadonlySet<string> = new Set([
-  "click",
-  "doubleClick",
-  "rightClick",
-  "invoke",
-  "pressKey",
+const CAPTURE_SUPPRESSION_RELEASE_ACTIONS: ReadonlySet<string> = new Set([
   "navigate",
   "goBack",
   "reload",
   "closeTab",
-  "focusWindow",
-  "openApp",
   "closeApp",
+  "closeWindow",
+  "close_window",
+  "focusWindow",
+  "focus_window",
+  "openApp",
   "windowState",
-  "clear",
-  "setValue",
-  "type",
-  "select",
-  "check",
-  "uncheck",
-  "toggle",
+  "click",
+  "doubleClick",
+  "invoke",
 ]);
+
+/** Maximum finished-job scrubbers retained while a recorder is active/flushing. */
+const MAX_RETAINED_SCRUBBERS = 8;
 
 const secretDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -225,6 +229,8 @@ interface Job {
   state: "running" | "pausing" | "paused" | "ended";
   /** An action was cut off by a pause; its step runs again. */
   interrupted: boolean;
+  /** A paused step still needs a fresh `step_started` emitted on hand back. */
+  needsFreshStepStart: boolean;
   stepId: string;
   stepPath: string;
   stepAction: string;
@@ -275,6 +281,8 @@ export interface DeskRunnerOptions {
   limits?: Partial<Record<keyof typeof RUN_LIMITS, number>>;
   /** Whether the recorder can record this provider's desk (P2-04b). */
   canRecord?: (provider: string) => boolean;
+  /** Whether a recorder or picker is currently active/flushing events (P2-17c). */
+  isRecorderActive?: () => boolean;
 }
 
 /** How a run request arrived. */
@@ -293,6 +301,8 @@ type JobAnswer =
 
 export class DeskRunner {
   private job: Job | null = null;
+  private readonly retainedScrubbers: SecretScrubber[] = [];
+  private retainedScrubbersOverflowed = false;
   private stopped = false;
   private readonly ended = new Map<string, JobEvents>();
   private readonly limits: Record<keyof typeof RUN_LIMITS, number>;
@@ -371,9 +381,41 @@ export class DeskRunner {
     };
   }
 
-  /** Active job secret scrubber, if a job is running (wired into DeskRecorder). */
+  /**
+   * Active secret scrubber for the running job plus any recently finished jobs
+   * whose scrubber is still retained while a recorder is active/flushing.
+   */
   activeScrubber(): { scrubText(text: string): string } | undefined {
-    return this.job?.scrubber;
+    if (this.retainedScrubbersOverflowed) {
+      return {
+        scrubText: (text: string) =>
+          text.length === 0 ? text : SECRET_REDACTED,
+      };
+    }
+    const scrubbers: SecretScrubber[] = [];
+    if (this.job) scrubbers.push(this.job.scrubber);
+    for (const retained of this.retainedScrubbers) {
+      if (retained !== this.job?.scrubber) scrubbers.push(retained);
+    }
+    if (scrubbers.length === 0) return undefined;
+    if (scrubbers.length === 1) return scrubbers[0];
+    return {
+      scrubText: (text: string) => {
+        let out = text;
+        for (const scrubber of scrubbers) {
+          out = scrubber.scrubText(out);
+        }
+        return out;
+      },
+    };
+  }
+
+  /** Drop any retained post-job secret scrubbers once the recorder is idle. */
+  clearRetainedScrubbers(): void {
+    this.retainedScrubbersOverflowed = false;
+    for (const scrubber of this.retainedScrubbers.splice(0)) {
+      scrubber.clear();
+    }
   }
 
   /** Events of a script started on this machine, for the local route. */
@@ -389,6 +431,7 @@ export class DeskRunner {
   stop(): void {
     this.stopped = true;
     this.end(errorOf("DESK_OFFLINE", "the desk plugin is stopping"));
+    this.clearRetainedScrubbers();
     for (const events of this.ended.values()) events.close();
   }
 
@@ -396,7 +439,8 @@ export class DeskRunner {
    * What a script can use on a provider's desk (contract section 6).
    * `secret_fill` is advertised only when the agent bridge supports
    * `desk.secret.redeem` and the provider can either execute `secret_fill`
-   * natively (browser) or type secrets with window verification (desktop).
+   * natively (browser) or type secrets with window verification and app-scope
+   * enforcement (desktop).
    */
   capabilities(
     provider: string,
@@ -414,6 +458,7 @@ export class DeskRunner {
       kind === "browser"
         ? rawActions.includes("secret_fill")
         : rawActions.includes("type") &&
+          this.options.manager.enforcesAppScope(provider) &&
           (rawActions.includes("list_windows") ||
             this.options.manager.hasActiveApp(provider));
     if (canRedeemSecrets && providerSupportsSecretFill) {
@@ -762,6 +807,7 @@ export class DeskRunner {
       calls: new Set(),
       state: "running",
       interrupted: false,
+      needsFreshStepStart: false,
       stepId: "",
       stepPath: "",
       stepAction: "",
@@ -863,10 +909,12 @@ export class DeskRunner {
         if (!nothingLeft) this.report(job, event);
       },
       // A step a pause cut off runs again from its start after the hand back.
+      // Preserve `job.interrupted` until after `handedBack(job)` so `resume()`
+      // emits a fresh `step_started` event before the restarted attempt runs.
       restartStep: async () => {
         if (!job.interrupted) return false;
-        job.interrupted = false;
         await this.handedBack(job);
+        job.interrupted = false;
         return job.state === "running";
       },
       onCheckpoint: ({ stepIndex, variables }) => {
@@ -939,21 +987,15 @@ export class DeskRunner {
         job.stepPath = stepPath;
         job.stepAction = event.action ?? "";
         job.interrupted = false;
+        job.needsFreshStepStart = false;
         job.interruptedSecretStepId = null;
         job.steps += 1;
         if (event.action === "typeSecret") {
           job.secretStepActive = true;
           this.enterSecretCaptureSuppression(job);
-        } else if (
-          event.action !== undefined &&
-          SCREEN_CHANGING_ACTIONS.has(event.action)
-        ) {
-          job.secretStepActive = false;
-          this.leaveSecretCaptureSuppression(job);
         } else {
-          // Non-interactive steps (`log`, `set`, `waitFor`, `screenshot`, etc.)
-          // keep secret screenshot & live-view suppression active until a
-          // screen-changing UI step runs or the job finishes.
+          // Never release secret capture suppression on STEP_STARTED (while
+          // target lookup runs and the secret may still be visible on screen).
           job.secretStepActive = false;
         }
         job.events.push({
@@ -964,12 +1006,22 @@ export class DeskRunner {
           at: new Date().toISOString(),
         });
         return;
-      case "STEP_PASSED":
-        if (job.secretStepActive || job.suppressScreenshotAfterSecret) {
+      case "STEP_PASSED": {
+        const wasSecretStep = job.secretStepActive;
+        job.needsFreshStepStart = false;
+        if (wasSecretStep || job.suppressScreenshotAfterSecret) {
           job.shots.clear();
           job.secretStepActive = false;
         } else {
           this.sendShot(job, event, "step");
+        }
+        const completedAction = event.action ?? job.stepAction;
+        if (
+          !wasSecretStep &&
+          job.suppressScreenshotAfterSecret &&
+          CAPTURE_SUPPRESSION_RELEASE_ACTIONS.has(completedAction)
+        ) {
+          this.leaveSecretCaptureSuppression(job);
         }
         job.events.push({
           kind: "step_succeeded",
@@ -981,7 +1033,9 @@ export class DeskRunner {
             : {}),
         });
         return;
+      }
       case "STEP_FAILED": {
+        job.needsFreshStepStart = false;
         if (job.secretStepActive || job.suppressScreenshotAfterSecret) {
           job.shots.clear();
           job.secretStepActive = false;
@@ -1083,6 +1137,10 @@ export class DeskRunner {
     });
     const cutOff = (): DeskRemoteResult => {
       job.interrupted = true;
+      job.needsFreshStepStart = true;
+      if (job.stepAction === "typeSecret" || job.secretStepActive) {
+        job.interruptedSecretStepId = job.stepId || stepId;
+      }
       return over();
     };
     await this.inContact(job);
@@ -1140,8 +1198,55 @@ export class DeskRunner {
     if (result.ok) {
       if (action.type === "find" && Array.isArray(result.matches)) {
         job.refs.clear();
+        let sourceWindow: DeskWindow | undefined;
+        if (
+          (job.secretStepActive || job.stepAction === "typeSecret") &&
+          this.options.manager.kindOf(job.provider) !== "browser"
+        ) {
+          const remaining = Math.max(
+            1,
+            Math.min(
+              job.deadlineMs - Date.now(),
+              timeoutMs ?? job.request.stepTimeoutMs ?? this.limits.actionMs,
+            ),
+          );
+          const inspectStop = new AbortController();
+          job.action = inspectStop;
+          const inspectSignal = signal
+            ? AbortSignal.any([inspectStop.signal, signal])
+            : inspectStop.signal;
+          const live = await this.inspectLiveDesktopWindow(
+            job,
+            context,
+            stepId,
+            remaining,
+            inspectSignal,
+          );
+          if (job.action === inspectStop) job.action = null;
+          const stateAfterInspect = this.stateOf(job);
+          if (stateAfterInspect === "ended") return over();
+          if (stateAfterInspect !== "running") return cutOff();
+          if (context.fenced()) {
+            this.pause(job, "takeover");
+            return cutOff();
+          }
+          if (
+            !live.listWindowsFailed &&
+            !live.activeAppFailed &&
+            live.windows
+          ) {
+            const focused = live.windows.filter((w) => w.focused === true);
+            if (focused.length === 1) {
+              sourceWindow = focused[0];
+            }
+          }
+        }
         for (const match of result.matches) {
-          job.refs.set(match.ref, { match, sourceTarget: action.target });
+          job.refs.set(match.ref, {
+            match,
+            sourceTarget: action.target,
+            ...(sourceWindow ? { sourceWindow } : {}),
+          });
         }
       } else if (
         action.type === "snapshot" &&
@@ -1206,6 +1311,7 @@ export class DeskRunner {
     });
     const cutOff = (): DeskRemoteResult => {
       job.interrupted = true;
+      job.needsFreshStepStart = true;
       job.interruptedSecretStepId = stepId;
       return over();
     };
@@ -1259,6 +1365,9 @@ export class DeskRunner {
           combinedSignal,
         );
         if (!flushed.flushed) {
+          const state = this.stateOf(job);
+          if (state === "ended") return over();
+          if (state !== "running") return cutOff();
           return secretFailure(
             flushed.reason,
             "step_started was not flushed before secret redemption",
@@ -1321,9 +1430,16 @@ export class DeskRunner {
         return this.scrubResult(job, browserResult);
       }
 
-      // Desktop target (`windows`, `macos`, `x11`): parse step-level desktop
+      // Desktop target (`windows`, `macos`, `x11`): fail closed if the provider
+      // does not enforce narrowed `appScope`, and parse step-level desktop
       // `expectedOrigin` before redeeming so malformed bindings fail closed
       // without burning a one-time reference.
+      if (!this.options.manager.enforcesAppScope(job.provider)) {
+        return secretFailure(
+          "unverifiable_window",
+          "this desktop provider does not enforce app scope; refusing secret_fill",
+        );
+      }
       let stepBinding: DesktopWindowBinding | undefined;
       if (action.expectedOrigin.trim().length > 0) {
         const parsed = parseDesktopWindowBinding(action.expectedOrigin);
@@ -1392,6 +1508,10 @@ export class DeskRunner {
         }
 
         const os = desktopOsOf(kind);
+        const mergedBinding = mergeDesktopWindowBindings(bindings, os);
+        if (!mergedBinding.ok) {
+          return secretFailure(mergedBinding.reason, mergedBinding.message);
+        }
         const refProvenance =
           action.target.by === "ref"
             ? (job.refs.get(action.target.ref) ?? null)
@@ -1451,7 +1571,7 @@ export class DeskRunner {
               return null;
             },
             narrowApps: [...narrowAppCandidates],
-            expectedWindow: bindings[0],
+            expectedWindow: mergedBinding.value,
             scrubText: (text) => job.scrubber.scrubText(text),
           },
         );
@@ -1790,7 +1910,8 @@ export class DeskRunner {
     // Emit a fresh `step_started` for the restarted step so any post-handback
     // `desk.secret.redeem` awaits THIS attempt's flushed `step_started`, never
     // the pre-takeover one (contract section 7.4 & 10.1).
-    if (job.interrupted && job.stepId) {
+    if ((job.interrupted || job.needsFreshStepStart) && job.stepId) {
+      job.needsFreshStepStart = false;
       job.events.push({
         kind: "step_started",
         stepId: job.stepId,
@@ -1948,7 +2069,17 @@ export class DeskRunner {
         `desk script job ${job.request.jobId} ended: ${outcome.status}${error ? ` (${error.code})` : ""}`,
       ),
     );
-    job.scrubber.clear();
+    if (this.options.isRecorderActive?.() === false) {
+      job.scrubber.clear();
+      this.clearRetainedScrubbers();
+    } else if (this.retainedScrubbers.length >= MAX_RETAINED_SCRUBBERS) {
+      // Never silently drop coverage for an earlier job while a recorder is
+      // active/flushing: fail closed until the recorder goes idle.
+      this.retainedScrubbersOverflowed = true;
+      job.scrubber.clear();
+    } else {
+      this.retainedScrubbers.push(job.scrubber);
+    }
     this.options.manager.audit("desk.run.finished", {
       jobId: job.request.jobId,
       provider: job.provider,

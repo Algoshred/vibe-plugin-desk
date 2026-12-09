@@ -1771,14 +1771,31 @@ export class DeskSafety {
       signal,
       (name, options) => {
         let appScope = options.appScope;
-        if (
-          extra?.narrowApps &&
-          extra.narrowApps.length > 0 &&
-          this.options.manager.enforcesAppScope(name)
-        ) {
+        if (extra?.narrowApps && extra.narrowApps.length > 0) {
+          if (!this.options.manager.enforcesAppScope(name)) {
+            const kind = this.options.manager.kindOf(name) ?? name;
+            return Promise.resolve({
+              ok: false,
+              provenance: "UNTRUSTED",
+              error: {
+                code: "DESK_OFFLINE",
+                message: `the ${kind} desk cannot enforce narrowed app scope; refusing action`,
+              },
+            });
+          }
           const narrow = normalizeApps(extra.narrowApps);
           if (appScope) {
             const intersected = intersectApps(appScope.apps, narrow);
+            if (intersected.length === 0) {
+              return Promise.resolve({
+                ok: false,
+                provenance: "UNTRUSTED",
+                error: {
+                  code: "LOCAL_CONSENT_OFF",
+                  message: "no approved app matches the narrowed app scope",
+                },
+              });
+            }
             appScope = { apps: intersected };
           } else {
             appScope = { apps: narrow };

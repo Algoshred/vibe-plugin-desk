@@ -111,12 +111,27 @@ export class RecordingMask {
     if (name === undefined) return undefined;
     const trimmed = name.trim();
     if (trimmed.length === 0) return trimmed;
+    const scrubbed = this.externalScrubber
+      ? this.externalScrubber.scrubText(trimmed)
+      : trimmed;
     try {
       const { recording } = captureRecording([
-        { type: "click", element: { role: role || "element", name: trimmed } },
+        {
+          type: "click",
+          element: { role: role || "element", name: scrubbed },
+        },
       ]);
       const step = recording.steps[0];
-      if (step?.action === "click") return this.forget(step.target.name);
+      if (step?.action === "click") {
+        const forgotten = this.forget(step.target.name);
+        if (!this.externalScrubber) return forgotten;
+        return forgotten
+          .split(REDACTED)
+          .map((part) =>
+            part.length > 0 ? this.externalScrubber!.scrubText(part) : part,
+          )
+          .join(REDACTED);
+      }
     } catch {
       // The engine refused the label outright: send none of it.
     }

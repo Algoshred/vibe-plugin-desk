@@ -23,14 +23,22 @@ import type {
 import { createMemoryDeskBackend } from "@vibecontrols/plugin-sdk/desk/testing";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
+import {
+  BRIDGE_STREAM_LIMITS,
+  type BridgeFrame,
+  DeskBridgeStreams,
+} from "../bridge-stream.js";
 import { ConsentStore } from "../consent.js";
 import {
   DESK_CONFIG,
   type DeskAppInfo,
+  type DeskAppScopedContext,
   DeskManager,
+  type DeskRecordInput,
   type DeskSafetyHooks,
 } from "../manager.js";
 import { RecordingMask } from "../record-mask.js";
+import { DeskRecorder, type RecordEnvelope } from "../recorder.js";
 import { DeskRemote } from "../remote.js";
 import { DeskRunner } from "../run.js";
 import type {
@@ -47,6 +55,7 @@ import {
   formatDesktopWindowBindingUri,
   JobSecretResolver,
   MAX_SECRET_BYTES,
+  mergeDesktopWindowBindings,
   parseDesktopWindowBinding,
   SECRET_REDACTED,
   SecretScrubber,
@@ -54,6 +63,7 @@ import {
   withSecretBytes,
   zeroBuffer,
 } from "../secret.js";
+import { DeskStreamSession, type StreamSocket } from "../stream.js";
 import { fakeHost, solidPng, tempDir } from "./helpers.js";
 
 const cleanups: Array<() => void> = [];
@@ -1489,5 +1499,1782 @@ describe("DeskRunner end-to-end desktop secret_fill, window binding, and scrubbi
     expect(fin).toMatchObject({ kind: "finished", status: "succeeded" });
     expect(resolvedValues).toEqual(["BrowserSecret!77"]);
     expect(JSON.stringify(events)).not.toContain("BrowserSecret!77");
+  }, 15_000);
+});
+
+describe("hardening regressions (M4, H1, H2, M6, M3/M7, L8)", () => {
+  it("M4: resumed secret_fill emits a fresh step_started with a new seq and cannot redeem against the pre-takeover step_started", async () => {
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend();
+    const typed: string[] = [];
+    const currentWin = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const backend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action, ctx) => {
+        if (action.type === "list_windows") {
+          return { ok: true, windows: [currentWin] };
+        }
+        if (action.type === "type") {
+          typed.push(action.text);
+          return { ok: true };
+        }
+        return memory.act(action, ctx);
+      },
+    };
+    h.providers.set("desk-test", backend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", null, false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+
+    const events: DeskJobEventEnvelope[] = [];
+    const redeemTimeline: Array<{ ref: string; sentStepStarts: number }> = [];
+    let bridgeOpen = true;
+    const bridge: JobBridge = {
+      publishJobEvent: (env) => {
+        if (!bridgeOpen) return "closed";
+        events.push(env);
+        return "sent";
+      },
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async (req) => {
+        const startsSent = events.filter(
+          (e) =>
+            e.event.kind === "step_started" && e.event.stepId === "fill-pw",
+        ).length;
+        redeemTimeline.push({ ref: req.ref, sentStepStarts: startsSent });
+        return {
+          ok: true,
+          value: new TextEncoder().encode(
+            req.ref === "sr_post_handback" ? "FreshPost!2" : "InitialPre!1",
+          ),
+          expectedWindow: {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Untitled - Notepad",
+          },
+        };
+      },
+    };
+    const runner = new DeskRunner({
+      manager,
+      safety,
+      bridge: () => bridge,
+      limits: { quiesceMs: 100 },
+    });
+    const remote = new DeskRemote(manager, safety, undefined, runner);
+    cleanups.push(() => {
+      runner.stop();
+      safety.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // Interrupt first attempt right before typing so the step pauses after 1st redeem.
+    const origRunInJob = safety.runInJob.bind(safety);
+    let raised = false;
+    safety.runInJob = async (
+      requester,
+      provider,
+      jobCtx,
+      action,
+      step,
+      signal,
+      track,
+      extra,
+    ) => {
+      if (action.type === "type" && !raised) {
+        raised = true;
+        await manager.raiseFence("default", "50", "desk-test");
+      }
+      return origRunInJob(
+        requester,
+        provider,
+        jobCtx,
+        action,
+        step,
+        signal,
+        track,
+        extra,
+      );
+    };
+
+    await remote.run({
+      deskContractVersion: 3,
+      jobId: "job-m4-seq",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-m4-seq",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "creds-wf",
+        subjectVersion: "1",
+        displayName: "Creds",
+        apps: [],
+      },
+      script: desktopScript([
+        {
+          id: "fill-pw",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "connection:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "fill-pw", ref: "sr_pre_handback" }],
+    });
+
+    const pauseDeadline = Date.now() + 8_000;
+    while (!runner.current()?.paused && Date.now() < pauseDeadline) {
+      await Bun.sleep(10);
+    }
+    expect(runner.current()?.paused).toBe(true);
+    expect(redeemTimeline).toEqual([
+      { ref: "sr_pre_handback", sentStepStarts: 1 },
+    ]);
+
+    // Hold bridge closed across resume() so the fresh post-handback step_started
+    // cannot flush yet; verify redeemSecret does NOT fire against the old step_started!
+    bridgeOpen = false;
+    const resumed = await remote.resume({
+      jobId: "job-m4-seq",
+      fencingToken: "60",
+      secretRefs: [{ stepId: "fill-pw", ref: "sr_post_handback" }],
+    });
+    expect(resumed).toMatchObject({ ok: true, jobId: "job-m4-seq" });
+    await Bun.sleep(120);
+    // Still blocked waiting for the NEW step_started to flush!
+    expect(redeemTimeline).toHaveLength(1);
+
+    // Reopen bridge so resumed + fresh step_started flush -> now redeem runs.
+    bridgeOpen = true;
+    const finDeadline = Date.now() + 10_000;
+    while (
+      !events.some((e) => e.event.kind === "finished") &&
+      Date.now() < finDeadline
+    ) {
+      await Bun.sleep(15);
+    }
+    const fin = events.find((e) => e.event.kind === "finished")?.event;
+    expect(fin).toMatchObject({ kind: "finished", status: "succeeded" });
+    const stepStarts = events.filter(
+      (e) => e.event.kind === "step_started" && e.event.stepId === "fill-pw",
+    );
+    const resumedEnv = events.find((e) => e.event.kind === "resumed");
+    expect(stepStarts).toHaveLength(2);
+    expect(resumedEnv).toBeDefined();
+    expect(stepStarts[1]!.seq).toBeGreaterThan(stepStarts[0]!.seq);
+    expect(stepStarts[1]!.seq).toBeGreaterThan(resumedEnv!.seq);
+    expect(redeemTimeline).toEqual([
+      { ref: "sr_pre_handback", sentStepStarts: 1 },
+      { ref: "sr_post_handback", sentStepStarts: 2 },
+    ]);
+    expect(typed).toEqual(["FreshPost!2"]);
+  }, 15_000);
+
+  it("M4: pause interrupting find during typeSecret records interruptedSecretStepId so resume accepts replacement secretRefs", async () => {
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend();
+    const typed: string[] = [];
+    const currentWin = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const findBlocked = Promise.withResolvers<void>();
+    let firstFind = true;
+    const backend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action, ctx) => {
+        if (action.type === "find" && firstFind) {
+          firstFind = false;
+          findBlocked.resolve();
+          // Hang until aborted by pause/takeover.
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else
+              ctx.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
+          });
+          return {
+            ok: false,
+            error: { code: "TIMEOUT", message: "aborted during find" },
+          };
+        }
+        if (action.type === "list_windows") {
+          return { ok: true, windows: [currentWin] };
+        }
+        if (action.type === "type") {
+          typed.push(action.text);
+          return { ok: true };
+        }
+        return memory.act(action, ctx);
+      },
+    };
+    h.providers.set("desk-test", backend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", null, false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+
+    const events: DeskJobEventEnvelope[] = [];
+    const bridge: JobBridge = {
+      publishJobEvent: (env) => {
+        events.push(env);
+        return "sent";
+      },
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async (req) => ({
+        ok: true,
+        value: new TextEncoder().encode(
+          req.ref === "sr_after_find_pause" ? "ReplacedSecret!3" : "Original!1",
+        ),
+        expectedWindow: {
+          app: "notepad.exe",
+          processName: "notepad.exe",
+          windowTitle: "Untitled - Notepad",
+        },
+      }),
+    };
+    const runner = new DeskRunner({
+      manager,
+      safety,
+      bridge: () => bridge,
+      limits: { quiesceMs: 100 },
+    });
+    const remote = new DeskRemote(manager, safety, undefined, runner);
+    cleanups.push(() => {
+      runner.stop();
+      safety.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    await remote.run({
+      deskContractVersion: 3,
+      jobId: "job-find-pause",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-find-pause",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "creds-wf",
+        subjectVersion: "1",
+        displayName: "Creds",
+        apps: [],
+      },
+      script: desktopScript([
+        {
+          id: "fill-pw",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "connection:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "fill-pw", ref: "sr_before_find_pause" }],
+    });
+
+    await findBlocked.promise;
+    await manager.raiseFence("default", "50", "desk-test");
+    const pauseDeadline = Date.now() + 8_000;
+    while (!runner.current()?.paused && Date.now() < pauseDeadline) {
+      await Bun.sleep(10);
+    }
+    expect(runner.current()?.paused).toBe(true);
+
+    // Wrong stepId replacement is still refused.
+    const badResume = await remote.resume({
+      jobId: "job-find-pause",
+      fencingToken: "60",
+      secretRefs: [{ stepId: "other-step", ref: "sr_wrong_step" }],
+    });
+    expect(badResume).toMatchObject({
+      ok: false,
+      error: { code: "DESK_UNAVAILABLE" },
+    });
+
+    // Valid replacement for the find-interrupted typeSecret step is accepted!
+    const okResume = await remote.resume({
+      jobId: "job-find-pause",
+      fencingToken: "60",
+      secretRefs: [{ stepId: "fill-pw", ref: "sr_after_find_pause" }],
+    });
+    expect(okResume).toMatchObject({ ok: true, jobId: "job-find-pause" });
+
+    const finDeadline = Date.now() + 10_000;
+    while (
+      !events.some((e) => e.event.kind === "finished") &&
+      Date.now() < finDeadline
+    ) {
+      await Bun.sleep(15);
+    }
+    const fin = events.find((e) => e.event.kind === "finished")?.event;
+    expect(fin).toMatchObject({ kind: "finished", status: "succeeded" });
+    expect(typed).toEqual(["ReplacedSecret!3"]);
+  }, 15_000);
+
+  it("H1: refuses secret_fill capability without enforcesAppScope, merges bindings[1], and fails closed on ref provenance & bounds", async () => {
+    // 1. Desktop provider without enforcesAppScope MUST NOT advertise secret_fill.
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend();
+    const noScopeBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: false,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: (action, ctx) => memory.act(action, ctx),
+    };
+    h.providers.set("desk-noscope", noScopeBackend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", null, false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+    const bridge: JobBridge = {
+      publishJobEvent: () => "sent",
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async () => ({ ok: true, value: "s" }),
+    };
+    const runner = new DeskRunner({ manager, safety, bridge: () => bridge });
+    cleanups.push(() => {
+      runner.stop();
+      safety.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+    expect(runner.capabilities("desk-noscope").actions).not.toContain(
+      "secret_fill",
+    );
+
+    // 2. mergeDesktopWindowBindings preserves bindings[1].windowTitle and rejects conflicts.
+    expect(mergeDesktopWindowBindings([], "windows")).toMatchObject({
+      ok: false,
+      reason: "invalid_window_binding",
+    });
+    expect(
+      mergeDesktopWindowBindings(
+        [
+          { app: "notepad.exe", processName: "notepad.exe" },
+          {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Vault Login",
+          },
+        ],
+        "windows",
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        app: "notepad.exe",
+        processName: "notepad.exe",
+        windowTitle: "Vault Login",
+      },
+    });
+    expect(
+      mergeDesktopWindowBindings(
+        [
+          {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Title A",
+          },
+          {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Title B",
+          },
+        ],
+        "windows",
+      ),
+    ).toMatchObject({ ok: false, reason: "window_title_mismatch" });
+    expect(
+      mergeDesktopWindowBindings(
+        [
+          { app: "notepad.exe", processName: "notepad.exe" },
+          { app: "notepad.exe", processName: "evil.exe" },
+        ],
+        "windows",
+      ),
+    ).toMatchObject({ ok: false, reason: "process_mismatch" });
+
+    // 3. End-to-end DeskRunner forwards merged expectedWindow (including bindings[1].windowTitle) to provider.
+    const dataDir2 = tempDir();
+    const h2 = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const seenExpectedWindows: Array<DesktopWindowBinding | undefined> = [];
+    const wMerge = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const mergeBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action, ctx) => {
+        if (action.type === "list_windows") {
+          return { ok: true, windows: [wMerge] };
+        }
+        if (action.type === "type") {
+          seenExpectedWindows.push(
+            (ctx as DeskAppScopedContext).expectedWindow,
+          );
+          return { ok: true };
+        }
+        return memory.act(action, ctx);
+      },
+    };
+    h2.providers.set("desk-merge", mergeBackend);
+    const manager2 = new DeskManager({ dataDir: dataDir2 });
+    await manager2.init(h2.host);
+    const store2 = new ConsentStore(dataDir2);
+    store2.enrolRobot("pool", null, false);
+    const safety2 = new DeskSafety({
+      store: store2,
+      manager: manager2,
+      pollMs: 20,
+    });
+    safety2.start(h2.host);
+    const events2: DeskJobEventEnvelope[] = [];
+    const bridge2: JobBridge = {
+      publishJobEvent: (env) => {
+        events2.push(env);
+        return "sent";
+      },
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async () => ({
+        ok: true,
+        value: new TextEncoder().encode("MergedPass!1"),
+        expectedWindow: {
+          app: "notepad.exe",
+          processName: "notepad.exe",
+          windowTitle: "Untitled - Notepad",
+        },
+      }),
+    };
+    const runner2 = new DeskRunner({
+      manager: manager2,
+      safety: safety2,
+      bridge: () => bridge2,
+    });
+    const remote2 = new DeskRemote(manager2, safety2, undefined, runner2);
+    cleanups.push(() => {
+      runner2.stop();
+      safety2.stop();
+      rmSync(dataDir2, { recursive: true, force: true });
+    });
+
+    const mergeAck = await remote2.run({
+      deskContractVersion: 3,
+      jobId: "job-merge-win",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-merge-win",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "creds-wf",
+        subjectVersion: "1",
+        displayName: "Creds",
+        apps: [],
+      },
+      script: desktopScript([
+        {
+          id: "fill-merge",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "connection:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "fill-merge", ref: "sr_merge_12345" }],
+    });
+    expect(mergeAck.accepted).toBe(true);
+    const mergeDeadline = Date.now() + 8_000;
+    while (
+      !events2.some((e) => e.event.kind === "finished") &&
+      Date.now() < mergeDeadline
+    ) {
+      await Bun.sleep(10);
+    }
+    expect(
+      events2.find((e) => e.event.kind === "finished")?.event,
+    ).toMatchObject({ status: "succeeded" });
+    expect(seenExpectedWindows).toEqual([
+      {
+        app: "notepad.exe",
+        processName: "notepad.exe",
+        windowTitle: "Untitled - Notepad",
+      },
+    ]);
+
+    // 4. checkRefProvenance & checkTargetConsistency fail-closed cases.
+    const binding: DesktopWindowBinding = {
+      app: "notepad.exe",
+      processName: "notepad.exe",
+      windowTitle: "Sign In",
+    };
+    const liveOk = {
+      windows: [
+        win({
+          app: "notepad.exe",
+          title: "Sign In",
+          processName: "notepad.exe",
+          bounds: { x: 0, y: 0, w: 800, h: 600 },
+          focused: true,
+        }),
+      ],
+      activeApp: { name: "Notepad", bundleId: "notepad.exe" },
+    };
+    const matchInBounds = {
+      ref: "e1",
+      role: "Edit",
+      enabled: true,
+      visible: true,
+      bounds: { x: 10, y: 20, w: 100, h: 30 },
+    };
+
+    // Missing refProvenance for by: "ref" -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+      }),
+    ).toMatchObject({ ok: false, reason: "unverifiable_target" });
+
+    // Missing sourceWindow -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: { match: matchInBounds },
+      }),
+    ).toMatchObject({ ok: false, reason: "unverifiable_target" });
+
+    // Missing sourceWindow.processName -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: win({
+            app: "notepad.exe",
+            title: "Sign In",
+            processName: undefined,
+          }),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "unverifiable_process" });
+
+    // Mismatched sourceWindow.processName -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: win({
+            app: "notepad.exe",
+            title: "Sign In",
+            processName: "evil.exe",
+          }),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // Empty sourceWindow.title when windowTitle specified -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: win({
+            app: "notepad.exe",
+            title: "",
+            processName: "notepad.exe",
+          }),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "unverifiable_window_title" });
+
+    // Mismatched sourceWindow.title -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: win({
+            app: "notepad.exe",
+            title: "Other Title",
+            processName: "notepad.exe",
+          }),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // Mismatched sourceWindow.app -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: win({
+            app: "evil.exe",
+            title: "Sign In",
+            processName: "notepad.exe",
+          }),
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // titleMatch === "wildcard" -> fails closed on direct target and ref selector.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: {
+          by: "selector",
+          app: "notepad.exe",
+          window: { title: "*", titleMatch: "wildcard" },
+          path: [{ role: "Edit" }],
+          platform: "uia",
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: {
+            ...matchInBounds,
+            selector: {
+              by: "selector",
+              app: "notepad.exe",
+              window: { title: "Sign*", titleMatch: "wildcard" },
+              path: [{ role: "Edit" }],
+              platform: "uia",
+            },
+          },
+          sourceWindow: liveOk.windows[0],
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // Point target, window title mismatch, selector app/title mismatch -> fail closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "point", x: 10, y: 10 },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "window", app: "notepad.exe", title: "Other" },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: {
+          by: "selector",
+          app: "evil.exe",
+          path: [{ role: "Edit" }],
+          platform: "uia",
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: {
+          by: "selector",
+          app: "notepad.exe",
+          window: { title: "Wrong Title" },
+          path: [{ role: "Edit" }],
+          platform: "uia",
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // Missing focusedBounds on activeApp-only fallback -> fails closed (never skips bounds!).
+    expect(
+      verifyDesktopWindowBinding(
+        { app: "notepad.exe", processName: "notepad.exe" },
+        { activeApp: { name: "Notepad", bundleId: "notepad.exe" } },
+        {
+          os: "windows",
+          target: { by: "ref", ref: "e1" },
+          refProvenance: {
+            match: matchInBounds,
+            sourceWindow: liveOk.windows[0],
+          },
+        },
+      ),
+    ).toMatchObject({ ok: false, reason: "unverifiable_target" });
+
+    // Element bounds outside focusedBounds -> fails closed.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: {
+            ...matchInBounds,
+            bounds: { x: 900, y: 10, w: 50, h: 20 },
+          },
+          sourceWindow: liveOk.windows[0],
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "target_mismatch" });
+
+    // Valid refProvenance with matching sourceWindow and contained bounds -> ok.
+    expect(
+      verifyDesktopWindowBinding(binding, liveOk, {
+        os: "windows",
+        target: { by: "ref", ref: "e1" },
+        refProvenance: {
+          match: matchInBounds,
+          sourceWindow: liveOk.windows[0],
+        },
+      }),
+    ).toMatchObject({ ok: true });
+  }, 15_000);
+
+  it("H2: suppresses capture provider-wide on desktop, keeps WS stream alive without 4503, rechecks post-encode/post-gap, and only releases on completing navigation/click", async () => {
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const png1 = solidPng(8, 8);
+    const png2 = solidPng(16, 16);
+    let shotN = 0;
+    const desktopBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "x11",
+      actions: ["screenshot", "click", "type", "key", "list_windows", "find"],
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action) => {
+        if (action.type === "screenshot") {
+          shotN += 1;
+          return { ok: true, screenshotPng: shotN % 2 === 1 ? png1 : png2 };
+        }
+        return { ok: true };
+      },
+    };
+    const browserBackend: DeskBackend = {
+      kind: "browser",
+      actions: ["screenshot", "secret_fill"],
+      act: async (action) =>
+        action.type === "screenshot"
+          ? { ok: true, screenshotPng: png1 }
+          : { ok: true },
+    };
+    h.providers.set("desk-x11", desktopBackend);
+    h.providers.set("desk-browser", browserBackend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    cleanups.push(() => {
+      manager.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    // 1. Desktop provider-wide suppression covers ALL deskIds/sessionKeys.
+    manager.suppressCapture("desk-x11", "desk-a");
+    expect(manager.isCaptureSuppressed("desk-x11", "desk-a")).toBe(true);
+    expect(manager.isCaptureSuppressed("desk-x11", "desk-b")).toBe(true);
+    const supCap = await manager.capture("desk-b", null, {
+      provider: "desk-x11",
+      timeoutMs: 1_000,
+    });
+    expect(supCap.ok).toBe(false);
+    expect(supCap.error?.detail?.["reason"]).toBe("secret_capture_suppressed");
+    // Recorder/picker screenshot inspect path is also suppressed provider-wide.
+    const supInspect = await manager.inspect(
+      "desk-x11",
+      "desk-b",
+      { type: "screenshot" },
+      { timeoutMs: 1_000 },
+    );
+    expect(supInspect.ok).toBe(false);
+    expect(supInspect.error?.detail?.["reason"]).toBe(
+      "secret_capture_suppressed",
+    );
+    manager.releaseCaptureSuppression("desk-x11", "desk-a");
+    expect(manager.isCaptureSuppressed("desk-x11", "desk-b")).toBe(false);
+
+    // Browser provider stays isolated per deskId.
+    manager.suppressCapture("desk-browser", "tab-1");
+    expect(manager.isCaptureSuppressed("desk-browser", "tab-1")).toBe(true);
+    expect(manager.isCaptureSuppressed("desk-browser", "tab-2")).toBe(false);
+    manager.releaseCaptureSuppression("desk-browser", "tab-1");
+
+    // 2. WS DeskStreamSession: suppression for > maxCaptureFailures ticks MUST NOT close with 4503,
+    // and post-encode suppression drops the frame before sendBinary.
+    const wsSent: Uint8Array[] = [];
+    const wsCloses: Array<{ code: number; reason: string }> = [];
+    const socket: StreamSocket = {
+      sendBinary: (data) => void wsSent.push(data),
+      bufferedAmount: () => 0,
+      close: (code, reason) => void wsCloses.push({ code, reason }),
+    };
+    let encodeCount = 0;
+    const encodeHold = Promise.withResolvers<void>();
+    const encodeStarted = Promise.withResolvers<void>();
+    const wsSession = new DeskStreamSession(
+      manager,
+      socket,
+      {
+        deskId: "desk-ws",
+        fencingToken: "1",
+        mode: "view",
+        holder: "RUN",
+        provider: "desk-x11",
+      },
+      { frameIntervalMs: 100, maxCaptureFailures: 2, frameFormat: "jpeg" },
+      undefined,
+      async (png) => {
+        encodeCount += 1;
+        if (encodeCount === 1) {
+          encodeStarted.resolve();
+          await encodeHold.promise;
+        }
+        return png;
+      },
+    );
+    wsSession.start();
+    await encodeStarted.promise;
+    // Engage suppression while encode() is in flight -> frame 1 must be dropped!
+    manager.suppressCapture("desk-x11", "other-desk");
+    encodeHold.resolve();
+    // Let > maxCaptureFailures ticks run while suppressed (500ms > 2 * 100ms).
+    await Bun.sleep(450);
+    expect(wsSent).toHaveLength(0);
+    expect(wsCloses).toEqual([]);
+    expect(wsSession.isClosed).toBe(false);
+
+    // Release suppression -> stream recovers and sends frames!
+    manager.releaseCaptureSuppression("desk-x11", "other-desk");
+    const wsDeadline = Date.now() + 2_000;
+    while (wsSent.length === 0 && Date.now() < wsDeadline) {
+      await Bun.sleep(20);
+    }
+    expect(wsSent.length).toBeGreaterThanOrEqual(1);
+    expect(wsCloses).toEqual([]);
+    wsSession.close(4410);
+
+    // 3. DeskBridgeStreams: post-publishGapMs recheck drops frame when suppression engages during gap.
+    const published: BridgeFrame[] = [];
+    const consent = { holderKind: "steward" as const };
+    const streams = new DeskBridgeStreams(manager, {
+      sink: () => ({
+        isConnected: () => true,
+        connectionEpoch: () => 1,
+        publishFrame: (frame) => {
+          published.push(frame);
+          return "sent";
+        },
+      }),
+      encoder: async (png) => png,
+      limits: {
+        ...BRIDGE_STREAM_LIMITS,
+        publishGapMs: 180,
+        keyframeMs: 50,
+      },
+      liveView: () => ({ key: "session-1", apps: null, consent }),
+      consentHolds: () => true,
+      watchPersonInput: () => () => undefined,
+    });
+    cleanups.push(() => streams.stopAll("stopped"));
+    await streams.start({
+      streamId: "st-gap",
+      sessionKey: "session-other",
+      provider: "desk-x11",
+      viewer: { holderKind: "person", holderRef: "u1" },
+      maxFps: 5,
+    });
+    // Wait for frame 1 to publish, then let frame 2 enter publishGapMs and suppress mid-gap.
+    const f1Deadline = Date.now() + 2_000;
+    while (published.length < 1 && Date.now() < f1Deadline) {
+      await Bun.sleep(10);
+    }
+    expect(published.length).toBe(1);
+    // Suppress right after frame 1 publishes (so frame 2 is caught in publishGapMs or capture).
+    manager.suppressCapture("desk-x11", "secret-job-desk");
+    await Bun.sleep(350);
+    expect(published.length).toBe(1);
+    manager.releaseCaptureSuppression("desk-x11", "secret-job-desk");
+    streams.stop({ streamId: "st-gap" });
+
+    // 4. DeskRunner suppression lifecycle: stays active through `type` into another field and
+    // through `click`'s STEP_STARTED/find, releasing only AFTER `click` completes (STEP_PASSED).
+    const dataDirRun = tempDir();
+    const hRun = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memRun = createMemoryDeskBackend();
+    const suppressedDuring: Array<{ phase: string; suppressed: boolean }> = [];
+    const wRun = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const mgrRun = new DeskManager({ dataDir: dataDirRun });
+    const runBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "x11",
+      actions: memRun.actions,
+      capabilities: () => memRun.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async (action, ctx) => {
+        if (action.type === "list_windows")
+          return { ok: true, windows: [wRun] };
+        if (action.type === "type") {
+          suppressedDuring.push({
+            phase: `type:${action.text === "SecLifecycle!1" ? "secret" : "plain"}`,
+            suppressed: mgrRun.isCaptureSuppressed("desk-life", "default"),
+          });
+          return { ok: true };
+        }
+        if (action.type === "find") {
+          suppressedDuring.push({
+            phase: "find",
+            suppressed: mgrRun.isCaptureSuppressed("desk-life", "default"),
+          });
+          return memRun.act(action, ctx);
+        }
+        if (action.type === "click") {
+          suppressedDuring.push({
+            phase: "click",
+            suppressed: mgrRun.isCaptureSuppressed("desk-life", "default"),
+          });
+          return { ok: true };
+        }
+        if (action.type === "screenshot") {
+          suppressedDuring.push({
+            phase: "screenshot",
+            suppressed: mgrRun.isCaptureSuppressed("desk-life", "default"),
+          });
+          return { ok: true, screenshotPng: solidPng(8, 8) };
+        }
+        return memRun.act(action, ctx);
+      },
+    };
+    hRun.providers.set("desk-life", runBackend);
+    await mgrRun.init(hRun.host);
+    const storeRun = new ConsentStore(dataDirRun);
+    storeRun.enrolRobot("pool", null, false);
+    const safetyRun = new DeskSafety({
+      store: storeRun,
+      manager: mgrRun,
+      pollMs: 20,
+    });
+    safetyRun.start(hRun.host);
+    const runEvents: DeskJobEventEnvelope[] = [];
+    const runBridge: JobBridge = {
+      publishJobEvent: (env) => {
+        runEvents.push(env);
+        return "sent";
+      },
+      connectionEpoch: () => 1,
+      contactAgeMs: () => 0,
+      redeemSecret: async () => ({
+        ok: true,
+        value: new TextEncoder().encode("SecLifecycle!1"),
+        expectedWindow: {
+          app: "notepad.exe",
+          processName: "notepad.exe",
+          windowTitle: "Untitled - Notepad",
+        },
+      }),
+    };
+    const runnerLife = new DeskRunner({
+      manager: mgrRun,
+      safety: safetyRun,
+      bridge: () => runBridge,
+    });
+    const remoteLife = new DeskRemote(mgrRun, safetyRun, undefined, runnerLife);
+    cleanups.push(() => {
+      runnerLife.stop();
+      safetyRun.stop();
+      rmSync(dataDirRun, { recursive: true, force: true });
+    });
+
+    await remoteLife.run({
+      deskContractVersion: 3,
+      jobId: "job-life",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-life",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "creds-wf",
+        subjectVersion: "1",
+        displayName: "Creds",
+        apps: [],
+      },
+      script: desktopScript([
+        {
+          id: "s-secret",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "connection:password",
+        },
+        {
+          id: "s-plain-type",
+          action: "type",
+          target: uiaTarget(),
+          text: "username",
+          inputMethod: "hardware",
+        },
+        {
+          id: "s-submit-click",
+          action: "click",
+          inputMethod: "hardware",
+          target: {
+            methods: [
+              {
+                kind: "uia",
+                app: "notepad.exe",
+                path: [
+                  { role: "Window", name: "Untitled - Notepad" },
+                  { role: "Button", name: "Save" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          id: "s-after-click-shot",
+          action: "screenshot",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "s-secret", ref: "sr_life_12345" }],
+    });
+    const lifeDeadline = Date.now() + 10_000;
+    while (
+      !runEvents.some((e) => e.event.kind === "finished") &&
+      Date.now() < lifeDeadline
+    ) {
+      await Bun.sleep(15);
+    }
+    expect(
+      runEvents.find((e) => e.event.kind === "finished")?.event,
+    ).toMatchObject({ status: "succeeded" });
+    // Secret type, follow-up plain type, and click's lookup + execution MUST ALL be suppressed!
+    expect(
+      suppressedDuring.find((x) => x.phase === "type:secret")?.suppressed,
+    ).toBe(true);
+    expect(
+      suppressedDuring.find((x) => x.phase === "type:plain")?.suppressed,
+    ).toBe(true);
+    expect(suppressedDuring.find((x) => x.phase === "click")?.suppressed).toBe(
+      true,
+    );
+    // Every `find` (for secret, plain type, and click) ran while suppressed!
+    const findEntries = suppressedDuring.filter((x) => x.phase === "find");
+    expect(findEntries.length).toBeGreaterThanOrEqual(3);
+    expect(findEntries.every((x) => x.suppressed)).toBe(true);
+    // Only AFTER click completed is screenshot allowed!
+    expect(
+      suppressedDuring.find((x) => x.phase === "screenshot")?.suppressed,
+    ).toBe(false);
+  }, 15_000);
+
+  it("M6: RecordingMask.label() scrubs match.name and selector.path[*].name and retains post-job scrubber while recorder flushes", async () => {
+    const scrubber = new SecretScrubber();
+    scrubber.registerSecret("SecretLabel!88");
+    scrubber.registerSecret("E");
+    const mask = new RecordingMask(scrubber);
+    const cleaned = mask.match({
+      ref: "e1",
+      role: "Edit",
+      name: "Account SecretLabel!88",
+      enabled: true,
+      visible: true,
+      bounds: { x: 0, y: 0, w: 50, h: 20 },
+      selector: {
+        by: "selector",
+        platform: "uia",
+        app: "notepad.exe",
+        path: [
+          { role: "Window", name: "Title SecretLabel!88" },
+          { role: "Edit", name: "HELLO" },
+        ],
+      },
+    });
+    expect(cleaned.name).not.toContain("SecretLabel!88");
+    expect(cleaned.name).toContain(SECRET_REDACTED);
+    expect(cleaned.selector?.path[0]?.name).not.toContain("SecretLabel!88");
+    expect(cleaned.selector?.path[0]?.name).toContain(SECRET_REDACTED);
+    // 1-char secret "E" does not corrupt [REDACTED] marker.
+    expect(cleaned.selector?.path[1]?.name).toBe(`H${SECRET_REDACTED}LLO`);
+
+    // End-to-end post-job scrubber retention while DeskRecorder has pending events to flush.
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const memory = createMemoryDeskBackend();
+    const recordListeners = new Set<(input: DeskRecordInput) => void>();
+    const currentWin = win({
+      app: "notepad.exe",
+      title: "Untitled - Notepad",
+      processName: "notepad.exe",
+      focused: true,
+    });
+    const backend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: memory.actions,
+      capabilities: () => memory.capabilities!(),
+      enforcesAppScope: true,
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      onRecordInput: (listener) => {
+        recordListeners.add(listener);
+        return () => void recordListeners.delete(listener);
+      },
+      act: async (action, ctx) => {
+        if (action.type === "list_windows") {
+          return { ok: true, windows: [currentWin] };
+        }
+        if (action.type === "type") return { ok: true };
+        return memory.act(action, ctx);
+      },
+    };
+    h.providers.set("desk-rec", backend);
+    const manager = new DeskManager({ dataDir });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", null, false);
+    const safety = new DeskSafety({ store, manager, pollMs: 20 });
+    safety.start(h.host);
+
+    const recorded: RecordEnvelope[] = [];
+    const jobEvents: DeskJobEventEnvelope[] = [];
+    let activeScrubber: () =>
+      { scrubText(text: string): string } | undefined = () => undefined;
+    let onIdle: () => void = () => undefined;
+    const recorder = new DeskRecorder({
+      manager,
+      safety,
+      bridge: () => ({
+        publishRecordEvent: (env) => {
+          recorded.push(env);
+          return "sent";
+        },
+      }),
+      limits: { textIdleMs: 60_000 },
+      scrubber: () => activeScrubber(),
+      onIdle: () => onIdle(),
+    });
+    const runner = new DeskRunner({
+      manager,
+      safety,
+      bridge: () => ({
+        publishJobEvent: (env) => {
+          jobEvents.push(env);
+          return "sent";
+        },
+        connectionEpoch: () => 1,
+        contactAgeMs: () => 0,
+        redeemSecret: async () => ({
+          ok: true,
+          value: new TextEncoder().encode("PostJobCanary#77"),
+          expectedWindow: {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Untitled - Notepad",
+          },
+        }),
+      }),
+      isRecorderActive: () => recorder.isActive(),
+    });
+    activeScrubber = () => runner.activeScrubber();
+    onIdle = () => runner.clearRetainedScrubbers();
+    const remote = new DeskRemote(manager, safety, undefined, runner, recorder);
+    cleanups.push(() => {
+      recorder.stopAll();
+      runner.stop();
+      safety.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const subject = {
+      subjectKind: "workflow" as const,
+      subjectRef: "creds-wf",
+      subjectVersion: "1",
+      displayName: "Creds",
+      apps: [],
+    };
+    const recStart = await recorder.start({
+      deskContractVersion: 3,
+      recordingId: "rec-post-job",
+      deskId: "default",
+      provider: "desk-rec",
+      subject,
+    });
+    expect(recStart).toMatchObject({ ok: true });
+
+    // Run a secret job to completion while the recording is active.
+    await remote.run({
+      deskContractVersion: 3,
+      jobId: "job-rec-scrub",
+      deskId: "default",
+      fencingToken: "10",
+      idempotencyKey: "idem-rec-scrub",
+      subject,
+      script: desktopScript([
+        {
+          id: "fill-rec",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "connection:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 15_000,
+      secretRefs: [{ stepId: "fill-rec", ref: "sr_rec_scrub_1" }],
+    });
+    const finDeadline = Date.now() + 8_000;
+    while (
+      !jobEvents.some((e) => e.event.kind === "finished") &&
+      Date.now() < finDeadline
+    ) {
+      await Bun.sleep(10);
+    }
+    expect(runner.current()).toBeNull();
+    // Retained scrubber is STILL active while the recording is running!
+    expect(runner.activeScrubber()).toBeDefined();
+
+    // Emit buffered plain text containing the just-finished job's secret, then stop recorder to flush.
+    for (const listener of recordListeners) {
+      listener({ kind: "text", text: "echo PostJobCanary#77", secret: false });
+    }
+    await Bun.sleep(50);
+    await recorder.stop({
+      deskContractVersion: 3,
+      recordingId: "rec-post-job",
+      subject,
+    });
+    expect(JSON.stringify(recorded)).not.toContain("PostJobCanary#77");
+    expect(JSON.stringify(recorded)).toContain(SECRET_REDACTED);
+    // Once recorder stopped (idle), retained scrubbers are cleared.
+    expect(runner.activeScrubber()).toBeUndefined();
+  }, 15_000);
+
+  it("M3/M7/L8: scrubs DeskSafety refusal logs, handles 1-2 char & overflow scrubbing, rejects narrowed app scope on runInput, and zeroes buffers on validation failure", async () => {
+    // 1. 1-2 char secret scrubbing, overflow (>4096 patterns), circular/deep/Error/event scrubbing.
+    const shortScrubber = new SecretScrubber();
+    shortScrubber.registerSecret("ab");
+    shortScrubber.registerSecret("x");
+    shortScrubber.registerRef("sr_short_ref");
+    expect(shortScrubber.scrubText("value ab and x and sr_short_ref")).toBe(
+      `value ${SECRET_REDACTED} and ${SECRET_REDACTED} and ${SECRET_REDACTED}`,
+    );
+    const circular: Record<string, unknown> = { err: new Error("ab boom") };
+    circular["self"] = circular;
+    const scrubbedCirc = shortScrubber.scrubUnknown(circular);
+    expect(scrubbedCirc["err"]).toBe(`${SECRET_REDACTED} boom`);
+    expect(scrubbedCirc["self"]).toBe(SECRET_REDACTED);
+    // Deep nesting (>32 levels) fails closed to SECRET_REDACTED.
+    let deep: Record<string, unknown> = { leaf: "ok" };
+    for (let i = 0; i < 36; i += 1) deep = { child: deep };
+    const scrubbedDeep = shortScrubber.scrubUnknown(deep);
+    expect(JSON.stringify(scrubbedDeep)).toContain(SECRET_REDACTED);
+    // scrubEvent covers step_warning and screenshot events.
+    expect(
+      shortScrubber.scrubEvent({
+        kind: "step_warning",
+        stepId: "s1",
+        code: "WARN",
+        message: "warn ab",
+      }),
+    ).toMatchObject({ message: `warn ${SECRET_REDACTED}` });
+    expect(
+      shortScrubber.scrubEvent({
+        kind: "screenshot",
+        stepId: "s-ab",
+        reason: "step",
+        mime: "image/jpeg",
+        dataBase64: "AA==",
+      }),
+    ).toMatchObject({ stepId: `s-${SECRET_REDACTED}` });
+    shortScrubber.clear();
+    expect(shortScrubber.scrubText("ab")).toBe("ab");
+
+    // Overflow (>4096 patterns) fails closed by redacting ALL non-empty text.
+    const overflowScrubber = new SecretScrubber();
+    for (let i = 0; i < 4_200; i += 1) {
+      overflowScrubber.registerRef(`ref_item_${String(i).padStart(5, "0")}`);
+    }
+    expect(overflowScrubber.scrubText("any arbitrary string")).toBe(
+      SECRET_REDACTED,
+    );
+    expect(
+      overflowScrubber.scrubUnknown<Record<string, unknown>>({ a: "plain" }),
+    ).toEqual({
+      [SECRET_REDACTED]: SECRET_REDACTED,
+    });
+
+    // 2. DeskSafety provider refusal log & audit scrubbing + narrowApps fail-closed.
+    const dataDir = tempDir();
+    const h = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const logs: string[] = [];
+    const logger = new BoundLogger(
+      {
+        debug: (...args: unknown[]) =>
+          void logs.push(args.map(String).join(" ")),
+        info: (...args: unknown[]) =>
+          void logs.push(args.map(String).join(" ")),
+        warn: (...args: unknown[]) =>
+          void logs.push(args.map(String).join(" ")),
+        error: (...args: unknown[]) =>
+          void logs.push(args.map(String).join(" ")),
+      },
+      "desk",
+    );
+    let enforcesScope = true;
+    const refusalBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "windows",
+      actions: ["type", "screenshot"],
+      get enforcesAppScope() {
+        return enforcesScope;
+      },
+      activeApp: async () => ({ name: "Notepad", bundleId: "notepad.exe" }),
+      act: async () => ({
+        ok: false,
+        error: {
+          code: "LOCAL_CONSENT_OFF",
+          message: "app 'EvilLeakSecret!99' is not on the allow list",
+        },
+      }),
+    };
+    h.providers.set("desk-refuse", refusalBackend);
+    const manager = new DeskManager({ dataDir, logger });
+    await manager.init(h.host);
+    const store = new ConsentStore(dataDir);
+    store.enrolRobot("pool", ["notepad.exe"], false);
+    const safety = new DeskSafety({ store, manager, logger, pollMs: 20 });
+    safety.start(h.host);
+    cleanups.push(() => {
+      safety.stop();
+      manager.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    const jobCtx = {
+      request: { jobId: "j-refuse", deskId: "default" },
+      fencingToken: () => "10",
+      fenced: () => false,
+      secretRef: () => undefined,
+      act: async (action: DeskAction) => {
+        const res = await manager.act(
+          {
+            deskId: "default",
+            fencingToken: "10",
+            idempotencyKey: `k-${Math.random()}`,
+            timeoutMs: 2_000,
+            action,
+          },
+          "desk-refuse",
+          { appScope: { apps: ["notepad.exe"] } },
+        );
+        return res;
+      },
+    } as unknown as Parameters<DeskSafety["runInJob"]>[2];
+    const req = {
+      kind: "workflow" as const,
+      ref: "wf-refuse",
+      version: "1",
+      name: "WF",
+      apps: ["notepad.exe"],
+    };
+    const safetyScrubber = new SecretScrubber();
+    safetyScrubber.registerSecret("EvilLeakSecret!99");
+    await safety.runInJob(
+      req,
+      "desk-refuse",
+      jobCtx,
+      { type: "type", text: "hi" },
+      { stepId: "s1", timeoutMs: 2_000 },
+      new AbortController().signal,
+      () => undefined,
+      {
+        narrowApps: ["notepad.exe"],
+        scrubText: (text) => safetyScrubber.scrubText(text),
+      },
+    );
+    expect(JSON.stringify(logs)).not.toContain("EvilLeakSecret!99");
+    expect(JSON.stringify(h.audit)).not.toContain("EvilLeakSecret!99");
+    expect(JSON.stringify(logs)).toContain(SECRET_REDACTED);
+
+    // narrowApps with empty intersection fails closed with LOCAL_CONSENT_OFF.
+    const emptyNarrow = await safety.runInJob(
+      req,
+      "desk-refuse",
+      jobCtx,
+      { type: "type", text: "hi" },
+      { stepId: "s1", timeoutMs: 2_000 },
+      new AbortController().signal,
+      () => undefined,
+      { narrowApps: ["other-app.exe"] },
+    );
+    expect(emptyNarrow).toMatchObject({
+      ok: false,
+      error: { code: "LOCAL_CONSENT_OFF" },
+    });
+
+    // narrowApps on provider without enforcesAppScope fails closed with DESK_OFFLINE.
+    enforcesScope = false;
+    const noScopeNarrow = await safety.runInJob(
+      req,
+      "desk-refuse",
+      jobCtx,
+      { type: "type", text: "hi" },
+      { stepId: "s1", timeoutMs: 2_000 },
+      new AbortController().signal,
+      () => undefined,
+      { narrowApps: ["notepad.exe"] },
+    );
+    expect(noScopeNarrow).toMatchObject({
+      ok: false,
+      error: { code: "DESK_OFFLINE" },
+    });
+    enforcesScope = true;
+
+    // 3. Narrowed app scope & switched session key reject immediately on runInput() without waiting for frameOnce.
+    const dataDirStr = tempDir();
+    const hStr = fakeHost({ [DESK_CONFIG.remoteControl]: "on" });
+    const seenInputScopes: Array<readonly string[] | undefined> = [];
+    const streamBackend: DeskBackend & DeskSafetyHooks = {
+      kind: "x11",
+      actions: ["screenshot", "click", "type", "key"],
+      enforcesAppScope: true,
+      act: async (action, ctx) => {
+        if (action.type === "screenshot") {
+          return { ok: true, screenshotPng: solidPng(16, 16) };
+        }
+        seenInputScopes.push((ctx as DeskAppScopedContext).appScope?.apps);
+        return { ok: true };
+      },
+    };
+    hStr.providers.set("desk-x11", streamBackend);
+    const mgrStr = new DeskManager({ dataDir: dataDirStr });
+    await mgrStr.init(hStr.host);
+    let currentKey = "session-1";
+    let currentApps: readonly string[] | null = ["Notes", "Mail"];
+    const streamConsent = { holderKind: "steward" as const };
+    const streams = new DeskBridgeStreams(mgrStr, {
+      sink: () => ({
+        isConnected: () => true,
+        connectionEpoch: () => 1,
+        publishFrame: () => "sent",
+      }),
+      encoder: async (png) => png,
+      limits: {
+        ...BRIDGE_STREAM_LIMITS,
+        publishGapMs: 1,
+        keyframeMs: 60_000,
+      },
+      liveView: () => ({
+        key: currentKey,
+        apps: currentApps,
+        consent: streamConsent,
+      }),
+      consentHolds: () => true,
+      watchPersonInput: () => () => undefined,
+    });
+    cleanups.push(() => {
+      streams.stopAll("stopped");
+      mgrStr.stop();
+      rmSync(dataDirStr, { recursive: true, force: true });
+    });
+
+    await mgrStr.raiseFence("sess-1", "10", "desk-x11");
+    await streams.start({
+      streamId: "st-narrow-1",
+      sessionKey: "sess-1",
+      provider: "desk-x11",
+      viewer: { holderKind: "person", holderRef: "u1" },
+      maxFps: 1,
+    });
+    await Bun.sleep(50);
+    // Input under matching scope forwards stream.appScope to provider.
+    await expect(
+      streams.input(
+        {
+          streamId: "st-narrow-1",
+          sessionKey: "sess-1",
+          fencingToken: "10",
+          events: [{ kind: "text", text: "z" }],
+        },
+        { signal: new AbortController().signal },
+      ),
+    ).resolves.toMatchObject({ ok: true, applied: 1 });
+    expect(seenInputScopes).toEqual([["Notes", "Mail"]]);
+    // Narrow app scope -> runInput rejects immediately with LOCAL_CONSENT_OFF!
+    currentApps = ["Notes"];
+    await expect(
+      streams.input(
+        {
+          streamId: "st-narrow-1",
+          sessionKey: "sess-1",
+          fencingToken: "10",
+          events: [{ kind: "text", text: "a" }],
+        },
+        { signal: new AbortController().signal },
+      ),
+    ).rejects.toMatchObject({ code: "LOCAL_CONSENT_OFF" });
+    expect(streams.size).toBe(0);
+
+    // Switch session key -> runInput rejects immediately with STREAM_CLOSED!
+    currentApps = ["Notes"];
+    await streams.start({
+      streamId: "st-narrow-2",
+      sessionKey: "sess-1",
+      provider: "desk-x11",
+      viewer: { holderKind: "person", holderRef: "u1" },
+      maxFps: 1,
+    });
+    await Bun.sleep(50);
+    currentKey = "session-2";
+    await expect(
+      streams.input(
+        {
+          streamId: "st-narrow-2",
+          sessionKey: "sess-1",
+          fencingToken: "10",
+          events: [{ kind: "text", text: "a" }],
+        },
+        { signal: new AbortController().signal },
+      ),
+    ).rejects.toMatchObject({ code: "STREAM_CLOSED" });
+    expect(streams.size).toBe(0);
+
+    // 4. L8: buffer zeroing on validation failure + JobSecretResolver edge cases.
+    const makeL8 = (
+      redeem: () => Promise<
+        DeskSecretRedeemResponse | string | Uint8Array | null
+      >,
+      opts: {
+        epoch?: () => number;
+        fenced?: () => boolean;
+        activeStep?: () => string;
+        noBridge?: boolean;
+      } = {},
+    ) => {
+      const scrubber = new SecretScrubber();
+      const bridge: JobBridge = {
+        publishJobEvent: () => "sent",
+        connectionEpoch: opts.epoch ?? (() => 1),
+        contactAgeMs: () => 0,
+        redeemSecret: redeem,
+      };
+      const outbox = new JobOutbox("job-l8", {
+        bridge: () => bridge,
+      });
+      outbox.push({
+        kind: "step_started",
+        stepId: "s1",
+        stepPath: "0",
+        action: "typeSecret",
+        at: "t",
+      });
+      const resolver = new JobSecretResolver({
+        jobId: "job-l8",
+        deskId: "default",
+        bridge: () => (opts.noBridge ? null : bridge),
+        events: outbox,
+        activeStepId: opts.activeStep ?? (() => "s1"),
+        authorizedRef: (id) => (id === "s1" ? "sr_l8" : undefined),
+        isFenced: opts.fenced ?? (() => false),
+        deadlineMs: Date.now() + 60_000,
+        scrubber,
+      });
+      cleanups.push(() => {
+        resolver.dispose();
+        outbox.close();
+      });
+      return { resolver, outbox };
+    };
+
+    // Oversized Uint8Array source buffer MUST be zeroed on failure.
+    const bigBuf = new Uint8Array(MAX_SECRET_BYTES + 10).fill(0x41);
+    const c1 = makeL8(async () => ({ ok: true, value: bigBuf }));
+    expect(
+      await c1.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "secret_too_large",
+    });
+    expect([...bigBuf].every((b) => b === 0)).toBe(true);
+
+    // Invalid expiresAtMs zeroes source Uint8Array.
+    const badExpBuf = new TextEncoder().encode("MustZeroBadExpiry!");
+    const c2 = makeL8(async () => ({
+      ok: true,
+      value: badExpBuf,
+      expiresAtMs: -1,
+    }));
+    expect(
+      await c2.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "expired",
+    });
+    expect([...badExpBuf].every((b) => b === 0)).toBe(true);
+
+    // Invalid expectedWindow zeroes source Uint8Array.
+    const badWinBuf = new TextEncoder().encode("MustZeroBadWindow!");
+    const c3 = makeL8(async () => ({
+      ok: true,
+      value: badWinBuf,
+      expectedWindow: { app: "", processName: "notepad.exe" },
+    }));
+    expect(
+      await c3.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "invalid_window_binding",
+    });
+    expect([...badWinBuf].every((b) => b === 0)).toBe(true);
+
+    // Raw Uint8Array response failing size check is zeroed.
+    const rawBigBuf = new Uint8Array(MAX_SECRET_BYTES + 2).fill(0x42);
+    const c4 = makeL8(async () => rawBigBuf);
+    expect(
+      await c4.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "secret_too_large",
+    });
+    expect([...rawBigBuf].every((b) => b === 0)).toBe(true);
+
+    // Raw valid string response succeeds; bridge throw fails closed; no_bridge fails closed;
+    // fenced/aborted after redeem zeroes bytes.
+    const c5 = makeL8(async () => "PlainStringSecret!");
+    const r5 = await c5.resolver.redeem({ ref: "sr_l8", stepId: "s1" });
+    expect(r5.ok).toBe(true);
+    if (r5.ok) r5.zero();
+
+    const c6 = makeL8(async () => {
+      throw new Error("bridge down");
+    });
+    expect(
+      await c6.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "redeem_failed",
+    });
+
+    const c7 = makeL8(async () => "x", { noBridge: true });
+    expect(
+      await c7.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "no_bridge",
+    });
+
+    const fencedDuringBuf = new TextEncoder().encode("ZeroWhenFenced!");
+    let fencedFlag = false;
+    const c8 = makeL8(
+      async () => {
+        fencedFlag = true;
+        return { ok: true, value: fencedDuringBuf };
+      },
+      { fenced: () => fencedFlag },
+    );
+    expect(
+      await c8.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "fenced",
+    });
+    expect([...fencedDuringBuf].every((b) => b === 0)).toBe(true);
+
+    // Connection epoch changed after waitStepStartedFlushed -> connection_changed.
+    const c9Scrubber = new SecretScrubber();
+    const c9Bridge: JobBridge = {
+      publishJobEvent: () => "sent",
+      connectionEpoch: () => 2,
+      contactAgeMs: () => 0,
+      redeemSecret: async () => "x",
+    };
+    const c9Resolver = new JobSecretResolver({
+      jobId: "job-l8-epoch",
+      deskId: "default",
+      bridge: () => c9Bridge,
+      events: {
+        waitStepStartedFlushed: async () => ({ flushed: true, epoch: 1 }),
+      },
+      activeStepId: () => "s1",
+      authorizedRef: (id) => (id === "s1" ? "sr_l8" : undefined),
+      isFenced: () => false,
+      deadlineMs: Date.now() + 60_000,
+      scrubber: c9Scrubber,
+    });
+    cleanups.push(() => c9Resolver.dispose());
+    expect(
+      await c9Resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "connection_changed",
+    });
+
+    // Invalid ok status & missing value on response object.
+    const c10 = makeL8(
+      async () =>
+        ({ ok: "weird", value: "abc" }) as unknown as DeskSecretRedeemResponse,
+    );
+    expect(
+      await c10.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "redeem_refused",
+    });
+    const c11 = makeL8(async () => ({ ok: true }));
+    expect(
+      await c11.resolver.redeem({ ref: "sr_l8", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      reason: "empty_secret",
+    });
   }, 15_000);
 });

@@ -414,6 +414,68 @@ function boundsContained(inner: DeskBounds, outer: DeskBounds): boolean {
   );
 }
 
+/**
+ * Combine and intersect multiple desktop window bindings (for example, a
+ * script-level `expectedOrigin` and a server-supplied `redeemed.expectedWindow`).
+ * Never drops stricter constraints such as `windowTitle` from any binding, and
+ * fails closed if two bindings contradict each other.
+ */
+export function mergeDesktopWindowBindings(
+  bindings: readonly DesktopWindowBinding[],
+  os: DesktopOs,
+):
+  | { ok: true; value: DesktopWindowBinding }
+  | {
+      ok: false;
+      code: "ORIGIN_MISMATCH";
+      reason: WindowBindingFailureReason;
+      message: string;
+    } {
+  if (bindings.length === 0) {
+    return {
+      ok: false,
+      code: "ORIGIN_MISMATCH",
+      reason: "invalid_window_binding",
+      message: "desktop secret_fill requires an expected window binding",
+    };
+  }
+  let merged: DesktopWindowBinding = { ...bindings[0]! };
+  for (let i = 1; i < bindings.length; i += 1) {
+    const next = bindings[i]!;
+    if (!matchesOsIdentifier(merged.processName, next.processName, os)) {
+      return {
+        ok: false,
+        code: "ORIGIN_MISMATCH",
+        reason: "process_mismatch",
+        message:
+          "desktop window bindings disagree on processName; refusing secret_fill",
+      };
+    }
+    if (
+      merged.windowTitle !== undefined &&
+      next.windowTitle !== undefined &&
+      merged.windowTitle !== next.windowTitle
+    ) {
+      return {
+        ok: false,
+        code: "ORIGIN_MISMATCH",
+        reason: "window_title_mismatch",
+        message:
+          "desktop window bindings disagree on windowTitle; refusing secret_fill",
+      };
+    }
+    const windowTitle = next.windowTitle ?? merged.windowTitle;
+    // Prefer the later binding's canonical app/processName (e.g. server-authoritative
+    // `redeemed.expectedWindow`) while preserving any `windowTitle` from either.
+    merged = {
+      app: next.app,
+      processName: next.processName,
+      ...(windowTitle !== undefined ? { windowTitle } : {}),
+    };
+  }
+  return { ok: true, value: merged };
+}
+
 function checkTargetConsistency(
   binding: DesktopWindowBinding,
   target: DeskTarget | undefined,
@@ -463,10 +525,12 @@ function checkTargetConsistency(
         "secret_fill selector processName does not match expected window binding",
       );
     }
+    if (target.window?.titleMatch === "wildcard") {
+      return fail("secret_fill does not accept wildcard window title matching");
+    }
     if (
       binding.windowTitle !== undefined &&
       target.window?.title !== undefined &&
-      target.window.titleMatch !== "wildcard" &&
       target.window.title !== binding.windowTitle
     ) {
       return fail(
@@ -482,6 +546,7 @@ function checkRefProvenance(
   provenance: RefProvenance,
   focusedBounds: DeskBounds | undefined,
   os: DesktopOs,
+  activeApp?: DeskAppInfo | null,
 ): WindowBindingVerdict | null {
   const fail = (
     reason: WindowBindingFailureReason,
@@ -504,40 +569,60 @@ function checkRefProvenance(
     os,
   );
   if (selectorProblem) return selectorProblem;
-  if (provenance.sourceWindow) {
-    const sw = provenance.sourceWindow;
-    if (!matchesOsIdentifier(binding.app, sw.app, os)) {
+  const sw = provenance.sourceWindow;
+  if (!sw) {
+    return fail(
+      "unverifiable_target",
+      "cannot verify which window owned the target ref; refusing secret_fill",
+    );
+  }
+  const swAppMatchesDirect = matchesOsIdentifier(binding.app, sw.app, os);
+  const swAppMatchesViaActive =
+    activeApp !== undefined &&
+    activeApp !== null &&
+    (matchesOsIdentifier(sw.app, activeApp.name, os) ||
+      matchesOsIdentifier(sw.app, activeApp.bundleId, os)) &&
+    (matchesOsIdentifier(binding.app, activeApp.name, os) ||
+      matchesOsIdentifier(binding.app, activeApp.bundleId, os));
+  if (!swAppMatchesDirect && !swAppMatchesViaActive) {
+    return fail(
+      "target_mismatch",
+      "resolved element belongs to a different application than the window binding",
+    );
+  }
+  if (sw.processName === undefined || sw.processName.trim().length === 0) {
+    return fail(
+      "unverifiable_process",
+      "could not verify the resolved element's source window processName; refusing secret_fill",
+    );
+  }
+  if (!matchesOsIdentifier(binding.processName, sw.processName, os)) {
+    return fail(
+      "target_mismatch",
+      "resolved element belongs to a different process than the window binding",
+    );
+  }
+  if (binding.windowTitle !== undefined) {
+    if (typeof sw.title !== "string" || sw.title.length === 0) {
       return fail(
-        "target_mismatch",
-        "resolved element belongs to a different application than the window binding",
+        "unverifiable_window_title",
+        "could not verify the resolved element's source window title; refusing secret_fill",
       );
     }
-    if (
-      sw.processName !== undefined &&
-      !matchesOsIdentifier(binding.processName, sw.processName, os)
-    ) {
-      return fail(
-        "target_mismatch",
-        "resolved element belongs to a different process than the window binding",
-      );
-    }
-    if (
-      binding.windowTitle !== undefined &&
-      sw.title.length > 0 &&
-      sw.title !== binding.windowTitle
-    ) {
+    if (sw.title !== binding.windowTitle) {
       return fail(
         "target_mismatch",
         "resolved element belongs to a different window title than the window binding",
       );
     }
   }
-  if (
-    focusedBounds &&
-    focusedBounds.w > 0 &&
-    focusedBounds.h > 0 &&
-    !boundsContained(provenance.match.bounds, focusedBounds)
-  ) {
+  if (!focusedBounds || focusedBounds.w <= 0 || focusedBounds.h <= 0) {
+    return fail(
+      "unverifiable_target",
+      "cannot verify that the resolved element lies inside the focused window bounds; refusing secret_fill",
+    );
+  }
+  if (!boundsContained(provenance.match.bounds, focusedBounds)) {
     return fail(
       "target_mismatch",
       "resolved element bounds lie outside the verified focused window",
@@ -575,7 +660,7 @@ export function verifyDesktopWindowBinding(
 
   const targetProblem = checkTargetConsistency(binding, target, os);
   if (targetProblem) return targetProblem;
-  if (target?.by === "ref" && refProvenance === null) {
+  if (target?.by === "ref" && !refProvenance) {
     return fail(
       "unverifiable_target",
       "cannot verify which window owns the target ref; refusing secret_fill",
@@ -687,6 +772,7 @@ export function verifyDesktopWindowBinding(
         refProvenance,
         win.bounds,
         os,
+        live.activeApp,
       );
       if (refProblem) return refProblem;
     }
@@ -735,6 +821,7 @@ export function verifyDesktopWindowBinding(
       refProvenance,
       undefined,
       os,
+      active,
     );
     if (refProblem) return refProblem;
   }
@@ -964,7 +1051,7 @@ export interface JobSecretResolverOptions {
  * 5. Expiry, fencing, and abort checks before and after redemption.
  * 6. Mutable `Uint8Array` buffer zeroing on release or disposal.
  */
-export class JobSecretResolver implements DeskSecretResolver {
+export class JobSecretResolver {
   private closed = false;
   private readonly consumedRefs = new Set<string>();
   private readonly liveBuffers = new Set<Uint8Array>();
@@ -1164,25 +1251,6 @@ export class JobSecretResolver implements DeskSecretResolver {
       };
     } finally {
       if (secretBytes) zeroBuffer(secretBytes);
-    }
-  }
-
-  /**
-   * `DeskSecretResolver` compatibility for providers (such as `desk-browser`)
-   * that look up the `"desk-secret"` provider and expect `Promise<string | null>`.
-   */
-  async resolve(
-    secretRef: string,
-    request: { origin: string; deskId: string; stepId?: string },
-  ): Promise<string | null> {
-    if (this.closed || request.deskId !== this.options.deskId) return null;
-    const stepId = request.stepId ?? this.options.activeStepId();
-    const redeemed = await this.redeem({ ref: secretRef, stepId });
-    if (!redeemed.ok) return null;
-    try {
-      return decoder.decode(redeemed.bytes);
-    } finally {
-      redeemed.zero();
     }
   }
 

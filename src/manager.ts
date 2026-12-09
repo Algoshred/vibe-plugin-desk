@@ -715,9 +715,20 @@ export class DeskManager {
     for (const guard of this.guards.values()) guard.killRuns();
   }
 
-  /** Mark screenshots & live-view frames suppressed on `(pluginName, deskId)` (DR4). */
+  /**
+   * Capture suppression key: desktop providers share one physical display so
+   * suppression covers every `deskId`/`sessionKey` on that provider, while
+   * browser providers isolate sessions per `(pluginName, deskId)` (DR4).
+   */
+  private captureSuppressionKey(pluginName: string, deskId: string): string {
+    return this.kindOf(pluginName) === "browser"
+      ? `desk:${pluginName}\0${deskId}`
+      : `provider:${pluginName}`;
+  }
+
+  /** Mark screenshots & live-view frames suppressed during a secret step (DR4). */
   suppressCapture(pluginName: string, deskId: string): void {
-    const key = `${pluginName}\0${deskId}`;
+    const key = this.captureSuppressionKey(pluginName, deskId);
     this.captureSuppressionCounts.set(
       key,
       (this.captureSuppressionCounts.get(key) ?? 0) + 1,
@@ -725,9 +736,15 @@ export class DeskManager {
     this.captureEpochs.set(key, (this.captureEpochs.get(key) ?? 0) + 1);
   }
 
-  /** Release one capture suppression hold on `(pluginName, deskId)`. */
+  /** Release one capture suppression hold. */
   releaseCaptureSuppression(pluginName: string, deskId: string): void {
-    const key = `${pluginName}\0${deskId}`;
+    const primary = this.captureSuppressionKey(pluginName, deskId);
+    const deskFallback = `desk:${pluginName}\0${deskId}`;
+    const key = this.captureSuppressionCounts.has(primary)
+      ? primary
+      : this.captureSuppressionCounts.has(deskFallback)
+        ? deskFallback
+        : primary;
     const current = this.captureSuppressionCounts.get(key) ?? 0;
     if (current <= 1) {
       this.captureSuppressionCounts.delete(key);
@@ -739,13 +756,13 @@ export class DeskManager {
 
   /** True while screenshots & live-view frames are suppressed (e.g. secret step). */
   isCaptureSuppressed(pluginName: string, deskId: string): boolean {
-    const key = `${pluginName}\0${deskId}`;
+    const key = this.captureSuppressionKey(pluginName, deskId);
     return (this.captureSuppressionCounts.get(key) ?? 0) > 0;
   }
 
   /** Monotonic epoch that increments whenever capture suppression toggles. */
   captureEpochOf(pluginName: string, deskId: string): number {
-    const key = `${pluginName}\0${deskId}`;
+    const key = this.captureSuppressionKey(pluginName, deskId);
     return this.captureEpochs.get(key) ?? 0;
   }
 
@@ -1003,6 +1020,24 @@ export class DeskManager {
         "remote control is off on this machine",
       );
     }
+    if (
+      action.type === "screenshot" &&
+      this.isCaptureSuppressed(pluginName, deskId)
+    ) {
+      return {
+        ok: false,
+        provenance: "UNTRUSTED",
+        error: {
+          code: "DESK_UNAVAILABLE",
+          message: "capture is suppressed during a secret step",
+          detail: { reason: "secret_capture_suppressed" },
+        },
+      };
+    }
+    const captureEpochBefore =
+      action.type === "screenshot"
+        ? this.captureEpochOf(pluginName, deskId)
+        : undefined;
     const backend = this.backendOf(pluginName);
     if (!backend || !backend.actions.includes(action.type)) {
       return refuse(
@@ -1023,6 +1058,21 @@ export class DeskManager {
         signal: timeout,
         paths: {},
       });
+      if (
+        captureEpochBefore !== undefined &&
+        (this.isCaptureSuppressed(pluginName, deskId) ||
+          this.captureEpochOf(pluginName, deskId) !== captureEpochBefore)
+      ) {
+        return {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: {
+            code: "DESK_UNAVAILABLE",
+            message: "capture was suppressed during a secret step",
+            detail: { reason: "secret_capture_suppressed" },
+          },
+        };
+      }
       return { ...result, provenance: "UNTRUSTED" };
     } catch (err) {
       return refuse(
@@ -1882,7 +1932,12 @@ export class DeskManager {
     deskId: string,
     fencingToken: string,
     action: DeskAction,
-    options: { provider?: string; timeoutMs: number; signal?: AbortSignal },
+    options: {
+      provider?: string;
+      timeoutMs: number;
+      signal?: AbortSignal;
+      appScope?: DeskAppScope;
+    },
   ): Promise<DeskActResult> {
     const refuse = (
       code: NonNullable<DeskActResult["error"]>["code"],
@@ -1947,15 +2002,17 @@ export class DeskManager {
       }
       if (taken) return { ok: true, provenance: "UNTRUSTED" };
     }
+    const call: DeskAction = { ...action };
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const caller = options.signal
       ? AbortSignal.any([timeout, options.signal])
       : timeout;
     // Registered as the caller's signal so a backend that ignores its signal
     // is still answered when the stream ends or the input times out.
-    this.callerSignals.set(action, caller);
+    this.callerSignals.set(call, caller);
+    if (options.appScope) this.appScopes.set(call, options.appScope);
     try {
-      const result = await this.runCancellable(backend, action, {
+      const result = await this.runCancellable(backend, call, {
         deskId,
         signal: caller,
         paths: {},

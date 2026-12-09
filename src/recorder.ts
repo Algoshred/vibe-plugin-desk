@@ -253,6 +253,8 @@ export interface DeskRecorderOptions {
   limits?: Partial<RecorderLimits>;
   /** Optional dynamic secret scrubber for active job secrets (P2-17c). */
   scrubber?: () => { scrubText(text: string): string } | undefined;
+  /** Called once no recording or pick is active/flushing (P2-17c). */
+  onIdle?: () => void;
 }
 
 /** A refusal of a valid request, as the bridge answers it. */
@@ -400,6 +402,11 @@ export class DeskRecorder {
   constructor(private readonly options: DeskRecorderOptions) {
     this.limits = { ...RECORDER_LIMITS, ...options.limits };
     this.now = options.now ?? Date.now;
+  }
+
+  /** True while a recording or element pick is active or flushing events. */
+  isActive(): boolean {
+    return this.recording !== null || this.picking;
   }
 
   /** The running recording, for `desk.health`; null when none runs. */
@@ -1173,6 +1180,7 @@ export class DeskRecorder {
     this.options.log?.info(
       `desk recording ${r.id} ended (${reason}): ${summary.events} events, ${summary.dropped} dropped`,
     );
+    if (!this.isActive()) this.options.onIdle?.();
     return summary;
   }
 
@@ -1320,6 +1328,7 @@ export class DeskRecorder {
       return answer;
     } finally {
       this.picking = false;
+      if (!this.isActive()) this.options.onIdle?.();
     }
   }
 
