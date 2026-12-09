@@ -495,6 +495,11 @@ export class DeskManager {
   private readonly pendingIndicatorClears = new Set<
     DeskBackend & DeskSafetyHooks
   >();
+  // Backends with an unacknowledged async `showRecording(state)` in flight so
+  // `manager.stop()` always queues a serialized clear behind them (MEDIUM-3).
+  private readonly pendingIndicatorShows = new Set<
+    DeskBackend & DeskSafetyHooks
+  >();
   // Serializes asynchronous `showRecording` clear/show transitions per backend
   // so an in-flight clear from a prior recording can never apply after a newer
   // recording shows its indicator (HIGH-2).
@@ -644,9 +649,11 @@ export class DeskManager {
       () => undefined,
       () => undefined,
     );
+    this.pendingIndicatorShows.add(backend);
     const chainedShow = (this.indicatorChains.get(backend) ?? Promise.resolve())
       .then(() => showPromise)
       .finally(() => {
+        this.pendingIndicatorShows.delete(backend);
         if (this.indicatorChains.get(backend) === chainedShow) {
           this.indicatorChains.delete(backend);
         }
@@ -656,7 +663,7 @@ export class DeskManager {
     const outcome = await new Promise<"ok" | "aborted" | "rejected">(
       (resolve) => {
         onAbort = () => resolve("aborted");
-        if (signal.aborted) {
+        if (signal.aborted || this.stopped) {
           resolve("aborted");
           return;
         }
@@ -669,7 +676,7 @@ export class DeskManager {
     ).finally(() => {
       if (onAbort) signal.removeEventListener("abort", onAbort);
     });
-    if (outcome !== "ok" || signal.aborted) {
+    if (outcome !== "ok" || signal.aborted || this.stopped) {
       this.options.logger?.warn(
         `desk provider ${pluginName} did not confirm the recording indicator (${outcome})`,
       );
@@ -874,9 +881,10 @@ export class DeskManager {
   /** Forget every guard. In-flight actions finish; new ones are refused. */
   stop(): void {
     this.stopped = true;
-    const toClear = new Set<DeskBackend & DeskSafetyHooks>(
-      this.pendingIndicatorClears,
-    );
+    const toClear = new Set<DeskBackend & DeskSafetyHooks>([
+      ...this.pendingIndicatorClears,
+      ...this.pendingIndicatorShows,
+    ]);
     for (const { backend } of this.activeRecordingIndicators.values()) {
       toClear.add(backend);
     }
@@ -885,6 +893,7 @@ export class DeskManager {
     }
     this.activeRecordingIndicators.clear();
     this.pendingIndicatorClears.clear();
+    this.pendingIndicatorShows.clear();
     this.guards.clear();
     for (const entry of this.wrappedBackends.values()) {
       entry.controller.abort();

@@ -2178,6 +2178,43 @@ describe("BOFF-19528 Codex audit hardening regressions (H1-H6, M7-M13)", () => {
     expect(JSON.stringify(tStale.events)).not.toContain(
       "StaleInitialForegroundSecret",
     );
+
+    // 4. Manager shutdown queues serialized clear behind an unacknowledged async show (Medium #3)
+    const shutOrder: string[] = [];
+    const shutGate: { resolve: (() => void) | null } = { resolve: null };
+    const tShut = await setupNative();
+    tShut.backend.showRecording = (state) => {
+      if (state !== null) {
+        shutOrder.push("show:start");
+        return new Promise<void>((resolve) => {
+          shutGate.resolve = () => {
+            shutOrder.push("show:done");
+            resolve();
+          };
+        });
+      }
+      shutOrder.push("clear");
+      return undefined;
+    };
+    const showP = tShut.manager.showRecordingAsync(
+      "desk-native",
+      {
+        recordingId: "rec-shut-1",
+        label: "FluidGrids recording — Stop",
+        since: new Date().toISOString(),
+        holderKind: "workflow",
+      },
+      { targetBackend: tShut.backend, timeoutMs: 2_000 },
+    );
+    await Bun.sleep(10);
+    tShut.manager.stop();
+    shutGate.resolve?.();
+    expect(await showP).toBe(false);
+    await Bun.sleep(15);
+    expect(shutOrder[0]).toBe("show:start");
+    expect(shutOrder[1]).toBe("show:done");
+    expect(shutOrder.slice(2).every((e) => e === "clear")).toBe(true);
+    expect(shutOrder.length).toBeGreaterThanOrEqual(3);
   });
 });
 

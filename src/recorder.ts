@@ -1272,80 +1272,60 @@ export class DeskRecorder {
       payload["subject"] !== undefined || payload["steward"] !== undefined
         ? parseRequester(payload)
         : null;
+    // Cancel any matching in-flight preflight or commit start FIRST, then
+    // always stop any live or flushing recording so a concurrent same-ID retry
+    // in preflight can never shadow a live recording (High #1).
+    const preflightStart = this.preflightStarts.get(recordingId);
     const pendingStart =
       this.starting?.id === recordingId ? this.starting : null;
+    const liveCandidate =
+      (this.recording?.id === recordingId ? this.recording : null) ??
+      [...this.flushing].find((item) => item.id === recordingId) ??
+      null;
+    const ownerKey =
+      liveCandidate?.holderKey ??
+      pendingStart?.holderKey ??
+      preflightStart?.holderKey ??
+      null;
+    if (ownerKey !== null && named && holderKey(named) !== ownerKey) {
+      return refuse(
+        "LOCAL_CONSENT_OFF",
+        "this recording belongs to another requester",
+      );
+    }
+    if (preflightStart) {
+      preflightStart.cancelled = true;
+      preflightStart.abort.abort();
+    }
     if (pendingStart) {
-      if (named && holderKey(named) !== pendingStart.holderKey) {
-        return refuse(
-          "LOCAL_CONSENT_OFF",
-          "this recording belongs to another requester",
-        );
-      }
       pendingStart.cancelled = true;
       pendingStart.abort.abort();
       await pendingStart.done.catch(() => undefined);
-      const started =
-        (this.recording?.id === recordingId ? this.recording : null) ??
-        [...this.flushing].find((item) => item.id === recordingId) ??
-        null;
-      if (started) {
-        const summary = await this.end(started, "stopped");
-        return { ok: true, provenance: "UNTRUSTED", ...summary };
-      }
-      const existing = this.ended.get(recordingId);
-      if (existing) return { ok: true, provenance: "UNTRUSTED", ...existing };
-      const cancelledSummary: RecordingSummary = {
-        recordingId,
-        reason: "stopped",
-        startedAt: pendingStart.startedAt,
-        stoppedAt: this.at(),
-        events: 0,
-        dropped: 0,
-        masked: 0,
-        outside: 0,
-      };
-      this.recordEnded(cancelledSummary);
-      return { ok: true, provenance: "UNTRUSTED", ...cancelledSummary };
-    }
-    const preflightStart = this.preflightStarts.get(recordingId);
-    if (preflightStart) {
-      if (named && holderKey(named) !== preflightStart.holderKey) {
-        return refuse(
-          "LOCAL_CONSENT_OFF",
-          "this recording belongs to another requester",
-        );
-      }
-      preflightStart.cancelled = true;
-      preflightStart.abort.abort();
-      const cancelledSummary: RecordingSummary = {
-        recordingId,
-        reason: "stopped",
-        startedAt: preflightStart.startedAt,
-        stoppedAt: this.at(),
-        events: 0,
-        dropped: 0,
-        masked: 0,
-        outside: 0,
-      };
-      this.recordEnded(cancelledSummary);
-      return { ok: true, provenance: "UNTRUSTED", ...cancelledSummary };
     }
     const running =
       (this.recording?.id === recordingId ? this.recording : null) ??
       [...this.flushing].find((item) => item.id === recordingId) ??
       null;
     if (running) {
-      if (named && holderKey(named) !== running.holderKey) {
-        return refuse(
-          "LOCAL_CONSENT_OFF",
-          "this recording belongs to another requester",
-        );
-      }
       const summary = await this.end(running, "stopped");
       return { ok: true, provenance: "UNTRUSTED", ...summary };
     }
-    const summary = this.ended.get(recordingId);
-    if (summary) return { ok: true, provenance: "UNTRUSTED", ...summary };
+    const existing = this.ended.get(recordingId);
+    if (existing) return { ok: true, provenance: "UNTRUSTED", ...existing };
+    if (pendingStart || preflightStart) {
+      const cancelledSummary: RecordingSummary = {
+        recordingId,
+        reason: "stopped",
+        startedAt: pendingStart?.startedAt ?? preflightStart!.startedAt,
+        stoppedAt: this.at(),
+        events: 0,
+        dropped: 0,
+        masked: 0,
+        outside: 0,
+      };
+      this.recordEnded(cancelledSummary);
+      return { ok: true, provenance: "UNTRUSTED", ...cancelledSummary };
+    }
     return refuse("TARGET_NOT_FOUND", "no such recording on this machine");
   }
 
@@ -1511,6 +1491,19 @@ export class DeskRecorder {
   /** Process one already-validated native local user input event from `onRecordInput`. */
   private takeLocal(r: Recording, input: DeskProviderRecordInput): void {
     if (!r.accepting || r.ended || r.closing) return;
+    // Before startup commits (`this.recording !== r`), only advance scopeEpoch
+    // on focus transitions so stale initial activeApp cannot open ingress, and
+    // never queue or publish events before start() commits (Medium #2).
+    if (this.recording !== r) {
+      if (input.kind === "window") {
+        r.scopeEpoch += 1;
+        if (r.apps !== null) {
+          r.inDisallowedWindow = true;
+          r.scopeVerified = false;
+        }
+      }
+      return;
+    }
     if (this.now() >= r.deadline) {
       void this.end(r, "time_limit");
       return;
@@ -1839,6 +1832,25 @@ export class DeskRecorder {
     const point = { x: Math.round(input.x), y: Math.round(input.y) };
     const hit = await (eagerHit ??
       this.elementAt(r.provider, r.deskId, point, r.appScope, r.apps, source));
+    // Eager click-time `find` skips `refreshSafety()` at receipt so a popup
+    // cannot dismiss itself first; perform a bounded fresh authorization check
+    // before publishing the pointer event (Medium #4).
+    if (eagerHit) {
+      const freshRevoked = await Promise.race([
+        this.options.safety
+          .watchEnded(r.requester, r.revision)
+          .catch(() => "kill_switch" as const),
+        this.waitOrAbort(this.limits.lookMs, r.stopAbort.signal).then(
+          () => "remote_control_off" as const,
+        ),
+      ]);
+      if (freshRevoked) {
+        r.lastTarget = null;
+        r.lastTargetSource = null;
+        void this.end(r, freshRevoked);
+        return;
+      }
+    }
     if (hit.status === "refused") {
       // An app-scoped provider: the click landed outside the allow list.
       r.outside += 1;
