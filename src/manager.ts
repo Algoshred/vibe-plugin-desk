@@ -227,11 +227,13 @@ function scopeSignature(
   action: DeskAction,
   appScope: DeskAppScope | undefined,
   leaseGeneration: string,
+  wrapperGeneration: number,
 ): string {
   return JSON.stringify([
     action.type,
     appScope ? [...appScope.apps].sort() : null,
     leaseGeneration,
+    wrapperGeneration,
   ]);
 }
 
@@ -431,15 +433,17 @@ export class DeskManager {
   private readonly deskFenceControllers = new Map<string, AbortController>();
   private readonly deskLeaseGenerations = new Map<string, number>();
   private readonly deskSyncedFences = new Map<string, bigint>();
+  private readonly wrapperGenerations = new Map<string, number>();
   private killGeneration = 0;
   // Per-call fence abort signal for standalone `act` calls.
   private readonly standaloneFenceSignals = new WeakMap<
     DeskAction,
     AbortSignal
   >();
-  // Per-call lease generation string attached before guard execution so cached
-  // results cannot replay across leases or kill epochs.
+  // Per-call lease & wrapper generation attached before guard execution so
+  // cached results cannot replay across leases, kill epochs, or vision reloads.
   private readonly callLeaseGenerations = new WeakMap<DeskAction, string>();
+  private readonly callWrapperGenerations = new WeakMap<DeskAction, number>();
   // In-flight deduplication for concurrent standalone `act` calls with the same
   // (provider, deskId, idempotencyKey).
   private readonly inFlightActs = new Map<string, Promise<void>>();
@@ -600,10 +604,22 @@ export class DeskManager {
     }
   }
 
+  private wrapperGenerationOf(pluginName: string): number {
+    return this.wrapperGenerations.get(pluginName) ?? 0;
+  }
+
+  private bumpWrapperGeneration(pluginName: string): void {
+    this.wrapperGenerations.set(
+      pluginName,
+      (this.wrapperGenerations.get(pluginName) ?? 0) + 1,
+    );
+  }
+
   private dropWrappedBackend(pluginName: string): void {
     const existing = this.wrappedBackends.get(pluginName);
     if (!existing) return;
     this.wrappedBackends.delete(pluginName);
+    this.bumpWrapperGeneration(pluginName);
     existing.controller.abort();
   }
 
@@ -765,15 +781,19 @@ export class DeskManager {
   ): Promise<DeskActResult> {
     const call: DeskAction = { ...action };
     const leaseGen = this.leaseGenerationOf(pluginName, run.request.deskId);
+    // Resolve active backend first so wrapperGeneration reflects any reload.
+    this.activeBackendOf(pluginName);
+    const wrapperGen = this.wrapperGenerationOf(pluginName);
     this.callEpochs.set(call, this.epoch.signal);
     this.callerSignals.set(call, options.signal);
     this.callTrackers.set(call, options.track);
     this.callLeaseGenerations.set(call, leaseGen);
+    this.callWrapperGenerations.set(call, wrapperGen);
     if (options.appScope) this.appScopes.set(call, options.appScope);
     if (options.admit) this.admissions.set(call, options.admit);
     const guarded = await run.act(call, step);
     const result =
-      this.withinScope(guarded, call, options.appScope, leaseGen) ??
+      this.withinScope(guarded, call, options.appScope, leaseGen, wrapperGen) ??
       scopeChanged();
     if (!LOOK_ACTIONS.has(action.type)) {
       this.host?.audit?.emit("desk.act", {
@@ -1134,6 +1154,7 @@ export class DeskManager {
         wrapped,
         controller,
       });
+      this.bumpWrapperGeneration(pluginName);
       return wrapped;
     } catch (err) {
       controller.abort();
@@ -1357,12 +1378,13 @@ export class DeskManager {
       ...(appScope ? { appScope } : {}),
       ...(admit ? { [ADMIT_TAG]: admit } : {}),
     };
-    // Tagged with the scope and lease it ran under, so the guard's stored copy
-    // carries it (`withinScope`) and cannot replay across scopes or leases.
+    // Tagged with the scope, lease, and wrapper generation it ran under, so
+    // the guard's stored copy (`withinScope`) cannot replay across them.
     const signature = scopeSignature(
       action,
       appScope,
       this.callLeaseGenerations.get(action) ?? "",
+      this.callWrapperGenerations.get(action) ?? 0,
     );
     if (action.type === "screenshot") {
       this.topLevelScreenshots.add(action);
@@ -1399,6 +1421,7 @@ export class DeskManager {
   private preActRefusal(
     request: DeskActRequest,
     admit: (() => string | null) | undefined,
+    signal: AbortSignal | undefined,
   ): DeskActResult | null {
     if (this.killSwitchEngaged) {
       return deskResultFor(
@@ -1430,6 +1453,16 @@ export class DeskManager {
           ok: false,
           provenance: "UNTRUSTED",
           error: { code: "LOCAL_CONSENT_OFF", message: refusedBy },
+        },
+        request.deskContractVersion,
+      );
+    }
+    if (signal?.aborted) {
+      return deskResultFor(
+        {
+          ok: false,
+          provenance: "UNTRUSTED",
+          error: { code: "TIMEOUT", message: "the request was cancelled" },
         },
         request.deskContractVersion,
       );
@@ -1489,9 +1522,14 @@ export class DeskManager {
     if (options.appScope) this.appScopes.set(call.action, options.appScope);
     if (options.admit) this.admissions.set(call.action, options.admit);
 
-    // Check kill switch, remote control, and admission BEFORE advancing the
-    // fence so a refused request can never fence out or cancel live work.
-    const preWaitRefusal = this.preActRefusal(request, options.admit);
+    // Check kill switch, remote control, admission, and cancellation BEFORE
+    // advancing the fence so a refused or cancelled request can never fence
+    // out or cancel live work.
+    const preWaitRefusal = this.preActRefusal(
+      request,
+      options.admit,
+      options.signal,
+    );
     if (preWaitRefusal) {
       this.host?.audit?.emit("desk.act", {
         provider: pluginName,
@@ -1540,13 +1578,14 @@ export class DeskManager {
     }
 
     let leaseGen: string;
+    let wrapperGen: number;
     let guarded: DeskActResult;
     try {
-      // Enforce current kill switch, remote control, and admission BEFORE
-      // guard.act so an idempotent replay can never return cached observations
-      // (such as OCR text) after a stop or consent withdrawal.
+      // Enforce current kill switch, remote control, admission, and
+      // cancellation BEFORE guard.act so an idempotent replay can never return
+      // cached observations (such as OCR text) after a stop or consent withdrawal.
       await this.refreshSafety();
-      const early = this.preActRefusal(request, options.admit);
+      const early = this.preActRefusal(request, options.admit, options.signal);
       if (early) {
         this.host?.audit?.emit("desk.act", {
           provider: pluginName,
@@ -1567,8 +1606,12 @@ export class DeskManager {
         guard.raiseFence(request.deskId, parsedToken);
         this.syncFenceAdvance(pluginName, request.deskId, currentFence);
       }
+      // Refresh active wrapper first so wrapperGen reflects any reload/unload.
+      this.activeBackendOf(pluginName);
       leaseGen = this.leaseGenerationOf(pluginName, request.deskId);
+      wrapperGen = this.wrapperGenerationOf(pluginName);
       this.callLeaseGenerations.set(call.action, leaseGen);
+      this.callWrapperGenerations.set(call.action, wrapperGen);
       this.standaloneFenceSignals.set(
         call.action,
         this.deskFenceSignal(pluginName, request.deskId),
@@ -1583,6 +1626,7 @@ export class DeskManager {
       call.action,
       options.appScope,
       leaseGen,
+      wrapperGen,
     );
     const result = inScope ?? scopeChanged();
     // Audit the decision, never the payload: no typed text, file content,
@@ -1613,11 +1657,17 @@ export class DeskManager {
     action: DeskAction,
     appScope: DeskAppScope | undefined,
     leaseGeneration: string,
+    wrapperGeneration: number,
   ): DeskActResult | null {
     const tagged = result as DeskActResult & { [SCOPE_TAG]?: string };
     const made = tagged[SCOPE_TAG];
     if (made === undefined) return result;
-    if (made !== scopeSignature(action, appScope, leaseGeneration)) return null;
+    if (
+      made !==
+      scopeSignature(action, appScope, leaseGeneration, wrapperGeneration)
+    ) {
+      return null;
+    }
     const plain: DeskActResult & { [SCOPE_TAG]?: string } = { ...tagged };
     delete plain[SCOPE_TAG];
     return plain;
