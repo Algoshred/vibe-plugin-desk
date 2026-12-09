@@ -286,6 +286,18 @@ export function projectProviderCapabilities(
   return mergeAdditiveCapabilities(undefined, rawCaps);
 }
 
+function cloneWindowBinding(
+  binding: DeskWindowBinding,
+): Readonly<DeskWindowBinding> {
+  return Object.freeze({
+    app: binding.app,
+    processName: binding.processName,
+    ...(binding.windowTitle !== undefined
+      ? { windowTitle: binding.windowTitle }
+      : {}),
+  });
+}
+
 function sameWindowBinding(
   a: DeskWindowBinding | undefined,
   b: DeskWindowBinding | undefined,
@@ -602,24 +614,36 @@ export function wrapWithVision(
 ): DeskBackend {
   const extras = rawBackend as DeskBackend & ProviderExtras;
   const eligible = supportsVisionCaptureCheck(rawBackend);
-  const activeAtomicWindows = new Map<string, DeskWindowBinding[]>();
+  const activeAtomicWindows = new Map<
+    string,
+    Array<Readonly<DeskWindowBinding>>
+  >();
   const withTrackedAtomicWindow = async <T>(
     deskKey: string,
     action: DeskAction,
-    run: () => Promise<T>,
+    run: (safeAction: DeskAction) => Promise<T>,
   ): Promise<T> => {
-    const expectedBinding =
-      action.type === "type" ? action.expectedWindow : undefined;
-    if (expectedBinding === undefined) return run();
+    if (action.type !== "type" || action.expectedWindow === undefined) {
+      return run(action);
+    }
+    const expectedBinding = action.expectedWindow;
+    // Freeze a private immutable snapshot so an in-place mutation of
+    // `action.expectedWindow` inside `desk-vision` can never alter what the
+    // adapter validates against or forwards to `rawBackend.act` (HIGH-3).
+    const snapshot = cloneWindowBinding(expectedBinding);
+    const isolatedAction: DeskAction = {
+      ...action,
+      expectedWindow: { ...snapshot },
+    };
     const stack = activeAtomicWindows.get(deskKey) ?? [];
-    stack.push(expectedBinding);
+    stack.push(snapshot);
     activeAtomicWindows.set(deskKey, stack);
     try {
-      return await run();
+      return await run(isolatedAction);
     } finally {
       const current = activeAtomicWindows.get(deskKey);
       if (current) {
-        const idx = current.lastIndexOf(expectedBinding);
+        const idx = current.lastIndexOf(snapshot);
         if (idx >= 0) current.splice(idx, 1);
         if (current.length === 0) activeAtomicWindows.delete(deskKey);
       }
@@ -755,6 +779,19 @@ export function wrapWithVision(
                   "the desk provider changed and cannot enforce expectedWindow on type",
               },
             };
+          }
+          if (requiredBinding !== undefined) {
+            // Forward fresh copies of the verified immutable snapshot on BOTH
+            // action and context so rawBackend never observes a mutated object (HIGH-3).
+            const verifiedAction: DeskAction = {
+              ...action,
+              expectedWindow: { ...requiredBinding },
+            };
+            const verifiedContext = {
+              ...rawContext,
+              expectedWindow: { ...requiredBinding },
+            };
+            return rawBackend.act(verifiedAction, verifiedContext);
           }
         }
         return rawBackend.act(action, rawContext);
@@ -917,8 +954,8 @@ export function wrapWithVision(
           }
         : {}),
       act: (action, context) =>
-        withTrackedAtomicWindow(context.deskId, action, () =>
-          wrapped.act(action, context),
+        withTrackedAtomicWindow(context.deskId, action, (safeAction) =>
+          wrapped.act(safeAction, context),
         ),
     };
     return forwarded;
@@ -1057,12 +1094,15 @@ export function wrapWithVision(
       const signal = options.wrapperSignal
         ? AbortSignal.any([context.signal, options.wrapperSignal])
         : context.signal;
-      const result = await withTrackedAtomicWindow(scopedDeskId, action, () =>
-        inner.act(rewritten.action, {
-          ...context,
-          deskId: scopedDeskId,
-          signal,
-        }),
+      const result = await withTrackedAtomicWindow(
+        scopedDeskId,
+        rewritten.action,
+        (safeAction) =>
+          inner.act(safeAction, {
+            ...context,
+            deskId: scopedDeskId,
+            signal,
+          }),
       );
       if (
         options.wrapperSignal?.aborted ||

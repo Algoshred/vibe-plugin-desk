@@ -495,6 +495,13 @@ export class DeskManager {
   private readonly pendingIndicatorClears = new Set<
     DeskBackend & DeskSafetyHooks
   >();
+  // Serializes asynchronous `showRecording` clear/show transitions per backend
+  // so an in-flight clear from a prior recording can never apply after a newer
+  // recording shows its indicator (HIGH-2).
+  private readonly indicatorChains = new WeakMap<
+    DeskBackend & DeskSafetyHooks,
+    Promise<void>
+  >();
   // Shared capture suppression state (P2-17c / DR4): prevents both job
   // screenshots and live-view frames from capturing during secret steps.
   private readonly captureSuppressionCounts = new Map<string, number>();
@@ -580,6 +587,33 @@ export class DeskManager {
       ? AbortSignal.any([options.signal, this.epoch.signal, timeout])
       : AbortSignal.any([this.epoch.signal, timeout]);
     if (signal.aborted) return false;
+    // Wait for any in-flight clear/update on this exact backend to settle
+    // within the startup budget before showing the new indicator so an older
+    // async clear can never hide the new recording's overlay (HIGH-2).
+    const prior = this.indicatorChains.get(backend);
+    if (prior) {
+      let onPriorAbort: (() => void) | undefined;
+      const priorSettled = await new Promise<boolean>((resolve) => {
+        if (signal.aborted) {
+          resolve(false);
+          return;
+        }
+        onPriorAbort = () => resolve(false);
+        signal.addEventListener("abort", onPriorAbort, { once: true });
+        prior.then(
+          () => resolve(!signal.aborted),
+          () => resolve(false),
+        );
+      }).finally(() => {
+        if (onPriorAbort) signal.removeEventListener("abort", onPriorAbort);
+      });
+      if (!priorSettled || signal.aborted) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} still had a pending recording indicator clear; refusing startup`,
+        );
+        return false;
+      }
+    }
     let rawReturn: void | Promise<void>;
     try {
       rawReturn = backend.showRecording(parsed.value);
@@ -606,6 +640,18 @@ export class DeskManager {
       });
       return true;
     }
+    const showPromise = Promise.resolve(rawReturn).then(
+      () => undefined,
+      () => undefined,
+    );
+    const chainedShow = (this.indicatorChains.get(backend) ?? Promise.resolve())
+      .then(() => showPromise)
+      .finally(() => {
+        if (this.indicatorChains.get(backend) === chainedShow) {
+          this.indicatorChains.delete(backend);
+        }
+      });
+    this.indicatorChains.set(backend, chainedShow);
     let onAbort: (() => void) | undefined;
     const outcome = await new Promise<"ok" | "aborted" | "rejected">(
       (resolve) => {
@@ -651,7 +697,7 @@ export class DeskManager {
         typeof (ret as PromiseLike<unknown>).then === "function"
       ) {
         this.pendingIndicatorClears.add(target);
-        void Promise.resolve(ret).then(
+        const clearDone = Promise.resolve(ret).then(
           () => {
             this.pendingIndicatorClears.delete(target);
           },
@@ -661,6 +707,16 @@ export class DeskManager {
             );
           },
         );
+        const chainedClear = (
+          this.indicatorChains.get(target) ?? Promise.resolve()
+        )
+          .then(() => clearDone)
+          .finally(() => {
+            if (this.indicatorChains.get(target) === chainedClear) {
+              this.indicatorChains.delete(target);
+            }
+          });
+        this.indicatorChains.set(target, chainedClear);
       } else {
         this.pendingIndicatorClears.delete(target);
       }
