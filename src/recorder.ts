@@ -45,11 +45,15 @@
  * recording and one pick run on a machine at a time. Nothing is recorded in
  * the audit trail but ids, kinds and counts.
  */
-import type {
-  DeskAction,
-  DeskActResult,
-  DeskBounds,
-  DeskMatch,
+import {
+  type DeskAction,
+  type DeskActResult,
+  type DeskBounds,
+  type DeskMatch,
+  type DeskProviderRecordInput,
+  type DeskRecordingState,
+  parseDeskProviderRecordInput,
+  resolveDeskFieldSecret,
 } from "@vibecontrols/plugin-sdk/desk";
 import type { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
@@ -59,7 +63,6 @@ import type {
   DeskAppScope,
   DeskManager,
   DeskPoint,
-  DeskRecordInput,
 } from "./manager.js";
 import {
   boxAround,
@@ -71,7 +74,7 @@ import {
 import { RecordingMask, type TypedField } from "./record-mask.js";
 import { DeskRemoteError, ID, isRecord, parseRequester } from "./requester.js";
 import { SELF_MASKING_KINDS } from "./run.js";
-import type { DeskRequester, DeskSafety } from "./safety.js";
+import { appAllowed, type DeskRequester, type DeskSafety } from "./safety.js";
 import type { SubjectRef } from "./subjects.js";
 
 export const RECORDER_LIMITS = {
@@ -226,6 +229,8 @@ interface Recording {
   pending: PendingText | null;
   lastTarget: DeskMatch | null;
   lastApp: string | null;
+  lastWindowTitle: string | null;
+  inFlightTakeover: Array<{ fp: string }>;
   queue: Array<{ envelope: RecordEnvelope; bytes: number }>;
   queueBytes: number;
   mask: RecordingMask;
@@ -389,12 +394,53 @@ function keysOf(
   return names;
 }
 
+function takeoverFingerprint(action: DeskAction): string | null {
+  switch (action.type) {
+    case "click":
+      if (action.target.by !== "point") return null;
+      return `pointer:${Math.round(action.target.x)}:${Math.round(action.target.y)}:${action.button === "right" ? "right" : "left"}:${action.count === 2 ? 2 : 1}`;
+    case "type":
+      return `text:${action.text}`;
+    case "key":
+      return `key:${action.keys.map((k) => k.toLowerCase()).join("+")}`;
+    default:
+      return null;
+  }
+}
+
+function recordInputFingerprint(input: DeskProviderRecordInput): string | null {
+  switch (input.kind) {
+    case "pointer":
+      return `pointer:${Math.round(input.x)}:${Math.round(input.y)}:${input.button}:${input.count === 2 ? 2 : 1}`;
+    case "text":
+      return `text:${input.text}`;
+    case "key":
+      return `key:${input.keys.map((k) => k.toLowerCase()).join("+")}`;
+    case "window":
+      return null;
+  }
+}
+
+function recordingIndicatorState(r: Recording): DeskRecordingState {
+  const holderKind = isSubject(r.requester) ? "workflow" : "steward";
+  return {
+    recordingId: r.id,
+    label:
+      holderKind === "workflow"
+        ? "FluidGrids recording — Stop"
+        : "Steward recording — Stop",
+    since: r.startedAt,
+    holderKind,
+  };
+}
+
 export class DeskRecorder {
   private readonly limits: RecorderLimits;
   private readonly now: () => number;
   private recording: Recording | null = null;
   private readonly ended = new Map<string, RecordingSummary>();
   private pick: Pick | null = null;
+  private pickAbort: AbortController | null = null;
   private picking = false;
   private untap: (() => void) | null = null;
   private stopped = false;
@@ -535,6 +581,8 @@ export class DeskRecorder {
       pending: null,
       lastTarget: null,
       lastApp: null,
+      lastWindowTitle: null,
+      inFlightTakeover: [],
       queue: [],
       queueBytes: 0,
       mask: new RecordingMask({
@@ -551,7 +599,7 @@ export class DeskRecorder {
       let stop: (() => void) | null;
       try {
         stop = this.options.manager.watchRecordInput(provider, (input) =>
-          this.take(recording, input),
+          this.takeLocal(recording, input),
         );
       } catch (err) {
         return refuse(
@@ -563,6 +611,20 @@ export class DeskRecorder {
     }
     this.recording = recording;
     this.syncTap();
+    const killSignal = this.options.manager.killSignal();
+    const onKill = () => void this.end(recording, "kill_switch");
+    if (killSignal.aborted) {
+      await this.end(recording, "kill_switch");
+      return refuse("KILL_SWITCH", "the kill switch is engaged");
+    }
+    this.options.manager.showRecording(
+      provider,
+      recordingIndicatorState(recording),
+    );
+    killSignal.addEventListener("abort", onKill, { once: true });
+    recording.unsubscribe.push(() =>
+      killSignal.removeEventListener("abort", onKill),
+    );
     recording.timer = setInterval(
       () => void this.tick(recording),
       this.limits.tickMs,
@@ -611,6 +673,7 @@ export class DeskRecorder {
   stopAll(): void {
     this.stopped = true;
     if (this.recording) void this.end(this.recording, "plugin_stopped");
+    this.pickAbort?.abort();
     this.pick?.resolve(null);
     this.untap?.();
     this.untap = null;
@@ -680,12 +743,61 @@ export class DeskRecorder {
     if (wanted && !this.untap) {
       this.untap = this.options.manager.tapInput({
         intercept: (provider, action) => this.intercept(provider, action),
+        beforeApply: (provider, action) => this.beforeApply(provider, action),
         applied: (provider, action) => this.applied(provider, action),
       });
     } else if (!wanted && this.untap) {
       this.untap();
       this.untap = null;
     }
+  }
+
+  /** Track an in-flight takeover action to deduplicate synthetic native echoes. */
+  private beforeApply(
+    provider: string,
+    action: DeskAction,
+  ): (() => void) | void {
+    const r = this.recording;
+    if (
+      !r ||
+      r.ended ||
+      r.closing ||
+      r.provider !== provider ||
+      !r.sources.includes("takeover") ||
+      !r.sources.includes("local")
+    ) {
+      return;
+    }
+    const fp = takeoverFingerprint(action);
+    if (!fp) return;
+    const entry = { fp };
+    r.inFlightTakeover.push(entry);
+    return () => {
+      const idx = r.inFlightTakeover.indexOf(entry);
+      if (idx >= 0) r.inFlightTakeover.splice(idx, 1);
+    };
+  }
+
+  /** Validate and deduplicate a native local user input event from `onRecordInput`. */
+  private takeLocal(r: Recording, rawInput: unknown): void {
+    if (r.ended || r.closing) return;
+    const parsed = parseDeskProviderRecordInput(rawInput);
+    if (!parsed.ok) {
+      r.dropped += 1;
+      this.options.log?.warn(
+        `desk recorder dropped malformed local input: ${parsed.error}`,
+      );
+      return;
+    }
+    const fp = recordInputFingerprint(parsed.value);
+    if (fp !== null && r.inFlightTakeover.length > 0) {
+      const idx = r.inFlightTakeover.findIndex((e) => e.fp === fp);
+      if (idx >= 0) {
+        r.inFlightTakeover.splice(idx, 1);
+        return;
+      }
+    }
+    this.take(r, parsed.value);
   }
 
   /** Takeover input that ran on the desk: the recording hears it. */
@@ -716,7 +828,7 @@ export class DeskRecorder {
   }
 
   /** Queue one input for capture, in order; drop it when too much waits. */
-  private take(r: Recording, input: DeskRecordInput): void {
+  private take(r: Recording, input: DeskProviderRecordInput): void {
     if (r.ended) return;
     if (r.backlog >= this.limits.backlog) {
       r.dropped += 1;
@@ -736,16 +848,62 @@ export class DeskRecorder {
       });
   }
 
-  private async capture(r: Recording, input: DeskRecordInput): Promise<void> {
+  private async capture(
+    r: Recording,
+    input: DeskProviderRecordInput,
+  ): Promise<void> {
+    if (input.kind === "window") {
+      if (
+        r.apps !== null &&
+        !appAllowed(
+          { apps: r.apps },
+          {
+            name: input.app,
+            ...(input.processName ? { bundleId: input.processName } : {}),
+          },
+        )
+      ) {
+        r.pending = null;
+        r.lastTarget = null;
+        r.lastApp = null;
+        r.lastWindowTitle = null;
+        r.outside += 1;
+        return;
+      }
+      await this.flushText(r);
+      r.lastTarget = null;
+      if (!(await this.visible(r))) {
+        r.pending = null;
+        r.lastApp = null;
+        r.lastWindowTitle = null;
+        return;
+      }
+      const title = input.title?.trim() || null;
+      if (
+        r.lastApp !== null &&
+        r.lastApp.toLowerCase() === input.app.toLowerCase() &&
+        r.lastWindowTitle === title
+      ) {
+        return;
+      }
+      r.lastApp = input.app;
+      r.lastWindowTitle = title;
+      this.emit(r, {
+        kind: "window",
+        at: input.at ?? this.at(),
+        window: {
+          app: r.mask.scrub(input.app),
+          ...(title ? { title: r.mask.scrub(title) } : {}),
+        },
+      });
+      return;
+    }
     if (input.kind === "text") {
       await this.addText(
         r,
         input.text,
-        input.secret === true
-          ? "secret"
-          : input.secret === false
-            ? "plain"
-            : "unknown",
+        resolveDeskFieldSecret(input),
+        input.at,
       );
       return;
     }
@@ -753,7 +911,7 @@ export class DeskRecorder {
       const keys = keysOf(input.keys, this.limits);
       if (keys === null) return;
       if (!Array.isArray(keys)) {
-        await this.addText(r, keys.text, "unknown");
+        await this.addText(r, keys.text, "unknown", input.at);
         return;
       }
       await this.flushText(r);
@@ -762,7 +920,7 @@ export class DeskRecorder {
       r.lastTarget = null;
       if (!(await this.visible(r))) return;
       await this.windowChange(r);
-      this.emit(r, { kind: "key", at: this.at(), keys });
+      this.emit(r, { kind: "key", at: input.at ?? this.at(), keys });
       return;
     }
     await this.flushText(r);
@@ -790,7 +948,7 @@ export class DeskRecorder {
     r.lastTarget = match;
     this.emit(r, {
       kind: "pointer",
-      at: this.at(),
+      at: input.at ?? this.at(),
       point,
       button: input.button,
       ...(input.count === 2 ? { count: 2 as const } : {}),
@@ -809,6 +967,7 @@ export class DeskRecorder {
     r: Recording,
     text: string,
     field: TypedField,
+    at?: string,
   ): Promise<void> {
     if (text.length === 0) return;
     if (!(await this.visible(r))) {
@@ -823,14 +982,14 @@ export class DeskRecorder {
     } else {
       r.pending = {
         text,
-        at: this.at(),
+        at: at ?? this.at(),
         since: this.now(),
         target: r.lastTarget,
         field,
       };
     }
     if (r.pending!.text.length >= this.limits.textChars) {
-      void this.queueFlush(r);
+      await this.flushText(r);
     }
   }
 
@@ -882,9 +1041,12 @@ export class DeskRecorder {
     }
     if (!active) return;
     const app = active.bundleId ?? active.name;
-    if (app === r.lastApp) return;
+    if (r.lastApp !== null && r.lastApp.toLowerCase() === app.toLowerCase()) {
+      return;
+    }
     r.lastApp = app;
     const title = await this.focusedTitle(r, active.name, active.bundleId);
+    r.lastWindowTitle = title;
     this.emit(r, {
       kind: "window",
       at: this.at(),
@@ -1130,24 +1292,38 @@ export class DeskRecorder {
     r: Recording,
     reason: RecordingEndReason,
   ): Promise<RecordingSummary> {
-    if (reason === "stopped") {
-      // A stop asked for keeps what was shown before it, waiting at most one
-      // look's time for the captures still running, so it answers in time.
-      // Any other end drops what was not captured yet.
-      await Promise.race([
-        r.chain.catch(() => undefined),
-        Bun.sleep(this.limits.lookMs),
-      ]);
+    try {
+      if (reason === "stopped") {
+        // A stop asked for keeps what was shown before it, waiting at most one
+        // look's time for the captures still running, so it answers in time.
+        // Any other end drops what was not captured yet.
+        await Promise.race([
+          r.chain.catch(() => undefined),
+          Bun.sleep(this.limits.lookMs),
+        ]);
+      }
+      r.closing = true;
+      if (reason === "stopped") {
+        await this.flushText(r).catch(() => undefined);
+      }
+    } finally {
+      r.closing = true;
+      r.ended = true;
+      r.pending = null;
+      r.inFlightTakeover.length = 0;
+      if (r.timer) clearInterval(r.timer);
+      r.timer = null;
+      for (const stop of r.unsubscribe.splice(0)) {
+        try {
+          stop();
+        } catch {
+          // Ignore individual unsubscribe failures so remaining cleanups run.
+        }
+      }
+      this.options.manager.showRecording(r.provider, null);
+      if (this.recording === r) this.recording = null;
+      this.syncTap();
     }
-    r.closing = true;
-    if (reason === "stopped") await this.flushText(r);
-    r.ended = true;
-    r.pending = null;
-    if (r.timer) clearInterval(r.timer);
-    r.timer = null;
-    for (const stop of r.unsubscribe.splice(0)) stop();
-    if (this.recording === r) this.recording = null;
-    this.syncTap();
     this.drain(r);
     // What the bridge never took is lost with the recording.
     r.dropped += r.queue.length;
@@ -1254,9 +1430,20 @@ export class DeskRecorder {
         );
       }
       const deadline = AbortSignal.timeout(waitMs);
-      const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
-      const point = named ?? (await this.waitForPoint(provider, stop));
+      const killSignal = this.options.manager.killSignal();
+      const stop = AbortSignal.any([
+        deadline,
+        killSignal,
+        ...(signal ? [signal] : []),
+      ]);
+      const point = named ?? (await this.waitForPoint(provider, waitMs, stop));
       if (!point) {
+        if (killSignal.aborted || this.options.manager.killSwitchEngaged) {
+          return refuse("KILL_SWITCH", "the kill switch is engaged");
+        }
+        if (this.stopped) {
+          return refuse("DESK_OFFLINE", "the desk plugin is stopping");
+        }
         return refuse(
           "TIMEOUT",
           signal?.aborted
@@ -1269,7 +1456,12 @@ export class DeskRecorder {
         requester,
         permit.revision,
       );
-      if (still) return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${still}`);
+      if (still) {
+        if (still === "kill_switch") {
+          return refuse("KILL_SWITCH", "the kill switch is engaged");
+        }
+        return refuse("LOCAL_CONSENT_OFF", `the pick ended: ${still}`);
+      }
       // The provider holds the app scope for the find below: a point in an
       // app off the list is refused there (safety.permitWatch).
       const found = await this.options.manager.inspect(
@@ -1356,17 +1548,67 @@ export class DeskRecorder {
   }
 
   /**
-   * The next point the person picks: the provider's own picker when it has
-   * one, else the next click of a takeover on the live view, which is taken
-   * so it never reaches the app.
+   * The next point the person picks: when the provider implements `pickPoint`,
+   * race native local click interception alongside live-view takeover click
+   * interception so either source wins and aborts the other cleanly; otherwise
+   * wait for the next live-view takeover click (swallowed so it never reaches
+   * the app).
    */
   private async waitForPoint(
     provider: string,
+    timeoutMs: number,
     signal: AbortSignal,
   ): Promise<DeskPoint | null> {
-    if (this.options.manager.picksPoints(provider)) {
-      return this.options.manager.pickPoint(provider, signal).catch(() => null);
+    if (signal.aborted) return null;
+    const race = new AbortController();
+    this.pickAbort = race;
+    const combined = AbortSignal.any([signal, race.signal]);
+    try {
+      if (!this.options.manager.picksPoints(provider)) {
+        return await this.waitForTakeoverClick(provider, combined);
+      }
+      return await new Promise<DeskPoint | null>((resolve) => {
+        let settled = false;
+        const finish = (point: DeskPoint | null) => {
+          if (settled) return;
+          settled = true;
+          race.abort();
+          resolve(point);
+        };
+        const takeoverPromise = this.waitForTakeoverClick(provider, combined);
+        void takeoverPromise.then((point) => {
+          if (point !== null) finish(point);
+          else if (combined.aborted) finish(null);
+        });
+        void this.options.manager
+          .pickPoint(provider, { timeoutMs, signal: combined })
+          .then(
+            (point) => {
+              // Native pickPoint resolved (a point, or null on cancel/timeout/invalid):
+              // settle the race and abort the takeover click listener.
+              finish(point);
+            },
+            (err: unknown) => {
+              // Native pickPoint failed to attach/threw: log and allow live-view
+              // takeover click interception to complete until clicked or aborted.
+              this.options.log?.warn(
+                `desk provider ${provider} native pickPoint failed, falling back to takeover click: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              if (combined.aborted) finish(null);
+            },
+          );
+      });
+    } finally {
+      race.abort();
+      if (this.pickAbort === race) this.pickAbort = null;
     }
+  }
+
+  /** Wait for the next takeover click on the live view, swallowed before the app sees it. */
+  private waitForTakeoverClick(
+    provider: string,
+    signal: AbortSignal,
+  ): Promise<DeskPoint | null> {
     return new Promise<DeskPoint | null>((resolve) => {
       const done = (point: DeskPoint | null) => {
         if (this.pick !== entry) return;

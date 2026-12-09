@@ -21,6 +21,7 @@ import type { HostServices } from "@vibecontrols/plugin-sdk/contract";
 import {
   DESK_V2_ACTION_TYPES,
   DESK_V2_TARGET_KINDS,
+  DESK_V3_LIMITS,
   type DeskAction,
   type DeskActError,
   type DeskActionType,
@@ -30,15 +31,26 @@ import {
   type DeskBackendResult,
   type DeskCapabilities,
   type DeskGuard,
+  type DeskIndicatorState,
+  type DeskPickPointOptions,
+  type DeskPickPointResult,
+  type DeskPoint,
   type DeskProviderCapabilities,
+  type DeskProviderRecordInput,
+  type DeskRecordingState,
   type DeskRunContext,
   type DeskRunHandle,
   type DeskRunRequest,
   type DeskRunStep,
   type DeskScriptExecutor,
   type DeskSession,
+  type DeskUserInput,
+  type DeskViewingState,
   createDeskGuard,
   deskResultFor,
+  parseDeskPickPointResult,
+  parseDeskProviderRecordInput,
+  parseDeskRecordingState,
 } from "@vibecontrols/plugin-sdk/desk";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
@@ -109,45 +121,19 @@ export interface DeskAppInfo {
   bundleId?: string;
 }
 
-/**
- * Input the person at the machine made with their own mouse or keyboard
- * (S-16567). Providers report only real input: never what they, or any other
- * program, injected (`SendInput`, XTEST, a takeover on the live-view stream).
- */
-export interface DeskUserInput {
-  kind: "pointer" | "keyboard";
-}
+export type {
+  DeskIndicatorState,
+  DeskPickPointOptions,
+  DeskPickPointResult,
+  DeskPoint,
+  DeskProviderRecordInput,
+  DeskRecordingState,
+  DeskUserInput,
+  DeskViewingState,
+};
 
-/**
- * The person's own input in detail, for the recorder (P2-04b). A provider
- * reports it through {@link DeskSafetyHooks.onRecordInput} only while a
- * recording listens, and, like {@link DeskUserInput}, never what it or any
- * other program injected.
- *
- * - `pointer`: a button press, in screen pixels. Moves are not reported.
- * - `key`: a key that types nothing (`Enter`, `Tab`, `F5`) or a combination
- *   with Ctrl, Alt or the system key (`["ctrl", "s"]`). Printable keys come
- *   as `text`.
- * - `text`: what the person typed, a few characters at a time. `secret` is
- *   true when the field in focus is a password field (UI Automation
- *   `IsPassword`, a secure text field): the text is then never sent.
- */
-export type DeskRecordInput =
-  | {
-      kind: "pointer";
-      x: number;
-      y: number;
-      button: "left" | "right" | "middle";
-      count?: 1 | 2;
-    }
-  | { kind: "key"; keys: string[] }
-  | { kind: "text"; text: string; secret?: boolean };
-
-/** A point on the screen, in screen pixels. */
-export interface DeskPoint {
-  x: number;
-  y: number;
-}
+/** Alias for {@link DeskProviderRecordInput} preserved for existing callers. */
+export type DeskRecordInput = DeskProviderRecordInput;
 
 /**
  * Takeover input from the live view, as the recorder and the picker see it
@@ -160,34 +146,15 @@ export interface DeskInputTap {
    * click on the element the person points at.
    */
   intercept?(provider: string, action: DeskAction): boolean;
+  /**
+   * Called right before a takeover action is dispatched to the provider and
+   * returns a cleanup callback invoked once dispatch completes. Lets the
+   * recorder suppress any synthetic echo a native hook might emit while the
+   * takeover call is in flight.
+   */
+  beforeApply?(provider: string, action: DeskAction): (() => void) | void;
   /** The provider ran the action and answered ok. */
   applied?(provider: string, action: DeskAction): void;
-}
-
-/**
- * What the "in control" indicator shows; null hides it. For a Steward,
- * `holderKind` is absent and the text is "Steward <stewardName> is in
- * control". For a FluidGrids subject (BOFF-18662), `stewardId` is the subject
- * key and `stewardName` the whole label ("FluidGrids workflow Invoices"), so
- * the text is "<stewardName> is in control".
- */
-export interface DeskIndicatorState {
-  stewardId: string;
-  stewardName: string;
-  /** ISO time the session started. */
-  since: string;
-  holderKind?: "workflow";
-}
-
-/**
- * Who is watching this screen over the bridge stream (S-16552a); null when
- * nobody is. Holder kinds only: never who the viewer is by name.
- */
-export interface DeskViewingState {
-  /** ISO time the first running stream started. */
-  since: string;
-  /** Holder kind of each running stream's viewer, at most one entry per kind. */
-  viewers: Array<"workflow" | "steward" | "person">;
 }
 
 /**
@@ -199,6 +166,30 @@ export interface DeskViewingState {
 const SCOPE_TAG: unique symbol = Symbol("desk.appScope");
 /** Key of the per-call admission re-check on a context passed into desk-vision. */
 const ADMIT_TAG: unique symbol = Symbol("desk.admit");
+/**
+ * Per-call metadata attached to the cloned action sent through `createDeskGuard`
+ * (own enumerable symbol so `{ ...action }` inside the SDK guard preserves it,
+ * and stripped before calling `backend.act` so providers never see it).
+ */
+const CALL_META_TAG: unique symbol = Symbol("desk.callMeta");
+
+interface CallMeta {
+  epoch?: AbortSignal;
+  callerSignal?: AbortSignal;
+  standaloneFenceSignal?: AbortSignal;
+  appScope?: DeskAppScope;
+  expectedWindow?: DesktopWindowBinding;
+  admit?: () => string | null;
+  tracker?: (ended: Promise<void>) => void;
+  leaseGeneration?: string;
+  wrapperGeneration?: number;
+}
+
+type TaggedDeskAction = DeskAction & { [CALL_META_TAG]?: CallMeta };
+
+function attachCallMeta(action: DeskAction, meta: CallMeta): TaggedDeskAction {
+  return { ...action, [CALL_META_TAG]: meta };
+}
 
 /**
  * Call the provider at once, right after the safety checks (no microtask gap in
@@ -317,20 +308,29 @@ export interface DeskSafetyHooks {
    * today's "in control" indicator.
    */
   showViewing?(state: DeskViewingState | null): void;
+  /**
+   * Show or hide the "being recorded" indicator (BOFF-19528, contract §17.5),
+   * independent of `showIndicator` and `showViewing`.
+   */
+  showRecording?(state: DeskRecordingState | null): void;
   onUserInput?(listener: (input: DeskUserInput) => void): () => void;
   /**
-   * The recorder (P2-04b): report the person's own input in detail
-   * ({@link DeskRecordInput}) until the returned function is called. The
-   * meta subscribes only while a recording on this provider runs.
+   * The recorder (P2-04b / BOFF-19528): report the person's own input in
+   * detail ({@link DeskProviderRecordInput}) until the returned function is
+   * called. The meta subscribes only while a recording on this provider runs.
    */
-  onRecordInput?(listener: (input: DeskRecordInput) => void): () => void;
+  onRecordInput?(
+    listener: (input: DeskProviderRecordInput) => void,
+  ): () => void;
   /**
-   * The picker (P2-04b): let the person point at one element on this screen
-   * and return where they clicked, in screen pixels, without passing the
-   * click on to the app under it. Null when they cancelled or `signal`
-   * aborted.
+   * The picker (P2-04b / BOFF-19528): let the person point at one element on
+   * this screen and return where they clicked, in signed virtual-desktop
+   * pixels, without passing the click on to the app under it. Null when they
+   * cancelled or `options.signal` / `options.timeoutMs` expired.
    */
-  pickPoint?(signal: AbortSignal): Promise<DeskPoint | null>;
+  pickPoint?(
+    options: DeskPickPointOptions,
+  ): Promise<DeskPickPointResult | null>;
   readonly enforcesAppScope?: boolean;
 }
 
@@ -438,15 +438,6 @@ export class DeskManager {
   private readonly deskSyncedFences = new Map<string, bigint>();
   private readonly wrapperGenerations = new Map<string, number>();
   private killGeneration = 0;
-  // Per-call fence abort signal for standalone `act` calls.
-  private readonly standaloneFenceSignals = new WeakMap<
-    DeskAction,
-    AbortSignal
-  >();
-  // Per-call lease & wrapper generation attached before guard execution so
-  // cached results cannot replay across leases, kill epochs, or vision reloads.
-  private readonly callLeaseGenerations = new WeakMap<DeskAction, string>();
-  private readonly callWrapperGenerations = new WeakMap<DeskAction, number>();
   // In-flight deduplication for concurrent standalone `act` calls with the same
   // (provider, deskId, idempotencyKey).
   private readonly inFlightActs = new Map<string, Promise<void>>();
@@ -469,34 +460,16 @@ export class DeskManager {
     string,
     { backend: DeskBackend; stop: () => void }
   >();
-  // Per-call cancellation from the caller (the bridge request). The guard
-  // passes the request's action object through to the backend unchanged, so
-  // the action identifies the call.
-  private readonly callerSignals = new WeakMap<DeskAction, AbortSignal>();
-  // The own-machine app scope of a call (BOFF-18156), keyed the same way.
-  private readonly appScopes = new WeakMap<DeskAction, DeskAppScope>();
-  // Optional desktop window binding attached to secret-typing calls (P2-17c).
-  private readonly expectedWindows = new WeakMap<
-    DeskAction,
-    DesktopWindowBinding
+  // Track which backend currently displays a recording indicator so clearing
+  // always reaches it even if the provider reloads or the manager stops.
+  private readonly activeRecordingIndicators = new Map<
+    string,
+    DeskBackend & DeskSafetyHooks
   >();
   // Shared capture suppression state (P2-17c / DR4): prevents both job
   // screenshots and live-view frames from capturing during secret steps.
   private readonly captureSuppressionCounts = new Map<string, number>();
   private readonly captureEpochs = new Map<string, number>();
-  // A last check right before the provider runs a call (the safety layer's
-  // "is this Steward's approval still the one that allowed it").
-  private readonly admissions = new WeakMap<DeskAction, () => string | null>();
-  // The kill switch epoch a call started under, keyed the same way: a kill
-  // pressed while the guard was still checking the call aborts it too
-  // (BOFF-18646).
-  private readonly callEpochs = new WeakMap<DeskAction, AbortSignal>();
-  // Told when the provider's own call ends, which can be after a cancelled
-  // call was answered.
-  private readonly callTrackers = new WeakMap<
-    DeskAction,
-    (ended: Promise<void>) => void
-  >();
   private observer: DeskRunObserver | null = null;
   // The recorder and the picker listen to takeover input (P2-04b).
   private readonly inputTaps = new Set<DeskInputTap>();
@@ -543,9 +516,71 @@ export class DeskManager {
     }
   }
 
+  /**
+   * Show or hide the "being recorded" indicator on a provider (BOFF-19528).
+   * Independent of `showIndicator` and `showViewing`. Providers without
+   * `showRecording` are skipped silently.
+   */
+  showRecording(pluginName: string, state: DeskRecordingState | null): void {
+    if (state !== null) {
+      const parsed = parseDeskRecordingState(state);
+      if (!parsed.ok) {
+        this.options.logger?.warn(
+          `refusing malformed recording indicator state for ${pluginName}: ${parsed.error}`,
+        );
+        return;
+      }
+      const backend = this.backendOf(pluginName) as
+        (DeskBackend & DeskSafetyHooks) | undefined;
+      if (typeof backend?.showRecording !== "function") return;
+      try {
+        backend.showRecording(parsed.value);
+        this.activeRecordingIndicators.set(pluginName, backend);
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} could not show the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+    const tracked = this.activeRecordingIndicators.get(pluginName);
+    this.activeRecordingIndicators.delete(pluginName);
+    const current = this.backendOf(pluginName) as
+      (DeskBackend & DeskSafetyHooks) | undefined;
+    const targets = new Set<DeskBackend & DeskSafetyHooks>();
+    if (tracked) targets.add(tracked);
+    if (current) targets.add(current);
+    for (const target of targets) {
+      if (typeof target.showRecording !== "function") continue;
+      try {
+        target.showRecording(null);
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} could not clear the recording indicator: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  /** Signal aborted immediately whenever the kill switch is engaged. */
+  killSignal(): AbortSignal {
+    return this.epoch.signal;
+  }
+
   /** Forget every guard. In-flight actions finish; new ones are refused. */
   stop(): void {
     this.stopped = true;
+    for (const [pluginName, backend] of this.activeRecordingIndicators) {
+      if (typeof backend.showRecording !== "function") continue;
+      try {
+        backend.showRecording(null);
+      } catch (err) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} could not clear the recording indicator on stop: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    this.activeRecordingIndicators.clear();
     this.guards.clear();
     for (const entry of this.wrappedBackends.values()) {
       entry.controller.abort();
@@ -848,21 +883,22 @@ export class DeskManager {
       track: (ended: Promise<void>) => void;
     },
   ): Promise<DeskActResult> {
-    const call: DeskAction = { ...action };
     const leaseGen = this.leaseGenerationOf(pluginName, run.request.deskId);
     // Resolve active backend first so wrapperGeneration reflects any reload.
     this.activeBackendOf(pluginName);
     const wrapperGen = this.wrapperGenerationOf(pluginName);
-    this.callEpochs.set(call, this.epoch.signal);
-    this.callerSignals.set(call, options.signal);
-    this.callTrackers.set(call, options.track);
-    this.callLeaseGenerations.set(call, leaseGen);
-    this.callWrapperGenerations.set(call, wrapperGen);
-    if (options.appScope) this.appScopes.set(call, options.appScope);
-    if (options.expectedWindow) {
-      this.expectedWindows.set(call, options.expectedWindow);
-    }
-    if (options.admit) this.admissions.set(call, options.admit);
+    const call = attachCallMeta(action, {
+      epoch: this.epoch.signal,
+      callerSignal: options.signal,
+      tracker: options.track,
+      leaseGeneration: leaseGen,
+      wrapperGeneration: wrapperGen,
+      ...(options.appScope ? { appScope: options.appScope } : {}),
+      ...(options.expectedWindow
+        ? { expectedWindow: options.expectedWindow }
+        : {}),
+      ...(options.admit ? { admit: options.admit } : {}),
+    });
     const guarded = await run.act(call, step);
     const result =
       this.withinScope(guarded, call, options.appScope, leaseGen, wrapperGen) ??
@@ -913,19 +949,28 @@ export class DeskManager {
   }
 
   /**
-   * Listen to the person's own input in detail on one provider (P2-04b).
-   * Null when the provider cannot report it. A listener that throws is
-   * ignored, so one bad event cannot stop the provider's reports.
+   * Listen to the person's own input in detail on one provider (P2-04b /
+   * BOFF-19528). Null when the provider cannot report it. Every incoming
+   * event is validated fail-closed via `parseDeskProviderRecordInput`; a
+   * malformed event or throwing listener is ignored so one bad event cannot
+   * stop the provider's reports.
    */
   watchRecordInput(
     pluginName: string,
-    listener: (input: DeskRecordInput) => void,
+    listener: (input: DeskProviderRecordInput) => void,
   ): (() => void) | null {
     const hooks = this.hooksOf(pluginName);
     if (typeof hooks?.onRecordInput !== "function") return null;
-    const stop = hooks.onRecordInput((input) => {
+    const stop = hooks.onRecordInput((rawInput: unknown) => {
+      const parsed = parseDeskProviderRecordInput(rawInput);
+      if (!parsed.ok) {
+        this.options.logger?.warn(
+          `desk provider ${pluginName} emitted malformed record input: ${parsed.error}`,
+        );
+        return;
+      }
       try {
-        listener(input);
+        listener(parsed.value);
       } catch (err) {
         this.options.logger?.warn(
           `desk recorder could not take an input event: ${err instanceof Error ? err.message : String(err)}`,
@@ -941,26 +986,40 @@ export class DeskManager {
     };
   }
 
-  /** Ask the provider for the point the person picks (P2-04b); null if it cannot. */
+  /**
+   * Ask the provider for the point the person picks (P2-04b / BOFF-19528);
+   * null if it cannot, timed out, was aborted, or returned invalid data.
+   */
   async pickPoint(
     pluginName: string,
-    signal: AbortSignal,
+    options: DeskPickPointOptions | AbortSignal,
   ): Promise<DeskPoint | null> {
     const hooks = this.hooksOf(pluginName);
     if (typeof hooks?.pickPoint !== "function") return null;
-    const picked = await hooks.pickPoint(
-      AbortSignal.any([signal, this.epoch.signal]),
+    const rawTimeoutMs =
+      options instanceof AbortSignal
+        ? DESK_V3_LIMITS.pickTimeoutDefaultMs
+        : options.timeoutMs;
+    if (!Number.isFinite(rawTimeoutMs) || rawTimeoutMs <= 0) return null;
+    const timeoutMs = Math.min(
+      Math.round(rawTimeoutMs),
+      DESK_V3_LIMITS.pickTimeoutMaxMs,
     );
-    if (
-      !picked ||
-      !Number.isFinite(picked.x) ||
-      !Number.isFinite(picked.y) ||
-      picked.x < 0 ||
-      picked.y < 0
-    ) {
+    const callerSignal =
+      options instanceof AbortSignal ? options : options.signal;
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, this.epoch.signal])
+      : this.epoch.signal;
+    const picked = await hooks.pickPoint({ timeoutMs, signal });
+    if (picked === null || picked === undefined) return null;
+    const parsed = parseDeskPickPointResult(picked);
+    if (!parsed.ok) {
+      this.options.logger?.warn(
+        `desk provider ${pluginName} returned malformed pickPoint result: ${parsed.error}`,
+      );
       return null;
     }
-    return { x: Math.round(picked.x), y: Math.round(picked.y) };
+    return { x: parsed.value.x, y: parsed.value.y };
   }
 
   /** Hear takeover input on the live view (P2-04b). Returns the function that stops. */
@@ -1045,13 +1104,13 @@ export class DeskManager {
         `desk provider '${pluginName}' cannot ${action.type}`,
       );
     }
-    const call: DeskAction = { ...action };
     const timeout = AbortSignal.timeout(options.timeoutMs);
-    this.callerSignals.set(
-      call,
-      options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
-    );
-    if (options.appScope) this.appScopes.set(call, options.appScope);
+    const call = attachCallMeta(action, {
+      callerSignal: options.signal
+        ? AbortSignal.any([timeout, options.signal])
+        : timeout,
+      ...(options.appScope ? { appScope: options.appScope } : {}),
+    });
     try {
       const result = await this.runCancellable(backend, call, {
         deskId,
@@ -1394,12 +1453,15 @@ export class DeskManager {
     action: DeskAction,
     context: Parameters<DeskBackend["act"]>[1],
   ): Promise<DeskBackendResult> {
-    const epoch = this.callEpochs.get(action) ?? this.epoch.signal;
-    const caller = this.callerSignals.get(action);
-    const fenceSignal = this.standaloneFenceSignals.get(action);
-    const appScope = this.appScopes.get(action);
-    const expectedWindow = this.expectedWindows.get(action);
-    const admit = this.admissions.get(action);
+    const meta = (action as TaggedDeskAction)[CALL_META_TAG];
+    const cleanAction: TaggedDeskAction = { ...action };
+    delete cleanAction[CALL_META_TAG];
+    const epoch = meta?.epoch ?? this.epoch.signal;
+    const caller = meta?.callerSignal;
+    const fenceSignal = meta?.standaloneFenceSignal;
+    const appScope = meta?.appScope;
+    const expectedWindow = meta?.expectedWindow ?? context.expectedWindow;
+    const admit = meta?.admit;
     const signals = [
       context.signal,
       epoch,
@@ -1488,16 +1550,16 @@ export class DeskManager {
     // Tagged with the scope, lease, and wrapper generation it ran under, so
     // the guard's stored copy (`withinScope`) cannot replay across them.
     const signature = scopeSignature(
-      action,
+      cleanAction,
       appScope,
-      this.callLeaseGenerations.get(action) ?? "",
-      this.callWrapperGenerations.get(action) ?? 0,
+      meta?.leaseGeneration ?? "",
+      meta?.wrapperGeneration ?? 0,
     );
-    if (action.type === "screenshot") {
-      this.topLevelScreenshots.add(action);
+    if (cleanAction.type === "screenshot") {
+      this.topLevelScreenshots.add(cleanAction);
     }
-    const call = dispatch(backend, action, scoped);
-    this.callTrackers.get(action)?.(
+    const call = dispatch(backend, cleanAction, scoped);
+    meta?.tracker?.(
       call.then(
         () => undefined,
         () => undefined,
@@ -1595,12 +1657,21 @@ export class DeskManager {
         error: { code: "DESK_OFFLINE", message: "the desk plugin is stopping" },
       };
     }
-    // One action object per call: the per-call state below is keyed by it, so
-    // a caller that reuses an action object never hands one call's scope,
-    // signal or admission to another (BOFF-18393).
-    const call: DeskActRequest = { ...request, action: { ...request.action } };
-    // Taken before any await, so a kill pressed from here on aborts the call.
-    this.callEpochs.set(call.action, this.epoch.signal);
+    // One action object per call: the per-call metadata below is attached to
+    // it via a private symbol, so a caller that reuses an action object never
+    // hands one call's scope, signal or admission to another (BOFF-18393), and
+    // shallow clones inside `createDeskGuard` preserve the metadata.
+    const callMeta: CallMeta = {
+      // Taken before any await, so a kill pressed from here on aborts the call.
+      epoch: this.epoch.signal,
+      ...(options.signal ? { callerSignal: options.signal } : {}),
+      ...(options.appScope ? { appScope: options.appScope } : {}),
+      ...(options.admit ? { admit: options.admit } : {}),
+    };
+    const call: DeskActRequest = {
+      ...request,
+      action: attachCallMeta(request.action, callMeta),
+    };
     const pluginName = await this.resolveProviderName(provider);
     await this.refreshSafety();
     // A single action never lands in the middle of a running script.
@@ -1650,9 +1721,6 @@ export class DeskManager {
         request.deskContractVersion,
       );
     }
-    if (options.signal) this.callerSignals.set(call.action, options.signal);
-    if (options.appScope) this.appScopes.set(call.action, options.appScope);
-    if (options.admit) this.admissions.set(call.action, options.admit);
 
     // Check kill switch, remote control, admission, and cancellation BEFORE
     // advancing the fence so a refused or cancelled request can never fence
@@ -1771,11 +1839,11 @@ export class DeskManager {
       this.activeBackendOf(pluginName);
       leaseGen = this.leaseGenerationOf(pluginName, request.deskId);
       wrapperGen = this.wrapperGenerationOf(pluginName);
-      this.callLeaseGenerations.set(call.action, leaseGen);
-      this.callWrapperGenerations.set(call.action, wrapperGen);
-      this.standaloneFenceSignals.set(
-        call.action,
-        this.deskFenceSignal(pluginName, request.deskId),
+      callMeta.leaseGeneration = leaseGen;
+      callMeta.wrapperGeneration = wrapperGen;
+      callMeta.standaloneFenceSignal = this.deskFenceSignal(
+        pluginName,
+        request.deskId,
       );
       guarded = await guard.act(call);
       if (
@@ -1942,12 +2010,16 @@ export class DeskManager {
       );
     }
     const timeout = AbortSignal.timeout(options.timeoutMs);
-    const action: DeskAction = { type: "screenshot" };
     // Registered as the caller's signal so a backend that ignores its signal
     // is still answered TIMEOUT when the frame budget runs out.
-    this.callerSignals.set(action, timeout);
-    // The bridge view of an own machine shows only the session's apps.
-    if (options.appScope) this.appScopes.set(action, options.appScope);
+    const action = attachCallMeta(
+      { type: "screenshot" },
+      {
+        callerSignal: timeout,
+        // The bridge view of an own machine shows only the session's apps.
+        ...(options.appScope ? { appScope: options.appScope } : {}),
+      },
+    );
     try {
       const result = await this.runCancellable(backend, action, {
         deskId,
@@ -2089,16 +2161,26 @@ export class DeskManager {
       }
       if (taken) return { ok: true, provenance: "UNTRUSTED" };
     }
-    const call: DeskAction = { ...action };
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const caller = options.signal
       ? AbortSignal.any([timeout, options.signal])
       : timeout;
     // Registered as the caller's signal so a backend that ignores its signal
     // is still answered when the stream ends or the input times out.
-    this.callerSignals.set(call, caller);
-    if (options.appScope) this.appScopes.set(call, options.appScope);
-    if (options.admit) this.admissions.set(call, options.admit);
+    const call = attachCallMeta(action, {
+      callerSignal: caller,
+      ...(options.appScope ? { appScope: options.appScope } : {}),
+      ...(options.admit ? { admit: options.admit } : {}),
+    });
+    const afterHooks: Array<() => void> = [];
+    for (const tap of this.inputTaps) {
+      try {
+        const done = tap.beforeApply?.(pluginName, action);
+        if (typeof done === "function") afterHooks.push(done);
+      } catch {
+        // A recorder's failure never fails the person's input.
+      }
+    }
     try {
       const result = await this.runCancellable(backend, call, {
         deskId,
@@ -2120,6 +2202,14 @@ export class DeskManager {
         "DESK_OFFLINE",
         err instanceof Error ? err.message : "the input failed",
       );
+    } finally {
+      for (const done of afterHooks) {
+        try {
+          done();
+        } catch {
+          // Ignore recorder cleanup failure.
+        }
+      }
     }
   }
 

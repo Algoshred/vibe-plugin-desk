@@ -230,6 +230,47 @@ function readAppScope(context: object): ValidatedAppScope | undefined | null {
   return { apps: names };
 }
 
+function mergeAdditiveCapabilities(
+  innerCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>>,
+  rawCaps: ReturnType<NonNullable<DeskBackend["capabilities"]>> | undefined,
+): ReturnType<NonNullable<DeskBackend["capabilities"]>> {
+  if (!rawCaps) return innerCaps;
+  const pickBool = (
+    obj: object,
+    key:
+      | "nativeRecordInput"
+      | "nativePickPoint"
+      | "recordingIndicator"
+      | "enforcesExpectedWindow",
+  ): boolean | undefined => {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    return desc !== undefined &&
+      "value" in desc &&
+      typeof desc.value === "boolean"
+      ? desc.value
+      : undefined;
+  };
+  const nativeRecordInput =
+    pickBool(innerCaps, "nativeRecordInput") ??
+    pickBool(rawCaps, "nativeRecordInput");
+  const nativePickPoint =
+    pickBool(innerCaps, "nativePickPoint") ??
+    pickBool(rawCaps, "nativePickPoint");
+  const recordingIndicator =
+    pickBool(innerCaps, "recordingIndicator") ??
+    pickBool(rawCaps, "recordingIndicator");
+  const enforcesExpectedWindow =
+    pickBool(innerCaps, "enforcesExpectedWindow") ??
+    pickBool(rawCaps, "enforcesExpectedWindow");
+  return {
+    ...innerCaps,
+    ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
+    ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
+    ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
+    ...(enforcesExpectedWindow !== undefined ? { enforcesExpectedWindow } : {}),
+  };
+}
+
 function backendEnforcesAppScope(backend: DeskBackend): boolean {
   return (backend as DeskBackend & ProviderExtras).enforcesAppScope === true;
 }
@@ -716,7 +757,19 @@ export function wrapWithVision(
   };
 
   if (!eligible) {
-    return vision.wrap(adapter);
+    const wrapped = vision.wrap(adapter);
+    if (
+      typeof wrapped.capabilities === "function" &&
+      typeof rawBackend.capabilities === "function"
+    ) {
+      const innerCapsFn = wrapped.capabilities.bind(wrapped);
+      return {
+        ...wrapped,
+        capabilities: () =>
+          mergeAdditiveCapabilities(innerCapsFn(), rawBackend.capabilities?.()),
+      };
+    }
+    return wrapped;
   }
 
   const captureCheck: VisionCaptureCheck = async (png, { deskId, signal }) => {
@@ -801,7 +854,13 @@ export function wrapWithVision(
       return backendEnforcesAppScope(inner);
     },
     ...(typeof inner.capabilities === "function"
-      ? { capabilities: () => inner.capabilities!() }
+      ? {
+          capabilities: () =>
+            mergeAdditiveCapabilities(
+              inner.capabilities!(),
+              rawBackend.capabilities?.(),
+            ),
+        }
       : {}),
     async act(action, context): Promise<DeskBackendResult> {
       if (

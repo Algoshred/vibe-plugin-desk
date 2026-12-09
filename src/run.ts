@@ -488,6 +488,10 @@ export class DeskRunner {
     if (canRedeemSecrets && providerSupportsSecretFill) {
       actions.push("secret_fill");
     }
+    const nativeRecordInput = ownBool(desk, "nativeRecordInput");
+    const nativePickPoint = ownBool(desk, "nativePickPoint");
+    const recordingIndicator = ownBool(desk, "recordingIndicator");
+    const enforcesExpectedWindow = ownBool(desk, "enforcesExpectedWindow");
     return {
       deskContractVersion: 3,
       actions,
@@ -499,6 +503,12 @@ export class DeskRunner {
       stream: rawActions.includes("screenshot"),
       allowShell: shell && this.options.manager.shellSetting,
       sessions: true,
+      ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
+      ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
+      ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
+      ...(enforcesExpectedWindow !== undefined
+        ? { enforcesExpectedWindow }
+        : {}),
     };
   }
 
@@ -1573,10 +1583,16 @@ export class DeskRunner {
           );
         }
 
+        const providerCaps = this.options.manager.capabilitiesOf(job.provider);
+        const enforcesExpectedWindow =
+          ownBool(providerCaps, "enforcesExpectedWindow") === true;
         const typeAction: DeskAction = {
           type: "type",
           target: action.target,
           text: secretDecoder.decode(redeemed.bytes),
+          ...(enforcesExpectedWindow
+            ? { expectedWindow: mergedBinding.value }
+            : {}),
         };
         let expiredAtDispatch = false;
         const typeResult = await this.options.safety.runInJob(
@@ -2125,4 +2141,18 @@ export class DeskRunner {
       this.ended.delete(oldest);
     }
   }
+}
+
+/** Read an own boolean data property fail-closed (never inherited or getter). */
+function ownBool(
+  obj: object | null | undefined,
+  key: string,
+): boolean | undefined {
+  if (!obj) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined &&
+    "value" in desc &&
+    typeof desc.value === "boolean"
+    ? desc.value
+    : undefined;
 }

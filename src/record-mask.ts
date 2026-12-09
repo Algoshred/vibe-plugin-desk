@@ -212,6 +212,22 @@ export class RecordingMask {
         : {}),
     };
     if (match.selector) out.selector = this.selector(match.selector);
+    if (match.window) {
+      out.window = {
+        ...(match.window.app !== undefined
+          ? { app: this.scrub(match.window.app) }
+          : {}),
+        ...(match.window.title !== undefined
+          ? { title: this.scrub(match.window.title) }
+          : {}),
+        ...(match.window.processName !== undefined
+          ? { processName: this.scrub(match.window.processName) }
+          : {}),
+        ...(match.window.className !== undefined
+          ? { className: this.scrub(match.window.className) }
+          : {}),
+      };
+    }
     return out;
   }
 
