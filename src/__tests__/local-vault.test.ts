@@ -1692,7 +1692,8 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
   });
 
   it("covers edge-case error paths across all 4 adapters, real bounded file reads, and JobSecretResolver guards", async () => {
-    const { writeFileSync } = await import("node:fs");
+    const { chmodSync: chmodTokenSync, writeFileSync } =
+      await import("node:fs");
     const { join } = await import("node:path");
     const tmp = tempDir();
     cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
@@ -1700,8 +1701,10 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     // Real bounded file reading (Conjur token file + CA file + oversized file rejection)
     const tokenPath = join(tmp, "conjur.token");
     writeFileSync(tokenPath, "real-file-token\n", "utf8");
+    chmodTokenSync(tokenPath, 0o600);
     const bigPath = join(tmp, "huge.token");
     writeFileSync(bigPath, "a".repeat(70_000), "utf8");
+    chmodTokenSync(bigPath, 0o600);
 
     const fileTokenResolver = new LocalVaultResolver({
       allowPrefixes: ["conjur:prod:variable:erp/"],
@@ -1924,7 +1927,9 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
       conjurIdentityFile: "/etc/conjur.identity",
       deps: {
         readFile: async () =>
-          encoder.encode("machine 127.0.0.1\nlogin bot\npassword key\n"),
+          encoder.encode(
+            "machine http://127.0.0.1:8080/authn\nlogin bot\npassword key\n",
+          ),
         fetch: async () => new Response("unauthorized", { status: 401 }),
       },
     });
@@ -1945,7 +1950,9 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
       conjurIdentityFile: "/etc/conjur.identity",
       deps: {
         readFile: async () =>
-          encoder.encode("machine 127.0.0.1\nlogin bot\npassword key\n"),
+          encoder.encode(
+            "machine http://127.0.0.1:8080/authn\nlogin bot\npassword key\n",
+          ),
         fetch: async () => new Response("", { status: 200 }),
       },
     });
@@ -2011,7 +2018,9 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
       conjurIdentityFile: "/etc/conjur.identity",
       deps: {
         readFile: async () =>
-          encoder.encode("machine 127.0.0.1\nlogin bot\npassword key\n"),
+          encoder.encode(
+            "machine http://127.0.0.1:8080/authn\nlogin bot\npassword key\n",
+          ),
         fetch: async () =>
           new Response(null, {
             status: 302,
@@ -2108,7 +2117,7 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     ).toMatchObject({
       ok: false,
       code: "LOCAL_VAULT_REF_NOT_ALLOWED",
-      reason: "invalid_query",
+      reason: "ref_not_allowed",
     });
 
     // Windows Credential Manager edge cases: missing SystemRoot, malformed helper JSON, missing password field, missing username, custom field not JSON, execFile throw, native null & throw
@@ -2227,7 +2236,7 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     const { chmodSync } = await import("node:fs");
     const fakeCli = join(tmp, "CLIPasswordSDK");
     writeFileSync(fakeCli, "#!/bin/sh\nprintf 'RealExecSecret\\n'\n", "utf8");
-    chmodSync(fakeCli, 0o755);
+    chmodSync(fakeCli, 0o700);
     const realExecResolver = new LocalVaultResolver({
       allowPrefixes: ["cyberark_cp:AppID=fg;Safe=ERP"],
       cyberarkCliPath: fakeCli,
@@ -2322,5 +2331,490 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
       code: "LOCAL_VAULT_UNAVAILABLE",
       reason: "resolver_closed",
     });
+  });
+
+  it("Codex Pass 1 hardening regressions (P5-01 through P5-15)", async () => {
+    const { chmodSync, mkdirSync, symlinkSync, writeFileSync } =
+      await import("node:fs");
+    const { createServer } = await import("node:http");
+    const { join } = await import("node:path");
+    const tmp = tempDir();
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+
+    // P5-01: Destination-pinned allow-list rules (origin=... / app=...)
+    const pinnedResolver = new LocalVaultResolver({
+      allowPrefixes: [
+        "hashicorp_vault_agent:secret/data/web/|origin=https://erp.example.com",
+        "hashicorp_vault_agent:secret/data/desk/|app=notepad.exe",
+      ],
+      vaultAgentAddr: "http://127.0.0.1:8200",
+      deps: {
+        fetch: async () =>
+          jsonResponse({
+            data: { data: { password: "PinnedSecret" }, metadata: {} },
+          }),
+      },
+    });
+    expect(
+      await pinnedResolver.resolve(
+        {
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/web/bot",
+          field: "password",
+        },
+        { destination: { origin: "https://attacker.example" } },
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+      reason: "destination_not_allowed",
+    });
+    const okOrigin = await pinnedResolver.resolve(
+      {
+        kind: "hashicorp_vault_agent",
+        path: "secret/data/web/bot",
+        field: "password",
+      },
+      { destination: { origin: "https://erp.example.com" } },
+    );
+    expect(okOrigin.ok).toBe(true);
+    if (okOrigin.ok) okOrigin.zero();
+
+    expect(
+      await pinnedResolver.resolve(
+        {
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/desk/bot",
+          field: "password",
+        },
+        { destination: { app: "evil.exe", processName: "evil.exe" } },
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+      reason: "destination_not_allowed",
+    });
+
+    // P5-02: Direct no-proxy transport ignores ambient HTTP_PROXY / ALL_PROXY and handles 302/404/POST
+    const server = createServer((req, res) => {
+      if (req.url === "/v1/secret/data/erp/direct") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: {
+              data: { password: "DirectLoopbackNoProxy!" },
+              metadata: {},
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/secret/data/erp/redir") {
+        res.writeHead(302, { Location: "http://169.254.169.254/" });
+        res.end();
+        return;
+      }
+      if (req.url === "/authn/prod/bot/authenticate" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"protected":"p","payload":"q"}');
+        return;
+      }
+      if (req.url === "/secrets/prod/variable/erp%2Fapp") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ConjurDirectSecret!");
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    cleanups.push(() => server.close());
+    const port = (server.address() as { port: number }).port;
+
+    const prevHttpProxy = process.env["HTTP_PROXY"];
+    const prevAllProxy = process.env["ALL_PROXY"];
+    process.env["HTTP_PROXY"] = "http://198.51.100.1:9999";
+    process.env["ALL_PROXY"] = "http://198.51.100.1:9999";
+    try {
+      const directNetrc = join(tmp, "direct.netrc");
+      writeFileSync(
+        directNetrc,
+        `machine http://127.0.0.1:${port}/authn\nlogin bot\npassword api-key-direct\n`,
+        "utf8",
+      );
+      chmodSync(directNetrc, 0o600);
+      const directResolver = new LocalVaultResolver({
+        allowPrefixes: [
+          "hashicorp_vault_agent:secret/data/erp/",
+          "conjur:prod:variable:erp/",
+        ],
+        vaultAgentAddr: `http://127.0.0.1:${port}`,
+        conjurUrl: `http://127.0.0.1:${port}`,
+        conjurAccount: "prod",
+        conjurIdentityFile: directNetrc,
+      });
+      const directRes = await directResolver.resolve({
+        kind: "hashicorp_vault_agent",
+        path: "secret/data/erp/direct",
+        field: "password",
+      });
+      expect(directRes.ok).toBe(true);
+      if (directRes.ok) {
+        expect(decoder.decode(directRes.bytes)).toBe("DirectLoopbackNoProxy!");
+        directRes.zero();
+      }
+      expect(
+        await directResolver.resolve({
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/erp/redir",
+          field: "password",
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: "LOCAL_VAULT_UNAVAILABLE",
+        reason: "redirect_refused",
+      });
+      expect(
+        await directResolver.resolve({
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/erp/missing",
+          field: "password",
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: "LOCAL_VAULT_UNAVAILABLE",
+        reason: "request_failed",
+      });
+      const conjurDirect = await directResolver.resolve({
+        kind: "conjur",
+        path: "prod:variable:erp/app",
+      });
+      expect(conjurDirect.ok).toBe(true);
+      if (conjurDirect.ok) {
+        expect(decoder.decode(conjurDirect.bytes)).toBe("ConjurDirectSecret!");
+        conjurDirect.zero();
+      }
+    } finally {
+      if (prevHttpProxy === undefined) delete process.env["HTTP_PROXY"];
+      else process.env["HTTP_PROXY"] = prevHttpProxy;
+      if (prevAllProxy === undefined) delete process.env["ALL_PROXY"];
+      else process.env["ALL_PROXY"] = prevAllProxy;
+    }
+
+    // P5-03: Helper integrity — reject Windows drive path on POSIX, symlinks, and world-writable binaries
+    expect(
+      validateCyberarkCliPath(
+        "C:\\Program Files\\CyberArk\\CLIPasswordSDK.exe",
+        { platform: "linux", skipStatCheck: true },
+      ).ok,
+    ).toBe(false);
+    const realBin = join(tmp, "CLIPasswordSDK");
+    writeFileSync(realBin, "#!/bin/sh\n", "utf8");
+    chmodSync(realBin, 0o777);
+    expect(validateCyberarkCliPath(realBin, { platform: "linux" }).ok).toBe(
+      false,
+    );
+    chmodSync(realBin, 0o700);
+    const symDir = join(tmp, "sym-dir");
+    mkdirSync(symDir);
+    const symTarget = join(symDir, "CLIPasswordSDK");
+    symlinkSync(realBin, symTarget);
+    expect(validateCyberarkCliPath(symTarget, { platform: "linux" }).ok).toBe(
+      false,
+    );
+
+    // P5-04: Bare cross-kind rules dropped; Conjur account/variable isolation; CyberArk folder canonicalization
+    expect(parseLocalVaultAllowList(["secret/data/erp/"])).toEqual([]);
+    const conjurRules = parseLocalVaultAllowList(["conjur:prod"]);
+    expect(
+      matchesVaultAllowPrefix(
+        { kind: "conjur", path: "prod:variable:other/secret" },
+        conjurRules,
+        { conjurAccount: "prod" },
+      ),
+    ).toBe(false);
+    const cyberExactRules = parseLocalVaultAllowList([
+      "cyberark_cp:AppID=fg;Safe=ERP;Object=bot1",
+    ]);
+    expect(
+      matchesVaultAllowPrefix(
+        {
+          kind: "cyberark_cp",
+          path: "AppID=fg;Safe=ERP;Folder=Other;Object=bot1",
+        },
+        cyberExactRules,
+      ),
+    ).toBe(false);
+
+    // P5-05: Vault Agent forbids reserved auth/sys/identity mounts
+    expect(
+      parseLocalVaultAllowList([
+        "hashicorp_vault_agent:auth/token/lookup-self",
+      ]),
+    ).toEqual([]);
+    expect(
+      parseLocalVaultAllowList(["hashicorp_vault_agent:sys/health"]),
+    ).toEqual([]);
+    const kvOnly = new LocalVaultResolver({
+      allowPrefixes: ["hashicorp_vault_agent:secret/"],
+      deps: { fetch: async () => jsonResponse({ data: { id: "s.token" } }) },
+    });
+    expect(
+      await kvOnly.resolve({
+        kind: "hashicorp_vault_agent",
+        path: "auth/token/lookup-self",
+        field: "id",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+    });
+
+    // P5-07 & P5-08: IPv6 fe80::/10 (febf::1), hex IPv4-mapped metadata (::ffff:a9fe:a9fe), Conjur subpath
+    expect(
+      (
+        await validateConjurEndpoint("https://conjur.corp.local/subpath", {
+          conjurCaFile: "/etc/ca.pem",
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await validateConjurEndpoint("https://conjur.corp.local", {
+          conjurCaFile: "/etc/ca.pem",
+          lookupHost: async () => ["febf::1"],
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await validateConjurEndpoint("https://conjur.corp.local", {
+          conjurCaFile: "/etc/ca.pem",
+          lookupHost: async () => ["::ffff:a9fe:a9fe"],
+        })
+      ).ok,
+    ).toBe(false);
+
+    // P5-09: Symlinked Conjur token file rejected via O_NOFOLLOW
+    const tokReal = join(tmp, "real.tok");
+    writeFileSync(tokReal, "good-token", "utf8");
+    chmodSync(tokReal, 0o600);
+    const tokLink = join(tmp, "link.tok");
+    symlinkSync(tokReal, tokLink);
+    const symTokResolver = new LocalVaultResolver({
+      allowPrefixes: ["conjur:prod:variable:erp/"],
+      conjurUrl: "http://127.0.0.1:8080",
+      conjurTokenFile: tokLink,
+      deps: { fetch: async () => new Response("nope", { status: 200 }) },
+    });
+    expect(
+      await symTokResolver.resolve({
+        kind: "conjur",
+        path: "prod:variable:erp/a",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_UNAVAILABLE",
+      reason: "invalid_identity",
+    });
+
+    // P5-06: Policy revocation mid-job via live refreshLocalVault
+    let allowed = true;
+    const dynamicJsr = new JobSecretResolver({
+      jobId: "j-rev",
+      deskId: "default",
+      bridge: () => null,
+      events: {
+        waitStepStartedFlushed: async () => ({ flushed: true, epoch: 1 }),
+      },
+      activeStepId: () => "s1",
+      authorizedRef: () => undefined,
+      authorizedLocalVaultRef: (s) =>
+        s === "s1"
+          ? {
+              stepId: s,
+              reference: {
+                kind: "hashicorp_vault_agent",
+                path: "secret/data/erp/bot1",
+                field: "password",
+              },
+            }
+          : undefined,
+      refreshLocalVault: async () =>
+        new LocalVaultResolver({
+          allowPrefixes: allowed
+            ? ["hashicorp_vault_agent:secret/data/erp/"]
+            : [],
+          vaultAgentAddr: "http://127.0.0.1:8200",
+          deps: {
+            fetch: async () =>
+              jsonResponse({
+                data: {
+                  data: { password: "LiveRevokeSecret" },
+                  metadata: {},
+                },
+              }),
+          },
+        }),
+      isFenced: () => false,
+      deadlineMs: Date.now() + 30_000,
+      scrubber: new SecretScrubber(),
+    });
+    allowed = false;
+    expect(
+      await dynamicJsr.resolveLocal({
+        reference: {
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/erp/bot1",
+          field: "password",
+        },
+        stepId: "s1",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+    });
+
+    // P5-14: JobSecretResolver.redeem refuses locally bound step, resolveSecretFill rejects unknown mode
+    expect(
+      await dynamicJsr.redeem({ ref: "cp-ref", stepId: "s1" }),
+    ).toMatchObject({
+      ok: false,
+      code: "SECRET_UNAVAILABLE",
+      reason: "ref_mismatch",
+    });
+    expect(
+      await dynamicJsr.resolveSecretFill({
+        retrieval: "UNKNOWN_MODE" as "CONTROL_PLANE",
+        ref: "cp-ref",
+        stepId: "s1",
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+      reason: "invalid_ref",
+    });
+
+    // P5-14: desk.resume rejects contradictory retrieval metadata on secretRefs
+    const tResume = await setupRunnerWithLocalVault({ withRedeemBridge: true });
+    await expect(
+      tResume.remote.resume({
+        jobId: "job-x",
+        fencingToken: "1",
+        secretRefs: [
+          {
+            stepId: "s1",
+            ref: "cp-1",
+            retrieval: "ON_MACHINE",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/unsupported field/);
+
+    // P5-15: over-depth (>32) script fails closed
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 40; i += 1) {
+      deep = { child: deep };
+    }
+    await expect(
+      tResume.remote.run({
+        deskContractVersion: 3,
+        jobId: "job-deep",
+        deskId: "default",
+        fencingToken: "1",
+        idempotencyKey: "idem-deep",
+        subject: {
+          subjectKind: "workflow",
+          subjectRef: "erp-wf",
+          subjectVersion: "1",
+          displayName: "ERP Robot",
+          apps: ["notepad.exe"],
+        },
+        script: deep,
+        schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+        allowShell: false,
+        screenshots: "off",
+        timeoutMs: 30_000,
+      }),
+    ).rejects.toThrow(/nesting depth/);
+
+    // P5-11: desktop ON_MACHINE verifies focused window BEFORE retrieving from local vault
+    let vaultFetches = 0;
+    const wrongWinVault = new LocalVaultResolver({
+      allowPrefixes: ["hashicorp_vault_agent:secret/data/erp/"],
+      vaultAgentAddr: "http://127.0.0.1:8200",
+      deps: {
+        fetch: async () => {
+          vaultFetches += 1;
+          return jsonResponse({
+            data: {
+              data: { password: "ShouldNeverBeFetched" },
+              metadata: {},
+            },
+          });
+        },
+      },
+    });
+    const tWrongWin = await setupRunnerWithLocalVault({
+      localVault: wrongWinVault,
+      windows: [
+        win({
+          app: "other.exe",
+          processName: "other.exe",
+          title: "Other App",
+          focused: true,
+        }),
+      ],
+      activeApp: { name: "Other", bundleId: "other.exe" },
+      withRedeemBridge: false,
+    });
+    const ackWrongWin = await tWrongWin.remote.run({
+      deskContractVersion: 3,
+      jobId: "job-wrong-win",
+      deskId: "default",
+      fencingToken: "1",
+      idempotencyKey: "idem-wrong-win",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "erp-wf",
+        subjectVersion: "1",
+        displayName: "ERP Robot",
+        apps: ["notepad.exe"],
+      },
+      script: desktopScript([
+        {
+          id: "fill-pw",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "erp:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      machineVaultRefs: [
+        {
+          stepId: "fill-pw",
+          machineVaultRef: {
+            kind: "hashicorp_vault_agent",
+            path: "secret/data/erp/bot1",
+            field: "password",
+          },
+          expectedWindow: {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Untitled - Notepad",
+          },
+        },
+      ],
+      allowShell: false,
+      screenshots: "off",
+      timeoutMs: 30_000,
+    });
+    expect(ackWrongWin.accepted).toBe(true);
+    const finWrongWin = await tWrongWin.waitFinished();
+    expect(finWrongWin.status).toBe("failed");
+    expect(vaultFetches).toBe(0);
+    expect(tWrongWin.typedTexts).toEqual([]);
   });
 });

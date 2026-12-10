@@ -4,37 +4,49 @@
  * OV1–OV6).
  *
  * Supported local vault kinds (matching `wspace-integrations-svc` P5-09a):
- * - `hashicorp_vault_agent`: HTTP GET to local Vault Agent ONLY (loopback
- *   `127.0.0.1`, `[::1]`, or loopback-verified `localhost`), no redirects,
- *   no token sent by the desk, bounded response size, KV v1/v2 `path` + `field`.
- * - `cyberark_cp`: `execFile` with `shell: false` invoking a machine-owner-
- *   configured, allowlisted `CLIPasswordSDK` binary with a strict argument
- *   array and validated `AppID`/`Safe`/`Folder`/`Object` fields, bounded stdout.
+ * - `hashicorp_vault_agent`: direct no-proxy HTTP(S) GET to local Vault Agent
+ *   ONLY (loopback `127.0.0.1`, `[::1]`, or loopback-verified `localhost`),
+ *   pinned to the validated loopback IP, no redirects, no token sent by the
+ *   desk, KV-only mounts (refuses `auth/*`, `sys/*`, `identity/*`, etc.),
+ *   bounded streaming response size, KV v1/v2 `path` + `field`.
+ * - `cyberark_cp`: `execFile` with `shell: false` and minimal child env
+ *   invoking a machine-owner-configured, platform-native, non-symlink,
+ *   allowlisted `CLIPasswordSDK` binary with a strict argument array and
+ *   validated `AppID`/`Safe`/`Folder`/`Object` fields, bounded stdout.
  * - `conjur`: local Conjur identity / loopback or CA-verified Conjur endpoint
- *   with short-lived authn token (zeroed immediately in `finally`), no
- *   redirects, bounded response size, strict `path` + `field` extraction.
+ *   over direct no-proxy, DNS-pinned HTTP(S), non-symlink/non-FIFO bounded
+ *   file reads, exact origin-bound `.netrc` stanza, short-lived authn token
+ *   zeroed immediately in `finally`, no redirects, strict `path` + `field`.
  * - `windows_credential_manager`: Windows `CredReadW` (`CRED_TYPE_GENERIC`
- *   only) via full-path `powershell.exe` C# P/Invoke (or injected native
- *   helper) with target passed over stdin (never argv), strict target prefix
- *   validation, clean `UNSUPPORTED_PLATFORM` failure on non-Windows.
+ *   only) via verified full-path `powershell.exe` C# P/Invoke (or injected
+ *   native helper) with target passed over stdin (never argv), minimal child
+ *   env, strict target prefix validation, clean `UNSUPPORTED_PLATFORM` failure
+ *   on non-Windows.
  *
  * Security invariants:
  * - Zero shell execution (`shell: false` everywhere).
+ * - Zero ambient proxy inheritance (direct `node:http`/`node:https` sockets).
  * - Zero control-plane fallback: local failures return `LOCAL_VAULT_UNAVAILABLE`
  *   or `LOCAL_VAULT_REF_NOT_ALLOWED` and never call `desk.secret.redeem`.
- * - Fail-closed machine-owner allow-list (`desk.local-vault.allow`): empty or
- *   unmatched prefixes are refused with `LOCAL_VAULT_REF_NOT_ALLOWED`.
- * - Mutable `Uint8Array` secret buffers and intermediate raw response/stdout
- *   buffers are zeroed (`fill(0)`) in `finally` blocks.
- * - Zero secret values, tokens, stderr, or response bodies are logged or
- *   included in error messages.
+ * - Fail-closed machine-owner allow-list (`desk.local-vault.allow`): explicit
+ *   `<kind>:<prefix>` required, adapter-canonical matching, optional destination
+ *   pinning (`|origin=...` / `|app=...`).
+ * - Mutable `Uint8Array` secret buffers and intermediate raw response/stdout/
+ *   file buffers are zeroed (`fill(0)`) in `finally` blocks.
  */
 import { execFile as nodeExecFile } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { statSync } from "node:fs";
+import { constants as fsConstants, lstatSync } from "node:fs";
 import { open as fsOpen } from "node:fs/promises";
+import * as http from "node:http";
+import * as https from "node:https";
 import { isIPv4, isIPv6 } from "node:net";
-import { basename, isAbsolute, resolve as resolvePath } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  resolve as resolvePath,
+} from "node:path";
 
 /** Maximum decoded secret byte length accepted from a local vault (16 KiB). */
 export const MAX_LOCAL_SECRET_BYTES = 16 * 1024;
@@ -61,6 +73,15 @@ export interface MachineVaultRef {
   field?: string;
 }
 
+/** Optional destination context verified against owner-pinned allow-list rules. */
+export interface LocalVaultDestination {
+  /** Browser page origin (e.g. `https://erp.example.com`). */
+  origin?: string;
+  /** Desktop target application / process name (e.g. `notepad.exe`). */
+  app?: string;
+  processName?: string;
+}
+
 /** Local vault error codes (contract §50 & §52.2). */
 export type LocalVaultErrorCode =
   "LOCAL_VAULT_UNAVAILABLE" | "LOCAL_VAULT_REF_NOT_ALLOWED";
@@ -69,6 +90,7 @@ export type LocalVaultErrorCode =
 export type LocalVaultFailureReason =
   | "invalid_ref"
   | "ref_not_allowed"
+  | "destination_not_allowed"
   | "vault_kind_not_enabled"
   | "UNSUPPORTED_PLATFORM"
   | "invalid_endpoint"
@@ -103,7 +125,7 @@ export type LocalVaultResolveResult =
 
 /** Machine-owner-only local vault configuration keys (`vibe config --set`). */
 export const LOCAL_VAULT_CONFIG = {
-  /** Comma- or newline-separated allow-list of `<kind>:<prefix>` or `<prefix>`. */
+  /** Comma- or newline-separated allow-list of `<kind>:<prefix>[|origin=...][|app=...]`. */
   allow: "desk.local-vault.allow",
   /** Loopback Vault Agent address (overrides `VAULT_AGENT_ADDR`). */
   vaultAgentAddr: "desk.local-vault.vault-agent-addr",
@@ -146,6 +168,31 @@ const FORBIDDEN_FIELD_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
   "prototype",
+]);
+
+/**
+ * Reserved Vault non-KV mounts/endpoints refused on Vault Agent reads (P5-05):
+ * prevents reading Vault Agent's own auto-auth token (`auth/token/lookup-self`)
+ * or control/dynamic-secret mounts (`sys/*`, `identity/*`, etc.).
+ */
+const FORBIDDEN_VAULT_AGENT_MOUNTS: ReadonlySet<string> = new Set([
+  "auth",
+  "sys",
+  "identity",
+  "cubbyhole",
+  "pki",
+  "transit",
+  "aws",
+  "gcp",
+  "azure",
+  "database",
+  "ssh",
+  "totp",
+  "consul",
+  "nomad",
+  "terraform",
+  "rabbitmq",
+  "kmip",
 ]);
 
 /** `$defs/machineVaultRef` path pattern: strict chars, no leading `-`, no `..`, no `//`. */
@@ -197,13 +244,19 @@ export type ExecFileRunner = (
     maxBuffer: number;
     signal?: AbortSignal;
     stdin?: string;
+    env?: Readonly<Record<string, string>>;
+    cwd?: string;
   },
 ) => Promise<{ stdout: Uint8Array; stderr: Uint8Array }>;
 
-/** Custom `fetch` signature (supports Bun TLS CA option when provided). */
+/** Custom `fetch` signature (supports TLS CA + pinned address for direct transport). */
 export type LocalVaultFetch = (
   url: string,
-  init: RequestInit & { tls?: { ca?: string } },
+  init: RequestInit & {
+    tls?: { ca?: string };
+    pinnedIp?: string;
+    pinnedFamily?: 4 | 6;
+  },
 ) => Promise<Response>;
 
 /** Custom DNS lookup signature returning resolved IP strings for a hostname. */
@@ -213,9 +266,10 @@ export type HostLookup = (hostname: string) => Promise<readonly string[]>;
 export type BoundedFileReader = (
   filePath: string,
   maxBytes: number,
+  signal?: AbortSignal,
 ) => Promise<Uint8Array>;
 
-/** Custom file existence / regular-file check (used for capability detection). */
+/** Custom file existence / trusted regular-file check (used for capability & binary checks). */
 export type FileStatChecker = (filePath: string) => boolean;
 
 /** Optional direct native Windows `CredReadW` hook (for tests or native addon). */
@@ -226,7 +280,7 @@ export type WindowsCredReadFn = (
 
 /** Machine-owner local vault configuration (from local config / env / options). */
 export interface LocalVaultConfig {
-  /** Machine owner's allow-list of vault path prefixes (`desk.local-vault.allow`). */
+  /** Machine owner's allow-list of `<kind>:<prefix>[|origin=...][|app=...]` rules (`desk.local-vault.allow`). */
   allowPrefixes?: readonly string[];
   /** Loopback HashiCorp Vault Agent URL (`VAULT_AGENT_ADDR`). */
   vaultAgentAddr?: string;
@@ -266,10 +320,14 @@ export interface LocalVaultResolverOptions extends LocalVaultConfig {
   deps?: LocalVaultDependencies;
 }
 
-/** Parsed allow-list rule scoped either to one vault kind or any vault kind. */
+/** Parsed allow-list rule strictly scoped to one vault kind, with optional destination pin. */
 export interface LocalVaultAllowRule {
-  kind?: MachineVaultKind;
+  kind: MachineVaultKind;
   prefix: string;
+  /** Optional machine-owner-pinned browser origin (`origin=https://...`). */
+  allowedOrigin?: string;
+  /** Optional machine-owner-pinned desktop app/process (`app=notepad.exe`). */
+  allowedApp?: string;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -375,10 +433,12 @@ export function parseMachineVaultRef(
 /**
  * Parse machine-owner allow-list entries (`desk.local-vault.allow`).
  *
- * Accepts either a comma/newline-delimited string or an array of strings.
- * Each entry is either `<kind>:<prefix>` (scoped to one vault kind) or a bare
- * `<prefix>` (applies to any vault kind). Invalid, empty, wildcard (`*`),
- * root-only (`/`), or traversal (`..`) entries are ignored fail-closed.
+ * Every rule MUST declare an explicit `<kind>:<prefix>` (P5-04: never allows
+ * cross-kind bare rules). Optional destination pinning suffixes are supported:
+ * `<kind>:<prefix>|origin=https://erp.example.com` or `<kind>:<prefix>|app=notepad.exe`
+ * (P5-01). Invalid, empty, wildcard (`*`), root-only (`/`), reserved Vault
+ * control mount (`auth/`, `sys/`, `identity/`), or traversal (`..`) entries
+ * are dropped fail-closed.
  */
 export function parseLocalVaultAllowList(
   input: string | readonly string[] | undefined | null,
@@ -394,29 +454,76 @@ export function parseLocalVaultAllowList(
   for (const raw of rawEntries) {
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
-    if (trimmed.length === 0 || trimmed.length > MAX_VAULT_PATH + 40) continue;
+    if (trimmed.length === 0 || trimmed.length > MAX_VAULT_PATH + 256) continue;
     if (hasControlChars(trimmed)) continue;
 
-    let kind: MachineVaultKind | undefined;
-    let prefix = trimmed;
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx > 0) {
-      const candidateKind = trimmed.slice(0, colonIdx);
-      if (isMachineVaultKind(candidateKind)) {
-        kind = candidateKind;
-        prefix = trimmed.slice(colonIdx + 1);
+    const parts = trimmed.split("|");
+    const main = parts[0]?.trim() ?? "";
+    const colonIdx = main.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const candidateKind = main.slice(0, colonIdx);
+    if (!isMachineVaultKind(candidateKind)) continue;
+    const prefix = main.slice(colonIdx + 1);
+    if (!isValidAllowPrefix(prefix, candidateKind)) continue;
+
+    let allowedOrigin: string | undefined;
+    let allowedApp: string | undefined;
+    let constraintValid = true;
+    for (let i = 1; i < parts.length; i += 1) {
+      const constraint = parts[i]?.trim() ?? "";
+      if (constraint.startsWith("origin=")) {
+        const rawOrigin = constraint.slice(7).trim();
+        try {
+          const parsed = new URL(rawOrigin);
+          if (
+            (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+            parsed.origin !== rawOrigin
+          ) {
+            constraintValid = false;
+            break;
+          }
+          allowedOrigin = parsed.origin;
+        } catch {
+          constraintValid = false;
+          break;
+        }
+      } else if (constraint.startsWith("app=")) {
+        const rawApp = constraint.slice(4).trim();
+        if (
+          rawApp.length === 0 ||
+          rawApp.length > 256 ||
+          hasControlChars(rawApp)
+        ) {
+          constraintValid = false;
+          break;
+        }
+        allowedApp = rawApp;
+      } else {
+        constraintValid = false;
+        break;
       }
     }
-    if (!isValidAllowPrefix(prefix, kind)) continue;
-    rules.push(kind ? { kind, prefix } : { prefix });
+    if (!constraintValid) continue;
+
+    rules.push({
+      kind: candidateKind,
+      prefix,
+      ...(allowedOrigin !== undefined ? { allowedOrigin } : {}),
+      ...(allowedApp !== undefined ? { allowedApp } : {}),
+    });
   }
   return rules;
 }
 
-function isValidAllowPrefix(
-  prefix: string,
-  kind: MachineVaultKind | undefined,
-): boolean {
+function isVaultAgentMountAllowed(rawPath: string): boolean {
+  const clean = rawPath.replace(/^\/+/, "");
+  const firstSegment = clean.split("/")[0]?.toLowerCase() ?? "";
+  return (
+    firstSegment.length > 0 && !FORBIDDEN_VAULT_AGENT_MOUNTS.has(firstSegment)
+  );
+}
+
+function isValidAllowPrefix(prefix: string, kind: MachineVaultKind): boolean {
   if (prefix.length === 0 || prefix.length > MAX_VAULT_PATH) return false;
   if (prefix === "*" || prefix === "/" || prefix === "." || prefix === "..") {
     return false;
@@ -424,55 +531,224 @@ function isValidAllowPrefix(
   if (hasControlChars(prefix) || prefix.includes("*")) return false;
   if (!MACHINE_VAULT_PATH_RE.test(prefix)) return false;
   if (
-    kind !== undefined &&
     kind !== "cyberark_cp" &&
     !MACHINE_VAULT_PATH_NO_SEMI_EQ_RE.test(prefix)
   ) {
     return false;
   }
+  if (kind === "hashicorp_vault_agent" && !isVaultAgentMountAllowed(prefix)) {
+    return false;
+  }
+  if (kind === "cyberark_cp") {
+    const parsed = parseCyberarkRulePrefix(prefix);
+    if (!parsed.ok) return false;
+  }
+  return true;
+}
+
+function parseConjurPathParts(raw: string): {
+  qualified: boolean;
+  account?: string;
+  variable: string;
+} | null {
+  const firstColon = raw.indexOf(":");
+  if (firstColon > 0) {
+    const secondColon = raw.indexOf(":", firstColon + 1);
+    if (secondColon <= firstColon + 1) return null;
+    const account = raw.slice(0, firstColon);
+    const resourceKind = raw.slice(firstColon + 1, secondColon);
+    const variable = raw.slice(secondColon + 1);
+    if (resourceKind !== "variable" || variable.length === 0) return null;
+    return { qualified: true, account, variable };
+  }
+  if (raw.includes(":")) return null;
+  return { qualified: false, variable: raw };
+}
+
+function parseCyberarkRulePrefix(rawPrefix: string):
+  | {
+      ok: true;
+      appId: string;
+      safe: string;
+      folder?: string;
+      object?: string;
+    }
+  | { ok: false } {
+  const trimmed = rawPrefix.replace(/;+$/, "");
+  if (trimmed.length === 0) return { ok: false };
+  const parts = trimmed.split(";");
+  const seen = new Map<string, string>();
+  for (const part of parts) {
+    if (part.length === 0) return { ok: false };
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq !== part.lastIndexOf("=")) return { ok: false };
+    const key = part.slice(0, eq);
+    const value = part.slice(eq + 1);
+    if (!CYBERARK_ALLOWED_KEYS.has(key) || seen.has(key)) return { ok: false };
+    if (!CYBERARK_VALUE_RE.test(value)) return { ok: false };
+    seen.set(key, value);
+  }
+  const appId = seen.get("AppID");
+  const safe = seen.get("Safe");
+  if (!appId || !safe) return { ok: false };
+  const folder = seen.get("Folder");
+  const object = seen.get("Object");
+  return {
+    ok: true,
+    appId,
+    safe,
+    ...(folder !== undefined ? { folder } : {}),
+    ...(object !== undefined ? { object } : {}),
+  };
+}
+
+function matchesSlashSegmentPrefix(path: string, prefix: string): boolean {
+  if (path === prefix) return true;
+  if (prefix.endsWith("/")) {
+    return path.startsWith(prefix);
+  }
+  return path.startsWith(`${prefix}/`);
+}
+
+function normalizeAppToken(value: string | undefined): string {
+  if (!value) return "";
+  const lower = value.trim().toLowerCase();
+  if (lower.endsWith(".exe") || lower.endsWith(".app")) {
+    return lower.slice(0, -4);
+  }
+  return lower;
+}
+
+function ruleMatchesDestination(
+  rule: LocalVaultAllowRule,
+  destination?: LocalVaultDestination,
+): boolean {
+  if (rule.allowedOrigin !== undefined) {
+    if (!destination?.origin || destination.origin !== rule.allowedOrigin) {
+      return false;
+    }
+  }
+  if (rule.allowedApp !== undefined) {
+    const expected = normalizeAppToken(rule.allowedApp);
+    const actualApp = normalizeAppToken(destination?.app);
+    const actualProc = normalizeAppToken(destination?.processName);
+    if (
+      expected.length === 0 ||
+      (actualApp !== expected && actualProc !== expected)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
 /**
- * Boundary-aware prefix check so `secret/data/erp` matches `secret/data/erp`
- * and `secret/data/erp/bot1`, NEVER `secret/data/erp-admin/bot1`.
+ * Adapter-canonical allow-list matcher (P5-04, P5-01):
+ * - Strictly matches `rule.kind === ref.kind` (never cross-kind).
+ * - Vault Agent & Windows Credential Manager: strict `/` segment boundary.
+ * - Conjur: parses `{ account?, variable }`; bare prefixes NEVER match a
+ *   qualified reference's account; qualified prefixes match exact account +
+ *   strict `/` segment boundary on variable.
+ * - CyberArk: parses canonical `AppID`/`Safe`/`Folder`/`Object`; when rule
+ *   names an `Object`, `Folder` is also matched strictly so an extra folder
+ *   selector cannot redirect to a different account.
+ * - Optional destination pin (`allowedOrigin` / `allowedApp`) enforced when
+ *   present on the rule.
  */
 export function matchesVaultAllowPrefix(
   ref: MachineVaultRef,
   rules: readonly LocalVaultAllowRule[],
+  options: {
+    conjurAccount?: string;
+    destination?: LocalVaultDestination;
+  } = {},
 ): boolean {
   if (rules.length === 0) return false;
   for (const rule of rules) {
-    if (rule.kind !== undefined && rule.kind !== ref.kind) continue;
-    if (matchesSinglePrefix(ref.kind, ref.path, rule.prefix)) return true;
+    if (rule.kind !== ref.kind) continue;
+    if (!matchesCanonicalPrefix(ref, rule.prefix, options.conjurAccount)) {
+      continue;
+    }
+    if (!ruleMatchesDestination(rule, options.destination)) continue;
+    return true;
   }
   return false;
 }
 
-function matchesSinglePrefix(
-  kind: MachineVaultKind,
-  path: string,
+function matchesCanonicalPrefix(
+  ref: MachineVaultRef,
   prefix: string,
+  configuredConjurAccount?: string,
 ): boolean {
-  if (path === prefix) return true;
-  const last = prefix[prefix.length - 1];
-  if (
-    last === "/" ||
-    last === ":" ||
-    last === ";" ||
-    last === "-" ||
-    last === "_" ||
-    last === "."
-  ) {
-    return path.startsWith(prefix);
+  switch (ref.kind) {
+    case "hashicorp_vault_agent":
+    case "windows_credential_manager":
+      return matchesSlashSegmentPrefix(ref.path, prefix);
+
+    case "conjur": {
+      const ruleParts = parseConjurPathParts(prefix);
+      const refParts = parseConjurPathParts(ref.path);
+      if (!ruleParts || !refParts) return false;
+      // Never let a bare variable prefix match a qualified ref's account, and
+      // require matching accounts when either side specifies one.
+      if (ruleParts.qualified !== refParts.qualified) {
+        if (ruleParts.qualified && !refParts.qualified) {
+          if (
+            !configuredConjurAccount ||
+            ruleParts.account !== configuredConjurAccount
+          ) {
+            return false;
+          }
+        } else {
+          // Rule is bare (no account), ref is qualified -> refuse to avoid
+          // confusing an account prefix with a variable namespace (P5-04).
+          return false;
+        }
+      } else if (
+        ruleParts.qualified &&
+        ruleParts.account !== refParts.account
+      ) {
+        return false;
+      }
+      return matchesSlashSegmentPrefix(refParts.variable, ruleParts.variable);
+    }
+
+    case "cyberark_cp": {
+      const ruleParsed = parseCyberarkRulePrefix(prefix);
+      const refParsed = parseCyberarkQuery(ref.path);
+      if (!ruleParsed.ok || !refParsed.ok) return false;
+      if (ruleParsed.appId !== refParsed.appId) return false;
+      if (ruleParsed.safe !== refParsed.safe) return false;
+      if (ruleParsed.folder !== undefined) {
+        if (ruleParsed.folder !== refParsed.folder) return false;
+      } else if (
+        ruleParsed.object !== undefined &&
+        refParsed.folder !== undefined
+      ) {
+        // Rule pinned exact Object without Folder; adding Folder changes target (P5-04).
+        return false;
+      }
+      if (
+        ruleParsed.object !== undefined &&
+        ruleParsed.object !== refParsed.object
+      ) {
+        return false;
+      }
+      return true;
+    }
   }
-  if (kind === "cyberark_cp") {
-    return path.startsWith(`${prefix};`);
-  }
-  if (kind === "conjur") {
-    return path.startsWith(`${prefix}/`) || path.startsWith(`${prefix}:`);
-  }
-  return path.startsWith(`${prefix}/`);
+}
+
+function parseMappedIpv4FromIpv6(normalizedV6: string): string | null {
+  if (!normalizedV6.startsWith("::ffff:")) return null;
+  const tail = normalizedV6.slice(7);
+  if (isIPv4(tail)) return tail;
+  // Handle canonical hex IPv4-mapped form `::ffff:7f00:0001` or `::ffff:a9fe:a9fe`.
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hexMatch) return null;
+  const hi = Number.parseInt(hexMatch[1]!, 16);
+  const lo = Number.parseInt(hexMatch[2]!, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
 function isLoopbackIp(ip: string): boolean {
@@ -481,9 +757,9 @@ function isLoopbackIp(ip: string): boolean {
     .toLowerCase()
     .replace(/^\[|\]$/g, "");
   if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") return true;
-  if (normalized.startsWith("::ffff:")) {
-    const mapped = normalized.slice(7);
-    return isIPv4(mapped) && mapped.startsWith("127.");
+  const mappedV4 = parseMappedIpv4FromIpv6(normalized);
+  if (mappedV4 !== null) {
+    return mappedV4.startsWith("127.");
   }
   if (isIPv4(normalized)) {
     return normalized.startsWith("127.");
@@ -504,29 +780,61 @@ function isMetadataOrUnspecifiedIp(ip: string): boolean {
   ) {
     return true;
   }
+  const mappedV4 = parseMappedIpv4FromIpv6(normalized);
+  if (mappedV4 !== null) {
+    return isMetadataOrUnspecifiedIp(mappedV4);
+  }
   if (normalized.startsWith("169.254.") || normalized.startsWith("0.")) {
     return true;
   }
-  if (normalized.startsWith("fe80:") || normalized.startsWith("fd00:ec2:")) {
-    return true;
+  // Full IPv6 link-local `fe80::/10` (fe80..febf) and AWS EC2 metadata `fd00:ec2::254` (P5-07).
+  const firstGroup = normalized.split(":")[0] ?? "";
+  if (/^[0-9a-f]{1,4}$/.test(firstGroup) && normalized.includes(":")) {
+    const val = Number.parseInt(firstGroup, 16);
+    if ((val & 0xffc0) === 0xfe80) return true;
   }
-  if (normalized.startsWith("::ffff:")) {
-    return isMetadataOrUnspecifiedIp(normalized.slice(7));
-  }
+  if (normalized.startsWith("fd00:ec2:")) return true;
   return false;
+}
+
+async function lookupWithSignal(
+  lookupHost: HostLookup,
+  hostname: string,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  if (signal?.aborted) {
+    throw new Error("DNS lookup aborted");
+  }
+  if (!signal) {
+    return lookupHost(hostname);
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      lookupHost(hostname),
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(new Error("DNS lookup aborted"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
  * Strictly validate a loopback-only HTTP(S) base URL (for Vault Agent, OV4).
  * Rejects non-loopback hosts, embedded credentials, queries, hashes, non-root
  * paths, obfuscated IPv4 literals (hex/octal/decimal/shorthand), and DNS
- * rebinding of `localhost` to non-loopback addresses.
+ * rebinding of `localhost` to non-loopback addresses. Returns the exact pinned
+ * IP address to dial so no second DNS resolution occurs (P5-07).
  */
 export async function validateLoopbackEndpoint(
   rawUrl: string,
   lookupHost: HostLookup = defaultLookupHost,
+  signal?: AbortSignal,
 ): Promise<
-  | { ok: true; url: URL }
+  | { ok: true; url: URL; pinnedIp: string; pinnedFamily: 4 | 6 }
   | { ok: false; reason: "invalid_endpoint"; message: string }
 > {
   const fail = (message: string) => ({
@@ -566,26 +874,23 @@ export async function validateLoopbackEndpoint(
     return fail("local vault endpoint must not include a base path");
   }
 
-  // Strictly accept only canonical loopback IPv4 literal (127.0.0.1 or
-  // 127.x.y.z dotted decimal without octal/hex/shorthand tricks), [::1], or
-  // exact `localhost` verified via lookupHost to resolve exclusively to loopback.
   if (rawHost === "[::1]") {
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "");
     if (cleanHost !== "::1") {
       return fail("local vault endpoint must be a loopback address");
     }
-    return { ok: true, url: parsed };
+    return { ok: true, url: parsed, pinnedIp: "::1", pinnedFamily: 6 };
   }
   if (DOTTED_DECIMAL_IPV4_RE.test(rawHost)) {
     if (!isIPv4(rawHost) || !rawHost.startsWith("127.")) {
       return fail("local vault endpoint must be a loopback address");
     }
-    return { ok: true, url: parsed };
+    return { ok: true, url: parsed, pinnedIp: rawHost, pinnedFamily: 4 };
   }
   if (rawHost === "localhost") {
     let addresses: readonly string[];
     try {
-      addresses = await lookupHost("localhost");
+      addresses = await lookupWithSignal(lookupHost, "localhost", signal);
     } catch {
       return fail("could not resolve localhost for local vault endpoint");
     }
@@ -597,7 +902,13 @@ export async function validateLoopbackEndpoint(
         "localhost did not resolve exclusively to a loopback address",
       );
     }
-    return { ok: true, url: parsed };
+    const pinnedIp = addresses[0]!;
+    return {
+      ok: true,
+      url: parsed,
+      pinnedIp,
+      pinnedFamily: isIPv6(pinnedIp) ? 6 : 4,
+    };
   }
 
   return fail(
@@ -607,15 +918,27 @@ export async function validateLoopbackEndpoint(
 
 /**
  * Validate a Conjur endpoint URL:
+ * - Rejects non-root base paths (P5-08), embedded credentials, queries, hashes.
  * - Loopback (`127.0.0.1`, `[::1]`, loopback-verified `localhost`) allows `http:` or `https:`.
  * - Non-loopback requires `https:` AND a machine-owner-configured CA bundle
  *   (`conjurCaFile`) AND rejects cloud metadata / unspecified / link-local hosts.
+ * - Returns the exact validated IP address to dial (P5-07, zero DNS rebinding).
  */
 export async function validateConjurEndpoint(
   rawUrl: string,
-  options: { conjurCaFile?: string; lookupHost?: HostLookup } = {},
+  options: {
+    conjurCaFile?: string;
+    lookupHost?: HostLookup;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<
-  | { ok: true; url: URL; isLoopback: boolean }
+  | {
+      ok: true;
+      url: URL;
+      isLoopback: boolean;
+      pinnedIp: string;
+      pinnedFamily: 4 | 6;
+    }
   | { ok: false; reason: "invalid_endpoint"; message: string }
 > {
   const fail = (message: string) => ({
@@ -628,9 +951,19 @@ export async function validateConjurEndpoint(
     return fail("Conjur endpoint URL is empty or invalid");
   }
   const lookup = options.lookupHost ?? defaultLookupHost;
-  const loopbackCheck = await validateLoopbackEndpoint(trimmed, lookup);
+  const loopbackCheck = await validateLoopbackEndpoint(
+    trimmed,
+    lookup,
+    options.signal,
+  );
   if (loopbackCheck.ok) {
-    return { ok: true, url: loopbackCheck.url, isLoopback: true };
+    return {
+      ok: true,
+      url: loopbackCheck.url,
+      isLoopback: true,
+      pinnedIp: loopbackCheck.pinnedIp,
+      pinnedFamily: loopbackCheck.pinnedFamily,
+    };
   }
 
   let parsed: URL;
@@ -648,6 +981,10 @@ export async function validateConjurEndpoint(
   if (parsed.search !== "" || parsed.hash !== "") {
     return fail("Conjur endpoint must not contain a query or fragment");
   }
+  // P5-08: forbid subpath base URLs so authn/secret requests never route to a sibling app.
+  if (parsed.pathname !== "" && parsed.pathname !== "/") {
+    return fail("Conjur endpoint must not include a base path");
+  }
   if (!options.conjurCaFile || options.conjurCaFile.trim().length === 0) {
     return fail(
       "non-loopback Conjur endpoint requires a machine-owner-configured CA bundle",
@@ -657,27 +994,52 @@ export async function validateConjurEndpoint(
   if (METADATA_HOSTS.has(host) || isMetadataOrUnspecifiedIp(host)) {
     return fail("Conjur endpoint host is not allowed");
   }
-  if (!isIPv4(host) && !isIPv6(host)) {
-    try {
-      const resolved = await lookup(host);
-      if (
-        resolved.length === 0 ||
-        resolved.some((addr) => isMetadataOrUnspecifiedIp(addr))
-      ) {
-        return fail("Conjur endpoint resolved to a disallowed address");
-      }
-    } catch {
-      return fail("could not resolve Conjur endpoint host");
-    }
+  if (isIPv4(host)) {
+    return {
+      ok: true,
+      url: parsed,
+      isLoopback: false,
+      pinnedIp: host,
+      pinnedFamily: 4,
+    };
   }
-  return { ok: true, url: parsed, isLoopback: false };
+  if (isIPv6(host)) {
+    return {
+      ok: true,
+      url: parsed,
+      isLoopback: false,
+      pinnedIp: host,
+      pinnedFamily: 6,
+    };
+  }
+  let resolved: readonly string[];
+  try {
+    resolved = await lookupWithSignal(lookup, host, options.signal);
+  } catch {
+    return fail("could not resolve Conjur endpoint host");
+  }
+  if (
+    resolved.length === 0 ||
+    resolved.some((addr) => isMetadataOrUnspecifiedIp(addr))
+  ) {
+    return fail("Conjur endpoint resolved to a disallowed address");
+  }
+  const pinnedIp = resolved[0]!;
+  return {
+    ok: true,
+    url: parsed,
+    isLoopback: false,
+    pinnedIp,
+    pinnedFamily: isIPv6(pinnedIp) ? 6 : 4,
+  };
 }
 
 /**
- * Validate a machine-owner-configured CyberArk `CLIPasswordSDK` binary path.
- * Must be absolute, free of traversal/control chars, have an allowlisted
- * basename (`CLIPasswordSDK` or `CLIPasswordSDK.exe`), and if
- * `allowedBinaries` is provided, match an entry in that allowlist.
+ * Validate a machine-owner-configured CyberArk `CLIPasswordSDK` binary path (P5-03).
+ * - Enforces platform-native absolute paths (Windows `C:\...` ONLY on win32;
+ *   POSIX `/...` ONLY on POSIX).
+ * - Rejects `..`, control chars, non-allowlisted basenames, symlinks, and
+ *   group/world-writable or untrusted-owner binaries on POSIX.
  */
 export function validateCyberarkCliPath(
   rawPath: string | undefined,
@@ -685,6 +1047,7 @@ export function validateCyberarkCliPath(
     allowedBinaries?: readonly string[];
     isRegularFile?: FileStatChecker;
     skipStatCheck?: boolean;
+    platform?: NodeJS.Platform;
   } = {},
 ):
   | { ok: true; path: string }
@@ -702,9 +1065,20 @@ export function validateCyberarkCliPath(
   ) {
     return fail("CyberArk CLIPasswordSDK binary path is not configured");
   }
+  const plat = options.platform ?? process.platform;
   const isWinAbs = /^[A-Za-z]:\\/.test(trimmed);
-  if (!isAbsolute(trimmed) && !isWinAbs) {
-    return fail("CyberArk CLIPasswordSDK binary path must be absolute");
+  if (plat === "win32") {
+    if (!isWinAbs) {
+      return fail(
+        "CyberArk CLIPasswordSDK binary path must be an absolute Windows path",
+      );
+    }
+  } else {
+    if (isWinAbs || !isAbsolute(trimmed)) {
+      return fail(
+        "CyberArk CLIPasswordSDK binary path must be a POSIX absolute path",
+      );
+    }
   }
   const segments = trimmed.split(/[/\\]/);
   if (segments.some((seg) => seg === "..")) {
@@ -728,9 +1102,11 @@ export function validateCyberarkCliPath(
     }
   }
   if (!options.skipStatCheck) {
-    const checkFile = options.isRegularFile ?? defaultIsRegularFile;
+    const checkFile = options.isRegularFile ?? defaultIsTrustedRegularFile;
     if (!checkFile(trimmed)) {
-      return fail("CyberArk CLIPasswordSDK binary does not exist");
+      return fail(
+        "CyberArk CLIPasswordSDK binary is missing, a symlink, or has unsafe permissions",
+      );
     }
   }
   return { ok: true, path: trimmed };
@@ -803,9 +1179,9 @@ export function parseCyberarkQuery(rawPath: string):
 }
 
 /**
- * Parse a Conjur `.netrc` / identity file matching the configured appliance
- * URL or host, returning mutable UTF-8 bytes for `password` so the caller can
- * zero them in `finally`.
+ * Parse a Conjur `.netrc` / identity file matching ONLY the exact canonical
+ * appliance origin (`scheme://host[:port]` or `<origin>/authn`) so credentials
+ * are never sent across ports or schemes (P5-08).
  */
 function parseConjurIdentity(
   rawBytes: Uint8Array,
@@ -821,7 +1197,6 @@ function parseConjurIdentity(
   }
 
   const normalizedOrigin = targetUrl.origin.toLowerCase();
-  const normalizedHost = targetUrl.hostname.toLowerCase();
   const normalizedAuthn = `${normalizedOrigin}/authn`;
 
   let currentMachine = "";
@@ -831,25 +1206,34 @@ function parseConjurIdentity(
   const matchesTarget = (machine: string): boolean => {
     const clean = machine.trim().toLowerCase().replace(/\/+$/, "");
     if (!clean) return false;
-    if (
-      clean === normalizedHost ||
-      clean === normalizedOrigin ||
-      clean === normalizedAuthn
-    ) {
+    if (clean === normalizedOrigin || clean === normalizedAuthn) {
       return true;
     }
     try {
       const mUrl = new URL(clean);
-      return mUrl.origin.toLowerCase() === normalizedOrigin;
+      return (
+        mUrl.origin.toLowerCase() === normalizedOrigin &&
+        (mUrl.pathname === "" ||
+          mUrl.pathname === "/" ||
+          mUrl.pathname === "/authn")
+      );
     } catch {
       return false;
     }
   };
 
+  const validLogin = (id: string): boolean =>
+    id.length > 0 &&
+    id.length <= 256 &&
+    !hasControlChars(id) &&
+    !id.includes("..") &&
+    !id.includes("?") &&
+    !id.includes("#");
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (tok === "machine" && i + 1 < tokens.length) {
-      if (matchesTarget(currentMachine) && login && password) {
+      if (matchesTarget(currentMachine) && validLogin(login) && password) {
         return { login, apiKeyBytes: textEncoder.encode(password) };
       }
       currentMachine = tokens[i + 1] ?? "";
@@ -864,33 +1248,64 @@ function parseConjurIdentity(
       i += 1;
     }
   }
-  if (matchesTarget(currentMachine) && login && password) {
+  if (matchesTarget(currentMachine) && validLogin(login) && password) {
     return { login, apiKeyBytes: textEncoder.encode(password) };
   }
   return null;
 }
 
+/** Validate a short-lived Conjur authn token before sending it over HTTP (P5-09). */
+function isPlausibleConjurAuthnToken(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_LOCAL_SECRET_BYTES) {
+    return false;
+  }
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    if (bytes[i] === 0x00) return false;
+  }
+  const text = textDecoder.decode(bytes).trim();
+  if (text.length === 0) return false;
+  if (text.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return (
+        isPlainRecord(parsed) &&
+        typeof parsed["protected"] === "string" &&
+        typeof parsed["payload"] === "string"
+      );
+    } catch {
+      return false;
+    }
+  }
+  return !hasControlChars(text) && !/\s/.test(text);
+}
+
+/** Cancel/drain an unused HTTP response body (3xx or non-2xx) safely (P5-13). */
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* ignore cancel errors */
+  }
+}
+
 /**
  * Read a Fetch `Response` body up to `maxBytes` into a single mutable
  * `Uint8Array`. Cancels the stream and zeroes partial buffers immediately on
- * overflow.
+ * overflow or abort.
  */
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<
   | { ok: true; bytes: Uint8Array }
-  | { ok: false; reason: "response_too_large" | "request_failed" }
+  | { ok: false; reason: "response_too_large" | "request_failed" | "timeout" }
 > {
   const contentLengthHeader = response.headers.get("content-length");
   if (contentLengthHeader !== null) {
     const declared = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      try {
-        await response.body?.cancel();
-      } catch {
-        /* ignore cancel errors */
-      }
+      await cancelResponseBody(response);
       return { ok: false, reason: "response_too_large" };
     }
   }
@@ -899,8 +1314,15 @@ async function readBoundedResponseBytes(
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
+        if (signal?.aborted) {
+          return { ok: false, reason: "timeout" };
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -928,8 +1350,12 @@ async function readBoundedResponseBytes(
       return { ok: true, bytes: out };
     } catch {
       for (const chunk of chunks) zeroBuffer(chunk);
-      return { ok: false, reason: "request_failed" };
+      return {
+        ok: false,
+        reason: signal?.aborted ? "timeout" : "request_failed",
+      };
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       for (const chunk of chunks) zeroBuffer(chunk);
     }
   }
@@ -945,8 +1371,159 @@ async function readBoundedResponseBytes(
     zeroBuffer(view);
     return { ok: true, bytes: copy };
   } catch {
-    return { ok: false, reason: "request_failed" };
+    return {
+      ok: false,
+      reason: signal?.aborted ? "timeout" : "request_failed",
+    };
   }
+}
+
+/**
+ * Direct zero-proxy HTTP(S) transport built on `node:http`/`node:https` (P5-02,
+ * P5-07, P5-13):
+ * - Completely ignores ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`.
+ * - Connects ONLY to the pre-validated `pinnedIp` via custom `lookup` while
+ *   preserving the `Host` header, TLS SNI (`servername`), and strict cert
+ *   verification (`rejectUnauthorized: true`, optional owner CA bundle).
+ * - Streams response chunks up to `MAX_VAULT_RESPONSE_BYTES` and destroys the
+ *   socket immediately on overflow, redirect, or abort signal.
+ */
+export function defaultDirectFetch(
+  url: string,
+  init: RequestInit & {
+    tls?: { ca?: string };
+    pinnedIp?: string;
+    pinnedFamily?: 4 | 6;
+  },
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const isHttps = parsed.protocol === "https:";
+    const headers: Record<string, string> = {};
+    if (init.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers[key] = value;
+      });
+    }
+    if (!("host" in headers) && !("Host" in headers)) {
+      headers["Host"] = parsed.host;
+    }
+
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+    const pinnedIp = init.pinnedIp;
+    const pinnedFamily = init.pinnedFamily;
+    const lookupOption =
+      pinnedIp !== undefined
+        ? {
+            lookup: (
+              _host: string,
+              opts: unknown,
+              cb: (
+                err: NodeJS.ErrnoException | null,
+                address: string | Array<{ address: string; family: number }>,
+                family?: number,
+              ) => void,
+            ) => {
+              const family = pinnedFamily ?? (isIPv6(pinnedIp) ? 6 : 4);
+              const wantsAll =
+                typeof opts === "object" &&
+                opts !== null &&
+                (opts as { all?: boolean }).all === true;
+              if (wantsAll) {
+                cb(null, [{ address: pinnedIp, family }]);
+              } else {
+                cb(null, pinnedIp, family);
+              }
+            },
+          }
+        : {};
+
+    const commonOpts: http.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: init.method ?? "GET",
+      headers,
+      agent: false,
+      ...(init.signal ? { signal: init.signal } : {}),
+      ...lookupOption,
+    };
+
+    const onResponse = (res: http.IncomingMessage) => {
+      const status = res.statusCode ?? 500;
+      const respHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) respHeaders.append(k, item);
+        } else if (v !== undefined) {
+          respHeaders.set(k, v);
+        }
+      }
+      if (status >= 300 && status < 400) {
+        res.destroy();
+        resolve(new Response(null, { status, headers: respHeaders }));
+        return;
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          res.on("data", (chunk: Buffer) => {
+            const copy = new Uint8Array(chunk);
+            zeroBuffer(chunk);
+            try {
+              controller.enqueue(copy);
+            } catch {
+              zeroBuffer(copy);
+              res.destroy();
+            }
+          });
+          res.on("end", () => {
+            try {
+              controller.close();
+            } catch {
+              /* already closed */
+            }
+          });
+          res.on("error", (err) => {
+            try {
+              controller.error(err);
+            } catch {
+              /* already closed */
+            }
+          });
+        },
+        cancel() {
+          res.destroy();
+        },
+      });
+      resolve(new Response(stream, { status, headers: respHeaders }));
+    };
+
+    const req = isHttps
+      ? https.request(
+          {
+            ...commonOpts,
+            servername:
+              isIPv4(hostname) || isIPv6(hostname) ? undefined : hostname,
+            rejectUnauthorized: true,
+            ...(init.tls?.ca !== undefined ? { ca: init.tls.ca } : {}),
+          },
+          onResponse,
+        )
+      : http.request(commonOpts, onResponse);
+
+    req.on("error", (err) => {
+      reject(err);
+    });
+
+    if (init.body instanceof Uint8Array) {
+      req.end(Buffer.from(init.body));
+    } else if (typeof init.body === "string") {
+      req.end(init.body, "utf8");
+    } else {
+      req.end();
+    }
+  });
 }
 
 async function defaultLookupHost(hostname: string): Promise<readonly string[]> {
@@ -954,30 +1531,67 @@ async function defaultLookupHost(hostname: string): Promise<readonly string[]> {
   return entries.map((entry) => entry.address);
 }
 
-function defaultIsRegularFile(filePath: string): boolean {
+/**
+ * Verify a file exists, is a regular file (NOT a symlink), and on POSIX is
+ * owned by root or the current user and not group/world writable (P5-03, P5-09).
+ */
+function defaultIsTrustedRegularFile(filePath: string): boolean {
   try {
-    return statSync(filePath).isFile();
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    if (process.platform !== "win32") {
+      if ((st.mode & 0o022) !== 0) return false;
+      const uid = process.getuid?.();
+      if (uid !== undefined && st.uid !== 0 && st.uid !== uid) return false;
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
+/**
+ * Bounded, symlink-safe, non-blocking regular-file reader (P5-09, P5-13, P5-16).
+ * Uses `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` on POSIX so FIFOs never hang and
+ * symlinks are rejected atomically at `open(2)`. Zeroes `buf` in `finally`.
+ */
 async function defaultReadBoundedFile(
   filePath: string,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const handle = await fsOpen(filePath, "r");
+  if (signal?.aborted) {
+    throw new Error("file read aborted");
+  }
+  const flags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+  const handle = await fsOpen(filePath, flags);
+  let buf: Uint8Array | null = null;
   try {
     const st = await handle.stat();
     if (!st.isFile()) {
       throw new Error("not a regular file");
     }
+    if (process.platform !== "win32") {
+      if ((st.mode & 0o022) !== 0) {
+        throw new Error("file has unsafe group or world write permissions");
+      }
+      const uid = process.getuid?.();
+      if (uid !== undefined && st.uid !== 0 && st.uid !== uid) {
+        throw new Error("file is not owned by the current user or root");
+      }
+    }
     if (st.size > maxBytes) {
       throw new Error("file exceeds maximum allowed size");
     }
-    const buf = new Uint8Array(Math.min(st.size, maxBytes) + 1);
+    buf = new Uint8Array(Math.min(st.size, maxBytes) + 1);
     let total = 0;
     while (total < buf.byteLength) {
+      if (signal?.aborted) {
+        throw new Error("file read aborted");
+      }
       const { bytesRead } = await handle.read(
         buf,
         total,
@@ -987,16 +1601,41 @@ async function defaultReadBoundedFile(
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > maxBytes) {
-        zeroBuffer(buf);
         throw new Error("file exceeds maximum allowed size");
       }
     }
-    const exact = buf.slice(0, total);
-    zeroBuffer(buf);
-    return exact;
+    return buf.slice(0, total);
   } finally {
+    if (buf) zeroBuffer(buf);
     await handle.close();
   }
+}
+
+/** Minimal child environment for helper binaries (P5-03: strips proxy/LD_PRELOAD/NODE_OPTIONS). */
+function minimalChildEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+): Record<string, string> {
+  const allowKeys =
+    platform === "win32"
+      ? [
+          "SystemRoot",
+          "SYSTEMROOT",
+          "WINDIR",
+          "TEMP",
+          "TMP",
+          "USERPROFILE",
+          "LOCALAPPDATA",
+        ]
+      : ["HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"];
+  const clean: Record<string, string> = {};
+  for (const key of allowKeys) {
+    const val = env[key];
+    if (typeof val === "string" && val.length > 0 && !hasControlChars(val)) {
+      clean[key] = val;
+    }
+  }
+  return clean;
 }
 
 function defaultExecFile(
@@ -1008,6 +1647,8 @@ function defaultExecFile(
     maxBuffer: number;
     signal?: AbortSignal;
     stdin?: string;
+    env?: Readonly<Record<string, string>>;
+    cwd?: string;
   },
 ): Promise<{ stdout: Uint8Array; stderr: Uint8Array }> {
   return new Promise((resolve, reject) => {
@@ -1021,6 +1662,8 @@ function defaultExecFile(
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer,
         encoding: "buffer",
+        ...(options.env ? { env: { ...options.env } } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
       (err, stdout, stderr) => {
@@ -1116,13 +1759,23 @@ const WINDOWS_CRED_READ_ENCODED_COMMAND = Buffer.from(
 
 function resolveWindowsPowerShellPath(
   env: Readonly<Record<string, string | undefined>>,
+  options: { isRegularFile?: FileStatChecker; skipStatCheck?: boolean } = {},
 ): string | null {
   const sysRoot = (env["SystemRoot"] ?? env["SYSTEMROOT"] ?? "").trim();
-  if (!sysRoot || !/^[A-Za-z]:\\[A-Za-z0-9_. \\-]+$/.test(sysRoot)) {
+  if (
+    !sysRoot ||
+    !/^[A-Za-z]:\\[A-Za-z0-9_. \\-]+$/.test(sysRoot) ||
+    sysRoot.includes("..")
+  ) {
     return null;
   }
   const cleanRoot = sysRoot.replace(/\\+$/, "");
-  return `${cleanRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  const fullPath = `${cleanRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  if (!options.skipStatCheck) {
+    const check = options.isRegularFile ?? defaultIsTrustedRegularFile;
+    if (!check(fullPath)) return null;
+  }
+  return fullPath;
 }
 
 function finalizeSecretBytes(rawBytes: Uint8Array): LocalVaultResolveResult {
@@ -1230,8 +1883,8 @@ function trimSingleTrailingNewline(buf: Uint8Array): Uint8Array {
 /**
  * On-machine credential resolver routing `MachineVaultRef` across the 4 local
  * vault adapters (`hashicorp_vault_agent`, `cyberark_cp`, `conjur`,
- * `windows_credential_manager`) with fail-closed allow-list enforcement and
- * dynamic capability detection.
+ * `windows_credential_manager`) with fail-closed allow-list enforcement,
+ * direct no-proxy DNS-pinned transport, and dynamic capability detection.
  */
 export class LocalVaultResolver {
   private readonly allowRules: readonly LocalVaultAllowRule[];
@@ -1260,14 +1913,15 @@ export class LocalVaultResolver {
     const deps = options.deps ?? {};
     this.env = deps.env ?? process.env;
     this.platform = deps.platform ?? process.platform;
-    this.fetchImpl =
-      deps.fetch ?? ((url, init) => fetch(url, init as RequestInit));
+    // P5-02 & P5-07: default transport uses direct node:http/node:https sockets
+    // with zero ambient proxy inheritance and pinned IP dialing.
+    this.fetchImpl = deps.fetch ?? defaultDirectFetch;
     this.hasCustomExecFile = deps.execFile !== undefined;
     this.execFileImpl = deps.execFile ?? defaultExecFile;
     this.lookupHostImpl = deps.lookupHost ?? defaultLookupHost;
     this.hasCustomReadFile = deps.readFile !== undefined;
     this.readFileImpl = deps.readFile ?? defaultReadBoundedFile;
-    this.isRegularFileImpl = deps.isRegularFile ?? defaultIsRegularFile;
+    this.isRegularFileImpl = deps.isRegularFile ?? defaultIsTrustedRegularFile;
     this.windowsCredReadImpl = deps.windowsCredRead;
 
     this.allowRules = parseLocalVaultAllowList(options.allowPrefixes);
@@ -1310,26 +1964,20 @@ export class LocalVaultResolver {
   /**
    * Dynamically determine which local vault kinds are enabled and usable on
    * this machine (for `capabilities.localVaultKinds` / `capabilities.localVaults`,
-   * OV6). A kind is advertised ONLY when the machine owner's allow-list permits
-   * at least one prefix for it AND its local adapter prerequisites are met.
+   * OV6). A kind is advertised ONLY when the machine owner's allow-list has at
+   * least one explicit rule for it AND its local adapter prerequisites are met.
    */
   supportedKinds(): MachineVaultKind[] {
     if (this.allowRules.length === 0) return [];
     const hasRuleFor = (kind: MachineVaultKind): boolean =>
-      this.allowRules.some((r) => r.kind === undefined || r.kind === kind);
-    const hasExplicitRuleFor = (kind: MachineVaultKind): boolean =>
       this.allowRules.some((r) => r.kind === kind);
 
     const supported: MachineVaultKind[] = [];
 
     // 1. hashicorp_vault_agent
     if (hasRuleFor("hashicorp_vault_agent")) {
-      const addr =
-        this.vaultAgentAddr ??
-        (hasExplicitRuleFor("hashicorp_vault_agent")
-          ? DEFAULT_VAULT_AGENT_ADDR
-          : undefined);
-      if (addr && this.isSyncLoopbackCandidate(addr)) {
+      const addr = this.vaultAgentAddr ?? DEFAULT_VAULT_AGENT_ADDR;
+      if (this.isSyncLoopbackCandidate(addr)) {
         supported.push("hashicorp_vault_agent");
       }
     }
@@ -1340,6 +1988,7 @@ export class LocalVaultResolver {
         allowedBinaries: this.cyberarkAllowedBinaries,
         isRegularFile: this.isRegularFileImpl,
         skipStatCheck: this.hasCustomExecFile,
+        platform: this.platform,
       });
       if (check.ok) {
         supported.push("cyberark_cp");
@@ -1380,8 +2029,10 @@ export class LocalVaultResolver {
     ) {
       const hasPs =
         this.windowsCredReadImpl !== undefined ||
-        this.hasCustomExecFile ||
-        resolveWindowsPowerShellPath(this.env) !== null;
+        resolveWindowsPowerShellPath(this.env, {
+          isRegularFile: this.isRegularFileImpl,
+          skipStatCheck: this.hasCustomExecFile,
+        }) !== null;
       if (hasPs) {
         supported.push("windows_credential_manager");
       }
@@ -1390,14 +2041,18 @@ export class LocalVaultResolver {
     return supported;
   }
 
-  /**
-   * Resolve a `MachineVaultRef` strictly on this machine. Never logs secret
-   * bytes or falls back to the control plane.
-   */
-  async resolve(
+  /** Check whether `ref` is authorized under the current machine-owner policy & destination. */
+  isAuthorized(
     rawRef: unknown,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {},
-  ): Promise<LocalVaultResolveResult> {
+    destination?: LocalVaultDestination,
+  ):
+    | { ok: true; ref: MachineVaultRef }
+    | {
+        ok: false;
+        code: "LOCAL_VAULT_REF_NOT_ALLOWED";
+        reason: "invalid_ref" | "ref_not_allowed" | "destination_not_allowed";
+        message: string;
+      } {
     const parsed = parseMachineVaultRef(rawRef);
     if (!parsed.ok) {
       return {
@@ -1409,14 +2064,47 @@ export class LocalVaultResolver {
     }
     const ref = parsed.value;
 
-    // OV2: fail-closed machine-owner allow-list check before touching any vault.
-    if (!matchesVaultAllowPrefix(ref, this.allowRules)) {
+    // P5-05: refuse non-KV Vault mounts before even checking rules.
+    if (
+      ref.kind === "hashicorp_vault_agent" &&
+      !isVaultAgentMountAllowed(ref.path)
+    ) {
+      return {
+        ok: false,
+        code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+        reason: "ref_not_allowed",
+        message:
+          "Vault Agent reads are restricted to KV secret mounts (system and auth mounts are refused)",
+      };
+    }
+
+    // First check path authorization without destination, then with destination
+    // so callers get a clear refusal reason when a destination pin fails (P5-01).
+    const pathMatches = this.allowRules.some(
+      (rule) =>
+        rule.kind === ref.kind &&
+        matchesCanonicalPrefix(ref, rule.prefix, this.conjurAccount),
+    );
+    if (!pathMatches) {
       return {
         ok: false,
         code: "LOCAL_VAULT_REF_NOT_ALLOWED",
         reason: "ref_not_allowed",
         message:
           "the requested local vault reference is outside this machine's allow-list",
+      };
+    }
+    const destMatches = matchesVaultAllowPrefix(ref, this.allowRules, {
+      conjurAccount: this.conjurAccount,
+      destination,
+    });
+    if (!destMatches) {
+      return {
+        ok: false,
+        code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+        reason: "destination_not_allowed",
+        message:
+          "the target origin or application is not permitted for this local vault reference",
       };
     }
 
@@ -1430,11 +2118,7 @@ export class LocalVaultResolver {
           this.windowsTargetPrefix,
           "windows_credential_manager",
         ) ||
-        !matchesSinglePrefix(
-          "windows_credential_manager",
-          ref.path,
-          this.windowsTargetPrefix,
-        )
+        !matchesSlashSegmentPrefix(ref.path, this.windowsTargetPrefix)
       ) {
         return {
           ok: false,
@@ -1445,6 +2129,27 @@ export class LocalVaultResolver {
         };
       }
     }
+
+    return { ok: true, ref };
+  }
+
+  /**
+   * Resolve a `MachineVaultRef` strictly on this machine. Never logs secret
+   * bytes or falls back to the control plane.
+   */
+  async resolve(
+    rawRef: unknown,
+    options: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      destination?: LocalVaultDestination;
+    } = {},
+  ): Promise<LocalVaultResolveResult> {
+    const auth = this.isAuthorized(rawRef, options.destination);
+    if (!auth.ok) {
+      return auth;
+    }
+    const ref = auth.ref;
 
     if (options.signal?.aborted) {
       return {
@@ -1521,7 +2226,8 @@ export class LocalVaultResolver {
       parsed.username !== "" ||
       parsed.password !== "" ||
       parsed.search !== "" ||
-      parsed.hash !== ""
+      parsed.hash !== "" ||
+      (parsed.pathname !== "" && parsed.pathname !== "/")
     ) {
       return false;
     }
@@ -1530,7 +2236,7 @@ export class LocalVaultResolver {
     return !METADATA_HOSTS.has(host) && !isMetadataOrUnspecifiedIp(host);
   }
 
-  // Adapter 1: HashiCorp Vault Agent (loopback-only HTTP GET, no token) -----
+  // Adapter 1: HashiCorp Vault Agent (loopback-only direct HTTP GET, KV only)
 
   private async resolveHashicorpVaultAgent(
     ref: MachineVaultRef,
@@ -1540,6 +2246,7 @@ export class LocalVaultResolver {
     const endpoint = await validateLoopbackEndpoint(
       rawAddr,
       this.lookupHostImpl,
+      signal,
     );
     if (!endpoint.ok) {
       return {
@@ -1553,14 +2260,15 @@ export class LocalVaultResolver {
     const strippedPath = ref.path.replace(/^\/+/, "");
     const segments = strippedPath.split("/");
     if (
-      segments.length === 0 ||
-      segments.some((s) => s.length === 0 || s === "." || s === "..")
+      segments.length < 2 ||
+      segments.some((s) => s.length === 0 || s === "." || s === "..") ||
+      !isVaultAgentMountAllowed(strippedPath)
     ) {
       return {
         ok: false,
         code: "LOCAL_VAULT_REF_NOT_ALLOWED",
         reason: "invalid_ref",
-        message: "Vault Agent path contains invalid segments",
+        message: "Vault Agent path must target a valid KV secret path",
       };
     }
     const encodedPath = segments.map((s) => encodeURIComponent(s)).join("/");
@@ -1580,11 +2288,14 @@ export class LocalVaultResolver {
     let response: Response;
     try {
       // OV4: never send X-Vault-Token or Authorization; Vault Agent authenticates itself.
+      // P5-02 & P5-07: pinned direct no-proxy transport.
       response = await this.fetchImpl(targetUrl.toString(), {
         method: "GET",
         redirect: "manual",
         headers: { Accept: "application/json" },
         signal,
+        pinnedIp: endpoint.pinnedIp,
+        pinnedFamily: endpoint.pinnedFamily,
       });
     } catch {
       return {
@@ -1596,6 +2307,7 @@ export class LocalVaultResolver {
     }
 
     if (response.status >= 300 && response.status < 400) {
+      await cancelResponseBody(response);
       return {
         ok: false,
         code: "LOCAL_VAULT_UNAVAILABLE",
@@ -1604,6 +2316,7 @@ export class LocalVaultResolver {
       };
     }
     if (!response.ok) {
+      await cancelResponseBody(response);
       return {
         ok: false,
         code: "LOCAL_VAULT_UNAVAILABLE",
@@ -1615,6 +2328,7 @@ export class LocalVaultResolver {
     const body = await readBoundedResponseBytes(
       response,
       MAX_VAULT_RESPONSE_BYTES,
+      signal,
     );
     if (!body.ok) {
       return {
@@ -1694,6 +2408,7 @@ export class LocalVaultResolver {
       allowedBinaries: this.cyberarkAllowedBinaries,
       isRegularFile: this.isRegularFileImpl,
       skipStatCheck: this.hasCustomExecFile,
+      platform: this.platform,
     });
     if (!cli.ok) {
       return {
@@ -1726,7 +2441,7 @@ export class LocalVaultResolver {
       }
     }
 
-    // OV3: strict discrete argv array, shell: false.
+    // OV3 & P5-03: strict discrete argv array, shell: false, minimal env & cwd.
     const args: readonly string[] = [
       "GetPassword",
       "-p",
@@ -1745,6 +2460,8 @@ export class LocalVaultResolver {
         timeoutMs,
         maxBuffer: MAX_VAULT_RESPONSE_BYTES,
         signal,
+        env: minimalChildEnv(this.env, this.platform),
+        cwd: dirname(cli.path),
       });
       stdout = result.stdout;
       stderr = result.stderr;
@@ -1780,6 +2497,7 @@ export class LocalVaultResolver {
     const endpoint = await validateConjurEndpoint(this.conjurUrl, {
       conjurCaFile: this.conjurCaFile,
       lookupHost: this.lookupHostImpl,
+      signal,
     });
     if (!endpoint.ok) {
       return {
@@ -1797,6 +2515,7 @@ export class LocalVaultResolver {
         caBytes = await this.readFileImpl(
           this.conjurCaFile,
           MAX_VAULT_FILE_BYTES,
+          signal,
         );
         caPem = textDecoder.decode(caBytes);
       } catch {
@@ -1811,7 +2530,6 @@ export class LocalVaultResolver {
       }
     }
 
-    // Parse `<account>:variable:<id>` or bare `<id>` with configured account.
     const parsedTarget = this.parseConjurVariableTarget(ref.path);
     if (!parsedTarget.ok) {
       return {
@@ -1823,7 +2541,11 @@ export class LocalVaultResolver {
     }
     const { account, variableId } = parsedTarget;
 
-    const tlsOption = caPem !== undefined ? { tls: { ca: caPem } } : {};
+    const transportOpts = {
+      ...(caPem !== undefined ? { tls: { ca: caPem } } : {}),
+      pinnedIp: endpoint.pinnedIp,
+      pinnedFamily: endpoint.pinnedFamily,
+    };
 
     let authnTokenBytes: Uint8Array | null = null;
     try {
@@ -1831,7 +2553,7 @@ export class LocalVaultResolver {
         endpoint.url,
         account,
         signal,
-        tlsOption,
+        transportOpts,
       );
       if (!tokenRes.ok) {
         return {
@@ -1867,7 +2589,7 @@ export class LocalVaultResolver {
             Accept: "application/octet-stream, text/plain, application/json",
           },
           signal,
-          ...tlsOption,
+          ...transportOpts,
         });
       } catch {
         return {
@@ -1879,6 +2601,7 @@ export class LocalVaultResolver {
       }
 
       if (response.status >= 300 && response.status < 400) {
+        await cancelResponseBody(response);
         return {
           ok: false,
           code: "LOCAL_VAULT_UNAVAILABLE",
@@ -1887,6 +2610,7 @@ export class LocalVaultResolver {
         };
       }
       if (!response.ok) {
+        await cancelResponseBody(response);
         return {
           ok: false,
           code: "LOCAL_VAULT_UNAVAILABLE",
@@ -1898,6 +2622,7 @@ export class LocalVaultResolver {
       const body = await readBoundedResponseBytes(
         response,
         MAX_VAULT_RESPONSE_BYTES,
+        signal,
       );
       if (!body.ok) {
         return {
@@ -1959,31 +2684,24 @@ export class LocalVaultResolver {
   ):
     | { ok: true; account: string; variableId: string }
     | { ok: false; message: string } {
-    const firstColon = rawPath.indexOf(":");
-    if (firstColon > 0) {
-      const secondColon = rawPath.indexOf(":", firstColon + 1);
-      if (secondColon <= firstColon + 1) {
-        return {
-          ok: false,
-          message: "Conjur resource identifier is malformed",
-        };
-      }
-      const account = rawPath.slice(0, firstColon);
-      const resourceKind = rawPath.slice(firstColon + 1, secondColon);
-      const variableId = rawPath.slice(secondColon + 1);
-      if (resourceKind !== "variable" || variableId.length === 0) {
-        return {
-          ok: false,
-          message: "Conjur reference must target a variable resource",
-        };
-      }
-      if (this.conjurAccount !== undefined && this.conjurAccount !== account) {
+    const parts = parseConjurPathParts(rawPath);
+    if (!parts) {
+      return {
+        ok: false,
+        message: "Conjur reference must target a variable resource",
+      };
+    }
+    if (parts.qualified && parts.account) {
+      if (
+        this.conjurAccount !== undefined &&
+        this.conjurAccount !== parts.account
+      ) {
         return {
           ok: false,
           message: "Conjur reference account does not match configured account",
         };
       }
-      return { ok: true, account, variableId };
+      return { ok: true, account: parts.account, variableId: parts.variable };
     }
     if (!this.conjurAccount) {
       return {
@@ -1991,34 +2709,41 @@ export class LocalVaultResolver {
         message: "Conjur account is not configured for bare variable path",
       };
     }
-    return { ok: true, account: this.conjurAccount, variableId: rawPath };
+    return {
+      ok: true,
+      account: this.conjurAccount,
+      variableId: parts.variable,
+    };
   }
 
   private async obtainConjurAuthnToken(
     baseUrl: URL,
     account: string,
     signal: AbortSignal,
-    tlsOption: { tls?: { ca?: string } },
+    transportOpts: {
+      tls?: { ca?: string };
+      pinnedIp: string;
+      pinnedFamily: 4 | 6;
+    },
   ): Promise<
     | { ok: true; tokenBytes: Uint8Array }
     | { ok: false; reason: LocalVaultFailureReason; message: string }
   > {
-    // Prefer a short-lived rotated token file from a local Conjur Authenticator
-    // sidecar/agent when configured.
     if (this.conjurTokenFile) {
       let tokenBytes: Uint8Array | null = null;
       try {
         tokenBytes = await this.readFileImpl(
           this.conjurTokenFile,
           MAX_VAULT_FILE_BYTES,
+          signal,
         );
         const trimmed = trimSingleTrailingNewline(tokenBytes);
-        if (trimmed.byteLength === 0) {
+        if (!isPlausibleConjurAuthnToken(trimmed)) {
           zeroBuffer(trimmed);
           return {
             ok: false,
             reason: "invalid_identity",
-            message: "Conjur authn token file is empty",
+            message: "Conjur authn token file is empty or invalid",
           };
         }
         return { ok: true, tokenBytes: trimmed };
@@ -2048,6 +2773,7 @@ export class LocalVaultResolver {
         idFileBytes = await this.readFileImpl(
           this.conjurIdentityFile,
           MAX_VAULT_FILE_BYTES,
+          signal,
         );
       } catch {
         return {
@@ -2087,7 +2813,7 @@ export class LocalVaultResolver {
           headers: { "Content-Type": "text/plain" },
           body: authBody,
           signal,
-          ...tlsOption,
+          ...transportOpts,
         });
       } catch {
         return {
@@ -2100,6 +2826,7 @@ export class LocalVaultResolver {
       }
 
       if (response.status >= 300 && response.status < 400) {
+        await cancelResponseBody(response);
         return {
           ok: false,
           reason: "redirect_refused",
@@ -2107,6 +2834,7 @@ export class LocalVaultResolver {
         };
       }
       if (!response.ok) {
+        await cancelResponseBody(response);
         return {
           ok: false,
           reason: "request_failed",
@@ -2116,6 +2844,7 @@ export class LocalVaultResolver {
       const tokenBody = await readBoundedResponseBytes(
         response,
         MAX_VAULT_RESPONSE_BYTES,
+        signal,
       );
       if (!tokenBody.ok) {
         return {
@@ -2124,12 +2853,12 @@ export class LocalVaultResolver {
           message: "failed to read Conjur authn token",
         };
       }
-      if (tokenBody.bytes.byteLength === 0) {
+      if (!isPlausibleConjurAuthnToken(tokenBody.bytes)) {
         zeroBuffer(tokenBody.bytes);
         return {
           ok: false,
           reason: "malformed_response",
-          message: "Conjur returned an empty authn token",
+          message: "Conjur returned an empty or malformed authn token",
         };
       }
       return { ok: true, tokenBytes: tokenBody.bytes };
@@ -2155,7 +2884,6 @@ export class LocalVaultResolver {
       };
     }
 
-    // Native/injected CredReadW path.
     if (this.windowsCredReadImpl) {
       let cred: { username?: string; passwordBytes: Uint8Array } | null;
       try {
@@ -2183,7 +2911,10 @@ export class LocalVaultResolver {
       );
     }
 
-    const psPath = resolveWindowsPowerShellPath(this.env);
+    const psPath = resolveWindowsPowerShellPath(this.env, {
+      isRegularFile: this.isRegularFileImpl,
+      skipStatCheck: this.hasCustomExecFile,
+    });
     if (!psPath) {
       return {
         ok: false,
@@ -2211,6 +2942,7 @@ export class LocalVaultResolver {
         maxBuffer: MAX_VAULT_RESPONSE_BYTES,
         signal,
         stdin: ref.path,
+        env: minimalChildEnv(this.env, this.platform),
       });
       stdout = result.stdout;
       stderr = result.stderr;

@@ -495,6 +495,8 @@ export class DeskManager {
   private shell = true;
   private stopped = false;
   private localVaultCfg: LocalVaultConfig = {};
+  private localVaultPolicyFingerprint = "";
+  private localVaultPolicyRev = 0;
   // Kill switch pressed through the own-machine safety layer (CLI, HTTP).
   private localKill = false;
   // Aborted by the kill switch: every action in flight stops at once.
@@ -1956,11 +1958,18 @@ export class DeskManager {
       DESK_CONFIG.localVaultWindowsPrefix,
     );
     const allowPrefixes = allowRaw
-      ? parseLocalVaultAllowList(allowRaw).map((r) =>
-          r.kind ? `${r.kind}:${r.prefix}` : r.prefix,
-        )
+      ? parseLocalVaultAllowList(allowRaw).map((r) => {
+          const parts = [`${r.kind}:${r.prefix}`];
+          if (r.allowedOrigin !== undefined) {
+            parts.push(`origin=${r.allowedOrigin}`);
+          }
+          if (r.allowedApp !== undefined) {
+            parts.push(`app=${r.allowedApp}`);
+          }
+          return parts.join("|");
+        })
       : undefined;
-    this.localVaultCfg = {
+    const nextCfg: LocalVaultConfig = {
       ...(allowPrefixes !== undefined ? { allowPrefixes } : {}),
       ...(vaultAgentAddr !== undefined ? { vaultAgentAddr } : {}),
       ...(cyberarkCliPath !== undefined ? { cyberarkCliPath } : {}),
@@ -1971,11 +1980,22 @@ export class DeskManager {
       ...(conjurCaFile !== undefined ? { conjurCaFile } : {}),
       ...(windowsTargetPrefix !== undefined ? { windowsTargetPrefix } : {}),
     };
+    const fingerprint = JSON.stringify(nextCfg);
+    if (fingerprint !== this.localVaultPolicyFingerprint) {
+      this.localVaultPolicyFingerprint = fingerprint;
+      this.localVaultPolicyRev += 1;
+    }
+    this.localVaultCfg = nextCfg;
   }
 
   /** Machine-owner local vault settings read from agent config (P5-09b). */
   localVaultConfig(): LocalVaultConfig {
     return this.localVaultCfg;
+  }
+
+  /** Monotonic revision of the machine-owner local vault policy (P5-06). */
+  localVaultPolicyVersion(): number {
+    return this.localVaultPolicyRev;
   }
 
   /** Refresh local vault settings from agent config (for live capability checks). */

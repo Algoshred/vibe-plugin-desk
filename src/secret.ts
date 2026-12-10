@@ -32,6 +32,7 @@ import type {
   JobEvents,
 } from "./run-events.js";
 import {
+  type LocalVaultDestination,
   type LocalVaultErrorCode,
   type LocalVaultFailureReason,
   type LocalVaultResolver,
@@ -1077,6 +1078,7 @@ export type SecretFillResolutionRequest =
       reference: MachineVaultRef;
       stepId: string;
       expectedWindow?: DesktopWindowBinding;
+      destination?: LocalVaultDestination;
       signal?: AbortSignal;
       stepDeadlineMs?: number;
       expectedAttempt?: () => boolean;
@@ -1093,8 +1095,14 @@ export interface JobSecretResolverOptions {
   deadlineMs: number;
   scrubber: SecretScrubber;
   now?: () => number;
-  /** On-machine local vault resolver (P5-09b; OV1–OV5). Never falls back to bridge. */
-  localVault?: LocalVaultResolver;
+  /**
+   * On-machine local vault resolver or live provider (P5-09b; OV1–OV5, P5-06).
+   * Using a function or `refreshLocalVault` ensures policy revocations take
+   * effect immediately on running and paused jobs. Never falls back to bridge.
+   */
+  localVault?: LocalVaultResolver | (() => LocalVaultResolver | undefined);
+  /** Optional async refresh hook called before and after local vault retrieval (P5-06). */
+  refreshLocalVault?: () => Promise<LocalVaultResolver | undefined>;
   /** Step-bound authorized ON_MACHINE vault reference lookup for this job. */
   authorizedLocalVaultRef?: (
     stepId: string,
@@ -1171,6 +1179,14 @@ export class JobSecretResolver {
       return fail(
         "step_mismatch",
         "secret reference may only be redeemed by its active step",
+      );
+    }
+    // P5-14 / OV1: control-plane redemption is strictly forbidden for any step
+    // authorized for ON_MACHINE retrieval.
+    if (this.options.authorizedLocalVaultRef?.(stepId) !== undefined) {
+      return fail(
+        "ref_mismatch",
+        "control-plane redemption is forbidden for an on-machine vault step",
       );
     }
     const expectedRef = this.options.authorizedRef(stepId);
@@ -1333,6 +1349,7 @@ export class JobSecretResolver {
     reference: MachineVaultRef;
     stepId: string;
     expectedWindow?: DesktopWindowBinding;
+    destination?: LocalVaultDestination;
     signal?: AbortSignal;
     stepDeadlineMs?: number;
     expectedAttempt?: () => boolean;
@@ -1414,7 +1431,15 @@ export class JobSecretResolver {
       expectedWindow = expectedWindow ?? authorized.expectedWindow;
     }
 
-    const localVault = this.options.localVault;
+    const currentVault = async (): Promise<LocalVaultResolver | undefined> => {
+      if (this.options.refreshLocalVault) {
+        return this.options.refreshLocalVault();
+      }
+      const lv = this.options.localVault;
+      return typeof lv === "function" ? lv() : lv;
+    };
+
+    const localVault = await currentVault();
     if (!localVault) {
       return fail(
         "LOCAL_VAULT_UNAVAILABLE",
@@ -1435,6 +1460,9 @@ export class JobSecretResolver {
     const resolved = await localVault.resolve(ref, {
       signal: request.signal,
       timeoutMs: remainingMs,
+      ...(request.destination !== undefined
+        ? { destination: request.destination }
+        : {}),
     });
     if (!resolved.ok) {
       // OV1: never fall back to control-plane `desk.secret.redeem`.
@@ -1446,6 +1474,19 @@ export class JobSecretResolver {
       // Register with scrubber immediately so even a post-resolve cancellation
       // cannot leak secret bytes through any log, event, or error.
       this.options.scrubber.registerSecret(secretBytes);
+
+      // P5-06: re-check live policy after async vault lookup so any mid-flight
+      // revocation zeroes the secret and refuses delivery.
+      const postVault = await currentVault();
+      const postAuth = postVault?.isAuthorized(ref, request.destination);
+      if (!postVault || !postAuth?.ok) {
+        zeroBuffer(secretBytes);
+        return fail(
+          "LOCAL_VAULT_REF_NOT_ALLOWED",
+          postAuth && !postAuth.ok ? postAuth.reason : "ref_not_allowed",
+          "local vault authorization was revoked before secret delivery",
+        );
+      }
 
       const authAfter = this.options.authorizedLocalVaultRef?.(stepId);
       const authStillMatches =
@@ -1526,17 +1567,27 @@ export class JobSecretResolver {
         reference: request.reference,
         stepId: request.stepId,
         expectedWindow: request.expectedWindow,
+        destination: request.destination,
         signal: request.signal,
         stepDeadlineMs: request.stepDeadlineMs,
         expectedAttempt: request.expectedAttempt,
       });
     }
-    return this.redeem({
-      ref: request.ref,
-      stepId: request.stepId,
-      signal: request.signal,
-      stepDeadlineMs: request.stepDeadlineMs,
-      expectedAttempt: request.expectedAttempt,
+    if (request.retrieval === "CONTROL_PLANE") {
+      return this.redeem({
+        ref: request.ref,
+        stepId: request.stepId,
+        signal: request.signal,
+        stepDeadlineMs: request.stepDeadlineMs,
+        expectedAttempt: request.expectedAttempt,
+      });
+    }
+    // P5-14: exhaustive runtime fail-closed guard (never defaults to control plane).
+    return Promise.resolve({
+      ok: false,
+      code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+      reason: "invalid_ref",
+      message: "unsupported secret retrieval mode",
     });
   }
 

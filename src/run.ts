@@ -254,20 +254,42 @@ function isPlainObj(value: unknown): value is Record<string, unknown> {
 
 /**
  * Verify that no script step embeds a `machineVaultRef` or `reference` object
- * directly in the script body (OV2: on-machine vault references live only on
- * connection management / top-level dispatch bindings, never in a script).
+ * directly in the script body (OV2), within a strict traversal depth and node
+ * budget so oversized/deep payloads fail closed (P5-15).
  */
-function scriptContainsMachineVaultRef(value: unknown, depth = 0): boolean {
-  if (depth > 32 || value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) {
-    return value.some((item) => scriptContainsMachineVaultRef(item, depth + 1));
-  }
-  const rec = value as Record<string, unknown>;
-  if ("machineVaultRef" in rec || "reference" in rec) return true;
-  for (const v of Object.values(rec)) {
-    if (scriptContainsMachineVaultRef(v, depth + 1)) return true;
-  }
-  return false;
+const MAX_SCRIPT_TRAVERSAL_DEPTH = 32;
+const MAX_SCRIPT_TRAVERSAL_NODES = 10_000;
+
+function assertScriptHasNoMachineVaultRef(value: unknown): void {
+  const budget = { nodes: 0 };
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > MAX_SCRIPT_TRAVERSAL_DEPTH) {
+      throw new DeskRunBadRequest(
+        "script exceeds maximum nesting depth during secret-reference inspection",
+      );
+    }
+    if (node === null || typeof node !== "object") return;
+    budget.nodes += 1;
+    if (budget.nodes > MAX_SCRIPT_TRAVERSAL_NODES) {
+      throw new DeskRunBadRequest(
+        "script exceeds maximum node budget during secret-reference inspection",
+      );
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if ("machineVaultRef" in rec || "reference" in rec) {
+      throw new DeskRunBadRequest(
+        "script steps must not contain machineVaultRef or reference fields",
+      );
+    }
+    for (const v of Object.values(rec)) {
+      visit(v, depth + 1);
+    }
+  };
+  visit(value, 0);
 }
 
 function parseOnMachineStepEntry(
@@ -346,11 +368,36 @@ function extractOnMachineRunPayload(payload: unknown): {
   if (!isPlainObj(payload)) {
     return { sanitizedPayload: payload, onMachineVaultRefs };
   }
-  if (scriptContainsMachineVaultRef(payload["script"])) {
+  // Enforce array length caps BEFORE scanning or copying entries (P5-15).
+  if (
+    payload["secretRefs"] !== undefined &&
+    (!Array.isArray(payload["secretRefs"]) ||
+      payload["secretRefs"].length > DESK_V3_LIMITS.runSecretRefs)
+  ) {
     throw new DeskRunBadRequest(
-      "script steps must not contain machineVaultRef or reference fields",
+      `secretRefs must be an array of at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
     );
   }
+  if (
+    payload["machineVaultRefs"] !== undefined &&
+    (!Array.isArray(payload["machineVaultRefs"]) ||
+      payload["machineVaultRefs"].length > DESK_V3_LIMITS.runSecretRefs)
+  ) {
+    throw new DeskRunBadRequest(
+      `machineVaultRefs must be an array of at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+    );
+  }
+  const totalBindingEntries =
+    (Array.isArray(payload["secretRefs"]) ? payload["secretRefs"].length : 0) +
+    (Array.isArray(payload["machineVaultRefs"])
+      ? payload["machineVaultRefs"].length
+      : 0);
+  if (totalBindingEntries > DESK_V3_LIMITS.runSecretRefs) {
+    throw new DeskRunBadRequest(
+      `combined secretRefs and machineVaultRefs must be at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+    );
+  }
+  assertScriptHasNoMachineVaultRef(payload["script"]);
 
   const controlPlaneStepIds = new Set<string>();
   const addOnMachine = (entry: AuthorizedOnMachineVaultRef, label: string) => {
@@ -543,6 +590,7 @@ interface Job {
     signal: AbortSignal;
     deadlineMs: number;
     mode: "control_plane" | "on_machine";
+    consumed: boolean;
     onMachine?: AuthorizedOnMachineVaultRef;
     localError?: {
       code: LocalVaultErrorCode;
@@ -642,12 +690,16 @@ export class DeskRunner {
           job.activeBrowserSecret?.attemptId === attemptId;
 
         if (active.mode === "on_machine") {
-          if (!active.onMachine) return null;
+          // P5-10: atomically claim per-attempt handle so duplicate/stale calls never re-read the vault.
+          if (!active.onMachine || active.consumed) return null;
+          active.consumed = true;
           // OV1: ON_MACHINE resolves locally ONLY; never falls back to bridge.redeemSecret.
+          // P5-01: forward verified page origin as destination for owner-pinned allow-list checks.
           const resolved = await job.secretResolver.resolveLocal({
             reference: active.onMachine.reference,
             stepId: active.stepId,
             expectedWindow: active.onMachine.expectedWindow,
+            destination: { origin: active.origin },
             signal: active.signal,
             stepDeadlineMs: active.deadlineMs,
             expectedAttempt,
@@ -777,7 +829,10 @@ export class DeskRunner {
     const actions = rawActions.filter(
       (a) => a !== "secret_fill" && !DISABLED_SECRET_ACTIONS.has(a),
     );
-    const localVaultKinds = this.resolveLocalVault().supportedKinds();
+    const localVaultKinds =
+      kind === "browser" || ownBool(desk, "enforcesExpectedWindow") === true
+        ? this.resolveLocalVault().supportedKinds()
+        : [];
     const providerSupportsSecretFill =
       kind === "browser"
         ? rawActions.includes("secret_fill")
@@ -1113,7 +1168,6 @@ export class DeskRunner {
           );
     const deadlineMs = Date.now() + request.timeoutMs;
     const jobRef: { current: Job | null } = { current: null };
-    const localVault = this.resolveLocalVault();
     const secretResolver = new JobSecretResolver({
       jobId: request.jobId,
       deskId: request.deskId,
@@ -1123,7 +1177,14 @@ export class DeskRunner {
       authorizedRef: (stepId) => jobRef.current?.context?.secretRef(stepId),
       authorizedLocalVaultRef: (stepId) =>
         jobRef.current?.onMachineVaultRefs.get(stepId),
-      localVault,
+      // P5-06: dynamically read & refresh machine-owner local vault policy on every retrieval.
+      localVault: () => this.resolveLocalVault(),
+      refreshLocalVault: async () => {
+        if (!this.options.localVault) {
+          await this.options.manager.refreshLocalVaultConfig();
+        }
+        return this.resolveLocalVault();
+      },
       isFenced: () => jobRef.current?.context?.fenced() ?? true,
       deadlineMs,
       scrubber,
@@ -1814,8 +1875,10 @@ export class DeskRunner {
             );
           }
         }
+        // P5-10: mint a fresh unpredictable per-attempt handle so delayed or
+        // duplicate callbacks from a prior attempt can never match a retry/resume.
         const browserRef = isOnMachineMode
-          ? onMachineSentinel(job.localVaultNonce, stepId)
+          ? onMachineSentinel(crypto.randomUUID(), stepId)
           : action.secretRef;
         job.activeBrowserSecret = {
           attemptId,
@@ -1825,6 +1888,7 @@ export class DeskRunner {
           signal: combinedSignal,
           deadlineMs: stepDeadlineMs,
           mode: isOnMachineMode ? "on_machine" : "control_plane",
+          consumed: false,
           ...(onMachineEntry ? { onMachine: onMachineEntry } : {}),
         };
         const browserAction: Extract<DeskAction, { type: "secret_fill" }> = {
@@ -1941,7 +2005,24 @@ export class DeskRunner {
       let zeroSecret: () => void;
 
       if (isOnMachineMode && onMachineEntry) {
-        // Pre-validate that a desktop window binding exists before calling the local vault.
+        // P5-11: desktop ON_MACHINE requires atomic expectedWindow enforcement
+        // on the provider so focus shifts cannot redirect plaintext.
+        const liveProviderCaps = this.options.manager.capabilitiesOf(
+          job.provider,
+        );
+        if (ownBool(liveProviderCaps, "enforcesExpectedWindow") !== true) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "UNSUPPORTED_ON_DESK",
+              message:
+                "desktop ON_MACHINE secret_fill requires a provider that enforces expectedWindow atomically",
+            },
+          };
+        }
+        // Pre-validate desktop window binding & live focused window BEFORE
+        // retrieving the credential from the local vault (P5-01, P5-11).
         const preBindings: DesktopWindowBinding[] = [
           ...(stepBinding ? [stepBinding] : []),
           ...(actionWindowBinding ? [actionWindowBinding] : []),
@@ -1949,17 +2030,58 @@ export class DeskRunner {
             ? [onMachineEntry.expectedWindow]
             : []),
         ];
-        if (preBindings.length === 0) {
-          return secretFailure(
-            "invalid_window_binding",
-            "desktop secret_fill requires an expected window binding",
+        const preOs = desktopOsOf(kind);
+        const preMerged = mergeDesktopWindowBindings(preBindings, preOs);
+        if (!preMerged.ok) {
+          return secretFailure(preMerged.reason, preMerged.message);
+        }
+        const preRemaining = stepDeadlineMs - Date.now();
+        if (preRemaining <= 0) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_UNAVAILABLE",
+            "expired",
+            "the secret step has expired",
           );
         }
+        const preLive = await this.inspectLiveDesktopWindow(
+          job,
+          context,
+          stepId,
+          preRemaining,
+          combinedSignal,
+        );
+        const stateAfterPreInspect = this.stateOf(job);
+        if (stateAfterPreInspect === "ended") return over();
+        if (stateAfterPreInspect !== "running") return cutOff();
+        if (context.fenced()) {
+          this.pause(job, "takeover");
+          return cutOff();
+        }
+        const preRefProvenance =
+          action.target.by === "ref"
+            ? (job.refs.get(action.target.ref) ?? null)
+            : undefined;
+        for (const binding of preBindings) {
+          const preVerdict = verifyDesktopWindowBinding(binding, preLive, {
+            os: preOs,
+            target: action.target,
+            refProvenance: preRefProvenance,
+          });
+          if (!preVerdict.ok) {
+            return secretFailure(preVerdict.reason, preVerdict.message);
+          }
+        }
+
         // OV1: ON_MACHINE resolves strictly locally — NEVER calls bridge.redeemSecret.
+        // P5-01: pass verified desktop destination for owner-pinned allow-list checks.
         const local = await job.secretResolver.resolveLocal({
           reference: onMachineEntry.reference,
           stepId,
           expectedWindow: onMachineEntry.expectedWindow,
+          destination: {
+            app: preMerged.value.app,
+            processName: preMerged.value.processName,
+          },
           signal: combinedSignal,
           stepDeadlineMs,
           expectedAttempt,
@@ -2440,6 +2562,26 @@ export class DeskRunner {
 
   /** `desk.resume`: the hand back of a paused job. */
   async resume(payload: unknown): Promise<JobAnswer> {
+    // P5-14: inspect raw resume secretRefs before SDK projection so contradictory
+    // ON_MACHINE or unknown fields are rejected fail-closed instead of stripped.
+    if (isPlainObj(payload) && payload["secretRefs"] !== undefined) {
+      const rawRefs = payload["secretRefs"];
+      if (!Array.isArray(rawRefs)) {
+        throw new DeskRunBadRequest("secretRefs must be an array");
+      }
+      for (const [i, item] of rawRefs.entries()) {
+        if (!isPlainObj(item)) {
+          throw new DeskRunBadRequest(`secretRefs[${i}] must be an object`);
+        }
+        for (const key of Object.keys(item)) {
+          if (key !== "stepId" && key !== "ref") {
+            throw new DeskRunBadRequest(
+              `secretRefs[${i}] contains unsupported field '${key}' on desk.resume`,
+            );
+          }
+        }
+      }
+    }
     const parsed = parseDeskResumeRequest(payload);
     if (!parsed.ok) throw new DeskRunBadRequest(parsed.error);
     const { jobId, fencingToken, secretRefs } = parsed.value;
@@ -2453,6 +2595,7 @@ export class DeskRunner {
       return no(errorOf("DESK_UNAVAILABLE", "no such running job"));
     }
     await job.quiesced;
+    // P5-06: refresh local vault policy on handback alongside remoteControlOn.
     if (!(await this.options.manager.remoteControlOn())) {
       return no(
         errorOf("LOCAL_CONSENT_OFF", "remote control is off on this machine"),
