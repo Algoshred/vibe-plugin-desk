@@ -56,6 +56,11 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import type { DesktopWindowBinding } from "./secret.js";
 import {
+  LOCAL_VAULT_CONFIG,
+  type LocalVaultConfig,
+  parseLocalVaultAllowList,
+} from "./secrets/local-vault.js";
+import {
   DESK_VISION_PLUGIN_NAME,
   DESK_VISION_PROVIDER_TYPE,
   type DecodedCaptureCheck,
@@ -100,6 +105,24 @@ export const DESK_CONFIG = {
    * default).
    */
   allowShell: "desk.allow-shell",
+  /** Machine owner's allow-list of local vault path prefixes (P5-09b, OV2). */
+  localVaultAllow: LOCAL_VAULT_CONFIG.allow,
+  /** Loopback HashiCorp Vault Agent URL override (P5-09b, OV4). */
+  localVaultAgentAddr: LOCAL_VAULT_CONFIG.vaultAgentAddr,
+  /** Machine-owner-configured absolute path to CyberArk CLIPasswordSDK (OV3). */
+  localVaultCyberarkCliPath: LOCAL_VAULT_CONFIG.cyberarkCliPath,
+  /** Conjur appliance/agent URL override (P5-09b). */
+  localVaultConjurUrl: LOCAL_VAULT_CONFIG.conjurUrl,
+  /** Conjur account override (P5-09b). */
+  localVaultConjurAccount: LOCAL_VAULT_CONFIG.conjurAccount,
+  /** Conjur local identity / `.netrc` file path (P5-09b). */
+  localVaultConjurIdentityFile: LOCAL_VAULT_CONFIG.conjurIdentityFile,
+  /** Short-lived Conjur authn token file path (P5-09b). */
+  localVaultConjurTokenFile: LOCAL_VAULT_CONFIG.conjurTokenFile,
+  /** PEM CA bundle path for non-loopback HTTPS Conjur (P5-09b). */
+  localVaultConjurCaFile: LOCAL_VAULT_CONFIG.conjurCaFile,
+  /** Dedicated Windows Credential Manager target prefix (P5-09b, OV5). */
+  localVaultWindowsPrefix: LOCAL_VAULT_CONFIG.windowsTargetPrefix,
 } as const;
 
 const ON = new Set(["on", "true", "1", "yes"]);
@@ -471,6 +494,7 @@ export class DeskManager {
   private killed = false;
   private shell = true;
   private stopped = false;
+  private localVaultCfg: LocalVaultConfig = {};
   // Kill switch pressed through the own-machine safety layer (CLI, HTTP).
   private localKill = false;
   // Aborted by the kill switch: every action in flight stops at once.
@@ -1905,11 +1929,59 @@ export class DeskManager {
   }
 
   private async refreshSafety(): Promise<void> {
+    const readRaw = async (key: string): Promise<string | undefined> => {
+      const value = (await this.host?.getConfig?.(key))?.trim();
+      return value && value.length > 0 ? value : undefined;
+    };
     const read = async (key: string) =>
-      ((await this.host?.getConfig?.(key)) ?? "").trim().toLowerCase();
+      ((await readRaw(key)) ?? "").toLowerCase();
     this.consent = ON.has(await read(DESK_CONFIG.remoteControl));
     this.killed = ON.has(await read(DESK_CONFIG.killSwitch));
     this.shell = !OFF.has(await read(DESK_CONFIG.allowShell));
+    const allowRaw = await readRaw(DESK_CONFIG.localVaultAllow);
+    const vaultAgentAddr = await readRaw(DESK_CONFIG.localVaultAgentAddr);
+    const cyberarkCliPath = await readRaw(
+      DESK_CONFIG.localVaultCyberarkCliPath,
+    );
+    const conjurUrl = await readRaw(DESK_CONFIG.localVaultConjurUrl);
+    const conjurAccount = await readRaw(DESK_CONFIG.localVaultConjurAccount);
+    const conjurIdentityFile = await readRaw(
+      DESK_CONFIG.localVaultConjurIdentityFile,
+    );
+    const conjurTokenFile = await readRaw(
+      DESK_CONFIG.localVaultConjurTokenFile,
+    );
+    const conjurCaFile = await readRaw(DESK_CONFIG.localVaultConjurCaFile);
+    const windowsTargetPrefix = await readRaw(
+      DESK_CONFIG.localVaultWindowsPrefix,
+    );
+    const allowPrefixes = allowRaw
+      ? parseLocalVaultAllowList(allowRaw).map((r) =>
+          r.kind ? `${r.kind}:${r.prefix}` : r.prefix,
+        )
+      : undefined;
+    this.localVaultCfg = {
+      ...(allowPrefixes !== undefined ? { allowPrefixes } : {}),
+      ...(vaultAgentAddr !== undefined ? { vaultAgentAddr } : {}),
+      ...(cyberarkCliPath !== undefined ? { cyberarkCliPath } : {}),
+      ...(conjurUrl !== undefined ? { conjurUrl } : {}),
+      ...(conjurAccount !== undefined ? { conjurAccount } : {}),
+      ...(conjurIdentityFile !== undefined ? { conjurIdentityFile } : {}),
+      ...(conjurTokenFile !== undefined ? { conjurTokenFile } : {}),
+      ...(conjurCaFile !== undefined ? { conjurCaFile } : {}),
+      ...(windowsTargetPrefix !== undefined ? { windowsTargetPrefix } : {}),
+    };
+  }
+
+  /** Machine-owner local vault settings read from agent config (P5-09b). */
+  localVaultConfig(): LocalVaultConfig {
+    return this.localVaultCfg;
+  }
+
+  /** Refresh local vault settings from agent config (for live capability checks). */
+  async refreshLocalVaultConfig(): Promise<LocalVaultConfig> {
+    await this.refreshSafety();
+    return this.localVaultCfg;
   }
 
   /** False when the person switched shell steps off for this machine. */

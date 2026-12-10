@@ -31,6 +31,13 @@ import type {
   JobBridge,
   JobEvents,
 } from "./run-events.js";
+import {
+  type LocalVaultErrorCode,
+  type LocalVaultFailureReason,
+  type LocalVaultResolver,
+  type MachineVaultRef,
+  parseMachineVaultRef,
+} from "./secrets/local-vault.js";
 
 /** Provider type compatible with `vibe-plugin-desk-browser` secret lookup. */
 export const DESK_SECRET_PROVIDER_TYPE = "desk-secret";
@@ -1023,6 +1030,58 @@ export class SecretScrubber {
   }
 }
 
+/** Step-bound ON_MACHINE vault reference authorized on a `desk.run` job (P5-09b). */
+export interface AuthorizedOnMachineVaultRef {
+  stepId: string;
+  reference: MachineVaultRef;
+  expectedWindow?: DesktopWindowBinding;
+}
+
+export type LocalSecretResolveFailureReason =
+  | LocalVaultFailureReason
+  | "resolver_closed"
+  | "fenced"
+  | "expired"
+  | "step_mismatch"
+  | "ref_mismatch"
+  | "no_local_vault";
+
+export type LocalSecretResolveResult =
+  | {
+      ok: true;
+      /** Mutable UTF-8 secret bytes. Caller MUST call `zero()` in `finally`. */
+      bytes: Uint8Array;
+      /** Desktop window binding supplied with the step authorization, if present. */
+      expectedWindow?: DesktopWindowBinding;
+      /** Immediately zeroes `bytes` and releases the handle. */
+      zero: () => void;
+    }
+  | {
+      ok: false;
+      code: LocalVaultErrorCode;
+      reason: LocalSecretResolveFailureReason;
+      message: string;
+    };
+
+export type SecretFillResolutionRequest =
+  | {
+      retrieval: "CONTROL_PLANE";
+      ref: string;
+      stepId: string;
+      signal?: AbortSignal;
+      stepDeadlineMs?: number;
+      expectedAttempt?: () => boolean;
+    }
+  | {
+      retrieval: "ON_MACHINE";
+      reference: MachineVaultRef;
+      stepId: string;
+      expectedWindow?: DesktopWindowBinding;
+      signal?: AbortSignal;
+      stepDeadlineMs?: number;
+      expectedAttempt?: () => boolean;
+    };
+
 export interface JobSecretResolverOptions {
   jobId: string;
   deskId: string;
@@ -1034,6 +1093,12 @@ export interface JobSecretResolverOptions {
   deadlineMs: number;
   scrubber: SecretScrubber;
   now?: () => number;
+  /** On-machine local vault resolver (P5-09b; OV1–OV5). Never falls back to bridge. */
+  localVault?: LocalVaultResolver;
+  /** Step-bound authorized ON_MACHINE vault reference lookup for this job. */
+  authorizedLocalVaultRef?: (
+    stepId: string,
+  ) => AuthorizedOnMachineVaultRef | undefined;
 }
 
 /**
@@ -1252,6 +1317,227 @@ export class JobSecretResolver {
     } finally {
       if (secretBytes) zeroBuffer(secretBytes);
     }
+  }
+
+  /**
+   * Resolve an `ON_MACHINE` vault reference strictly through the local vault
+   * adapter on this machine (P5-09b, OV1–OV5).
+   *
+   * Security invariants:
+   * - NEVER calls `bridge.redeemSecret` or falls back to the control plane.
+   * - Registers resolved secret bytes with `SecretScrubber` immediately.
+   * - Tracks the mutable `Uint8Array` in `liveBuffers` and zeroes it in
+   *   `finally` on abort, fencing, expiry, or `dispose()`.
+   */
+  async resolveLocal(request: {
+    reference: MachineVaultRef;
+    stepId: string;
+    expectedWindow?: DesktopWindowBinding;
+    signal?: AbortSignal;
+    stepDeadlineMs?: number;
+    expectedAttempt?: () => boolean;
+  }): Promise<LocalSecretResolveResult> {
+    const fail = (
+      code: LocalVaultErrorCode,
+      reason: LocalSecretResolveFailureReason,
+      message: string,
+    ): LocalSecretResolveResult => ({
+      ok: false,
+      code,
+      reason,
+      message,
+    });
+
+    const parsedRef = parseMachineVaultRef(request.reference);
+    if (!parsedRef.ok) {
+      return fail(
+        "LOCAL_VAULT_REF_NOT_ALLOWED",
+        "invalid_ref",
+        parsedRef.message,
+      );
+    }
+    const ref = parsedRef.value;
+    const stepId = request.stepId;
+
+    if (this.closed) {
+      return fail(
+        "LOCAL_VAULT_UNAVAILABLE",
+        "resolver_closed",
+        "the secret resolver for this job ended",
+      );
+    }
+    if (request.signal?.aborted || request.expectedAttempt?.() === false) {
+      return fail(
+        "LOCAL_VAULT_UNAVAILABLE",
+        "aborted",
+        "local vault retrieval was aborted",
+      );
+    }
+    if (this.options.isFenced()) {
+      return fail(
+        "LOCAL_VAULT_UNAVAILABLE",
+        "fenced",
+        "the desk lease was fenced out before local vault retrieval",
+      );
+    }
+    if (this.expired(request.stepDeadlineMs)) {
+      return fail(
+        "LOCAL_VAULT_UNAVAILABLE",
+        "expired",
+        "the secret step has expired",
+      );
+    }
+    const activeStep = this.options.activeStepId();
+    if (!stepId || !activeStep || stepId !== activeStep) {
+      return fail(
+        "LOCAL_VAULT_REF_NOT_ALLOWED",
+        "step_mismatch",
+        "local vault reference may only be resolved by its active step",
+      );
+    }
+
+    let expectedWindow = request.expectedWindow;
+    if (this.options.authorizedLocalVaultRef) {
+      const authorized = this.options.authorizedLocalVaultRef(stepId);
+      if (
+        !authorized ||
+        authorized.reference.kind !== ref.kind ||
+        authorized.reference.path !== ref.path ||
+        authorized.reference.field !== ref.field
+      ) {
+        return fail(
+          "LOCAL_VAULT_REF_NOT_ALLOWED",
+          "ref_mismatch",
+          "no authorized on-machine vault reference matches this step",
+        );
+      }
+      expectedWindow = expectedWindow ?? authorized.expectedWindow;
+    }
+
+    const localVault = this.options.localVault;
+    if (!localVault) {
+      return fail(
+        "LOCAL_VAULT_UNAVAILABLE",
+        "no_local_vault",
+        "no local vault resolver is configured on this machine",
+      );
+    }
+
+    const remainingMs = Math.max(
+      1,
+      Math.min(
+        this.options.deadlineMs - this.now(),
+        request.stepDeadlineMs !== undefined
+          ? request.stepDeadlineMs - this.now()
+          : Number.POSITIVE_INFINITY,
+      ),
+    );
+    const resolved = await localVault.resolve(ref, {
+      signal: request.signal,
+      timeoutMs: remainingMs,
+    });
+    if (!resolved.ok) {
+      // OV1: never fall back to control-plane `desk.secret.redeem`.
+      return fail(resolved.code, resolved.reason, resolved.message);
+    }
+
+    let secretBytes: Uint8Array | null = resolved.bytes;
+    try {
+      // Register with scrubber immediately so even a post-resolve cancellation
+      // cannot leak secret bytes through any log, event, or error.
+      this.options.scrubber.registerSecret(secretBytes);
+
+      const authAfter = this.options.authorizedLocalVaultRef?.(stepId);
+      const authStillMatches =
+        !this.options.authorizedLocalVaultRef ||
+        (authAfter !== undefined &&
+          authAfter.reference.kind === ref.kind &&
+          authAfter.reference.path === ref.path &&
+          authAfter.reference.field === ref.field);
+
+      if (
+        this.closed ||
+        request.signal?.aborted ||
+        request.expectedAttempt?.() === false ||
+        this.options.isFenced() ||
+        this.options.activeStepId() !== stepId ||
+        !authStillMatches
+      ) {
+        zeroBuffer(secretBytes);
+        return fail(
+          !authStillMatches || this.options.activeStepId() !== stepId
+            ? "LOCAL_VAULT_REF_NOT_ALLOWED"
+            : "LOCAL_VAULT_UNAVAILABLE",
+          this.closed
+            ? "resolver_closed"
+            : request.signal?.aborted || request.expectedAttempt?.() === false
+              ? "aborted"
+              : this.options.isFenced()
+                ? "fenced"
+                : !authStillMatches
+                  ? "ref_mismatch"
+                  : "step_mismatch",
+          "local vault retrieval was cancelled before delivery",
+        );
+      }
+      if (this.expired(request.stepDeadlineMs)) {
+        zeroBuffer(secretBytes);
+        return fail(
+          "LOCAL_VAULT_UNAVAILABLE",
+          "expired",
+          "the secret step expired before delivery",
+        );
+      }
+
+      const bytes = secretBytes;
+      secretBytes = null;
+      this.liveBuffers.add(bytes);
+      let zeroed = false;
+      const zero = () => {
+        if (zeroed) return;
+        zeroed = true;
+        resolved.zero();
+        zeroBuffer(bytes);
+        this.liveBuffers.delete(bytes);
+      };
+      return {
+        ok: true,
+        bytes,
+        ...(expectedWindow !== undefined ? { expectedWindow } : {}),
+        zero,
+      };
+    } finally {
+      if (secretBytes) {
+        resolved.zero();
+        zeroBuffer(secretBytes);
+      }
+    }
+  }
+
+  /**
+   * Dispatch a `secret_fill` resolution request strictly according to its
+   * retrieval mode (`ON_MACHINE` vs `CONTROL_PLANE`) with zero cross-fallback.
+   */
+  resolveSecretFill(
+    request: SecretFillResolutionRequest,
+  ): Promise<SecretRedeemResult | LocalSecretResolveResult> {
+    if (request.retrieval === "ON_MACHINE") {
+      return this.resolveLocal({
+        reference: request.reference,
+        stepId: request.stepId,
+        expectedWindow: request.expectedWindow,
+        signal: request.signal,
+        stepDeadlineMs: request.stepDeadlineMs,
+        expectedAttempt: request.expectedAttempt,
+      });
+    }
+    return this.redeem({
+      ref: request.ref,
+      stepId: request.stepId,
+      signal: request.signal,
+      stepDeadlineMs: request.stepDeadlineMs,
+      expectedAttempt: request.expectedAttempt,
+    });
   }
 
   /** End this job's resolver and immediately zero any still-live secret buffers. */
