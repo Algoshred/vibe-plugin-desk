@@ -1126,6 +1126,7 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     windows?: DeskWindow[];
     activeApp?: DeskAppInfo | null;
     withRedeemBridge?: boolean;
+    onListWindows?: (callIndex: number, config: Record<string, string>) => void;
   }) {
     const dir = tempDir();
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -1139,6 +1140,7 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     const typedTexts: string[] = [];
     const events: DeskJobEventEnvelope[] = [];
     let redeemCalls = 0;
+    let listWindowsCalls = 0;
     let secretProviderRef: ReturnType<
       DeskRunner["secretResolverProvider"]
     > | null = null;
@@ -1188,6 +1190,8 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
         }),
         act: async (action, context) => {
           if (action.type === "list_windows") {
+            listWindowsCalls += 1;
+            opts.onListWindows?.(listWindowsCalls, config);
             return { ok: true, windows: currentWindows };
           }
           if (action.type === "type") {
@@ -2832,5 +2836,200 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
     expect(finWrongWin.status).toBe("failed");
     expect(vaultFetches).toBe(0);
     expect(tWrongWin.typedTexts).toEqual([]);
+  });
+
+  it("revoking local vault allow-list while inspectLiveDesktopWindow() is in flight or at extraAdmit blocks desktop dispatch with LOCAL_VAULT_REF_NOT_ALLOWED and zeroes buffer", async () => {
+    // Case 1: Host config allow-list revoked during the post-resolve inspectLiveDesktopWindow() call.
+    let vaultHits = 0;
+    const vaultServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        vaultHits += 1;
+        return Response.json({
+          data: {
+            data: { password: "MidFlightRevokedSecret!88" },
+            metadata: {},
+          },
+        });
+      },
+    });
+    cleanups.push(() => void vaultServer.stop(true));
+
+    let revokedDuringPostResolveInspect = false;
+    const tRevokeDuringInspect = await setupRunnerWithLocalVault({
+      config: {
+        [DESK_CONFIG.localVaultAllow]:
+          "hashicorp_vault_agent:secret/data/erp/|app=notepad.exe",
+        [DESK_CONFIG.localVaultAgentAddr]: `http://127.0.0.1:${vaultServer.port}`,
+      },
+      withRedeemBridge: true,
+      onListWindows: (_callIndex, cfg) => {
+        // Trigger revocation specifically during the post-resolve inspectLiveDesktopWindow() call.
+        if (vaultHits === 1 && !revokedDuringPostResolveInspect) {
+          revokedDuringPostResolveInspect = true;
+          cfg[DESK_CONFIG.localVaultAllow] = "";
+        }
+      },
+    });
+
+    const ack1 = await tRevokeDuringInspect.remote.run({
+      deskContractVersion: 3,
+      jobId: "job-revoke-inspect",
+      deskId: "default",
+      fencingToken: "1",
+      idempotencyKey: "idem-revoke-inspect",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "erp-wf",
+        subjectVersion: "1",
+        displayName: "ERP Robot",
+        apps: ["notepad.exe"],
+      },
+      script: desktopScript([
+        {
+          id: "fill-pw",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "erp:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      machineVaultRefs: [
+        {
+          stepId: "fill-pw",
+          machineVaultRef: {
+            kind: "hashicorp_vault_agent",
+            path: "secret/data/erp/bot1",
+            field: "password",
+          },
+          expectedWindow: {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Untitled - Notepad",
+          },
+        },
+      ],
+      allowShell: false,
+      screenshots: "off",
+      timeoutMs: 30_000,
+    });
+    expect(ack1.accepted).toBe(true);
+    const fin1 = await tRevokeDuringInspect.waitFinished();
+    expect(revokedDuringPostResolveInspect).toBe(true);
+    expect(vaultHits).toBe(1);
+    expect(fin1.status).toBe("failed");
+    expect(fin1.error?.code).toBe("LOCAL_VAULT_REF_NOT_ALLOWED");
+    const stepFailed1 = tRevokeDuringInspect.events.find(
+      (e) => e.event.kind === "step_failed",
+    );
+    expect(stepFailed1?.event.kind).toBe("step_failed");
+    if (stepFailed1?.event.kind === "step_failed") {
+      expect(stepFailed1.event.error.code).toBe("LOCAL_VAULT_REF_NOT_ALLOWED");
+    }
+    expect(tRevokeDuringInspect.typedTexts).toEqual([]);
+    expect(tRevokeDuringInspect.getRedeemCalls()).toBe(0);
+    expect(JSON.stringify(tRevokeDuringInspect.events)).not.toContain(
+      "MidFlightRevokedSecret!88",
+    );
+
+    // Case 2: Authorization flips to revoked specifically at final extraAdmit dispatch;
+    // verifies extraAdmit blocks typing, returns LOCAL_VAULT_REF_NOT_ALLOWED, and zeroes bytes.
+    const capturedBuffers: Uint8Array[] = [];
+    const baseVault = new LocalVaultResolver({
+      allowPrefixes: ["hashicorp_vault_agent:secret/data/erp/|app=notepad.exe"],
+      vaultAgentAddr: "http://127.0.0.1:8200",
+      deps: {
+        fetch: async () =>
+          jsonResponse({
+            data: {
+              data: { password: "ExtraAdmitRevokedSecret!99" },
+              metadata: {},
+            },
+          }),
+      },
+    });
+    let authChecks = 0;
+    const origResolve = baseVault.resolve.bind(baseVault);
+    const origIsAuthorized = baseVault.isAuthorized.bind(baseVault);
+    baseVault.resolve = async (ref, opts) => {
+      const res = await origResolve(ref, opts);
+      if (res.ok) capturedBuffers.push(res.bytes);
+      return res;
+    };
+    baseVault.isAuthorized = (ref, destination) => {
+      authChecks += 1;
+      // 1 = resolveLocal post-resolve check, 2 = post-inspectLiveDesktopWindow check,
+      // 3 = final extraAdmit check inside safety.runInJob.
+      if (authChecks >= 3) {
+        return {
+          ok: false,
+          code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+          reason: "ref_not_allowed",
+          message: "revoked at final dispatch",
+        };
+      }
+      return origIsAuthorized(ref, destination);
+    };
+
+    const tRevokeAtAdmit = await setupRunnerWithLocalVault({
+      localVault: baseVault,
+      withRedeemBridge: true,
+    });
+    const ack2 = await tRevokeAtAdmit.remote.run({
+      deskContractVersion: 3,
+      jobId: "job-revoke-admit",
+      deskId: "default",
+      fencingToken: "1",
+      idempotencyKey: "idem-revoke-admit",
+      subject: {
+        subjectKind: "workflow",
+        subjectRef: "erp-wf",
+        subjectVersion: "1",
+        displayName: "ERP Robot",
+        apps: ["notepad.exe"],
+      },
+      script: desktopScript([
+        {
+          id: "fill-pw",
+          action: "typeSecret",
+          target: uiaTarget(),
+          secretRef: "erp:password",
+        },
+      ]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      machineVaultRefs: [
+        {
+          stepId: "fill-pw",
+          machineVaultRef: {
+            kind: "hashicorp_vault_agent",
+            path: "secret/data/erp/bot1",
+            field: "password",
+          },
+          expectedWindow: {
+            app: "notepad.exe",
+            processName: "notepad.exe",
+            windowTitle: "Untitled - Notepad",
+          },
+        },
+      ],
+      allowShell: false,
+      screenshots: "off",
+      timeoutMs: 30_000,
+    });
+    expect(ack2.accepted).toBe(true);
+    const fin2 = await tRevokeAtAdmit.waitFinished();
+    expect(authChecks).toBeGreaterThanOrEqual(3);
+    expect(fin2.status).toBe("failed");
+    expect(fin2.error?.code).toBe("LOCAL_VAULT_REF_NOT_ALLOWED");
+    expect(tRevokeAtAdmit.typedTexts).toEqual([]);
+    expect(tRevokeAtAdmit.getRedeemCalls()).toBe(0);
+    expect(capturedBuffers.length).toBe(1);
+    expect(Array.from(capturedBuffers[0] ?? []).every((b) => b === 0)).toBe(
+      true,
+    );
+    expect(JSON.stringify(tRevokeAtAdmit.events)).not.toContain(
+      "ExtraAdmitRevokedSecret!99",
+    );
   });
 });

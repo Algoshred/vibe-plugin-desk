@@ -111,7 +111,9 @@ import {
   verifyDesktopWindowBinding,
 } from "./secret.js";
 import {
+  type LocalVaultDestination,
   type LocalVaultErrorCode,
+  type LocalVaultFailureReason,
   LocalVaultResolver,
   type MachineVaultKind,
   type MachineVaultRef,
@@ -2228,6 +2230,39 @@ export class DeskRunner {
           narrowAppCandidates.add(verdict.matchedWindow.processName);
         }
 
+        const finalLocalDestination: LocalVaultDestination | undefined =
+          isOnMachineMode && onMachineEntry
+            ? {
+                app: mergedBinding.value.app,
+                processName: mergedBinding.value.processName,
+              }
+            : undefined;
+
+        if (isOnMachineMode && onMachineEntry) {
+          if (!this.options.localVault) {
+            await this.options.manager.refreshLocalVaultConfig();
+          }
+          const stateAfterPolicyRefresh = this.stateOf(job);
+          if (stateAfterPolicyRefresh === "ended") return over();
+          if (stateAfterPolicyRefresh !== "running") return cutOff();
+          if (context.fenced()) {
+            this.pause(job, "takeover");
+            return cutOff();
+          }
+          const postInspectAuth = this.resolveLocalVault().isAuthorized(
+            onMachineEntry.reference,
+            finalLocalDestination,
+          );
+          if (!postInspectAuth.ok) {
+            zeroSecret();
+            return localVaultRemoteFailure(
+              "LOCAL_VAULT_REF_NOT_ALLOWED",
+              postInspectAuth.reason,
+              "local vault authorization was revoked before typing",
+            );
+          }
+        }
+
         const remainingBeforeType = effectiveDeadlineMs - Date.now();
         if (fillSignal.aborted || remainingBeforeType <= 0) {
           return secretFailure(
@@ -2268,6 +2303,7 @@ export class DeskRunner {
             : {}),
         };
         let expiredAtDispatch = false;
+        let revokedAtDispatch: LocalVaultFailureReason | null = null;
         const typeResult = await this.options.safety.runInJob(
           job.requester,
           job.provider,
@@ -2288,6 +2324,17 @@ export class DeskRunner {
               if (context.fenced()) {
                 return "the desk lease was fenced out before typing";
               }
+              if (isOnMachineMode && onMachineEntry) {
+                const liveAuth = this.resolveLocalVault().isAuthorized(
+                  onMachineEntry.reference,
+                  finalLocalDestination,
+                );
+                if (!liveAuth.ok) {
+                  revokedAtDispatch = liveAuth.reason;
+                  zeroSecret();
+                  return "local vault authorization was revoked before typing";
+                }
+              }
               return null;
             },
             narrowApps: [...narrowAppCandidates],
@@ -2301,6 +2348,13 @@ export class DeskRunner {
         const stateAfterType = this.stateOf(job);
         if (stateAfterType === "ended") return over();
         if (stateAfterType !== "running") return cutOff();
+        if (revokedAtDispatch !== null) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_REF_NOT_ALLOWED",
+            revokedAtDispatch,
+            "local vault authorization was revoked before typing",
+          );
+        }
         if (expiredAtDispatch) {
           return secretFailure(
             "expired",
