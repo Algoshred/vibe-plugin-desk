@@ -97,6 +97,7 @@ import type {
   SessionEndReason,
 } from "./safety.js";
 import {
+  type AuthorizedOnMachineVaultRef,
   type DeskSecretResolver,
   desktopOsOf,
   type DesktopWindowBinding,
@@ -109,6 +110,15 @@ import {
   SecretScrubber,
   verifyDesktopWindowBinding,
 } from "./secret.js";
+import {
+  type LocalVaultDestination,
+  type LocalVaultErrorCode,
+  type LocalVaultFailureReason,
+  LocalVaultResolver,
+  type MachineVaultKind,
+  type MachineVaultRef,
+  parseMachineVaultRef,
+} from "./secrets/local-vault.js";
 import { pngSize } from "./stream.js";
 import { terminalStepRefusal } from "./terminal-gate.js";
 
@@ -207,6 +217,291 @@ const errorOf = (
   detail?: Record<string, unknown>,
 ): DeskActError => (detail ? { code, message, detail } : { code, message });
 
+/** Extended `DeskCapabilities` advertising dynamically detected local vault kinds (P5-09b, §52.2). */
+export interface DeskCapabilitiesWithLocalVaults extends DeskCapabilities {
+  /** Supported on-machine vault kinds configured on this machine (contract §44.4, §52.2). */
+  localVaults: MachineVaultKind[];
+  /** Alias matching `wspace-integrations-svc` P5-09a `machineVaultKinds`. */
+  localVaultKinds: MachineVaultKind[];
+}
+
+/** Optional ON_MACHINE fields accepted on a `secret_fill` action routed into `DeskRunner`. */
+interface OnMachineSecretFillFields {
+  retrieval?: "ON_MACHINE" | "CONTROL_PLANE";
+  machineVaultRef?: MachineVaultRef;
+  reference?: MachineVaultRef;
+  expectedWindow?: DesktopWindowBinding;
+}
+
+const ON_MACHINE_SENTINEL_PREFIX = "__boff_on_machine_vault__:";
+
+function onMachineSentinel(nonce: string, stepId: string): string {
+  return `${ON_MACHINE_SENTINEL_PREFIX}${nonce}:${stepId}`;
+}
+
+function isLocalVaultErrorCode(value: unknown): value is LocalVaultErrorCode {
+  return (
+    value === "LOCAL_VAULT_UNAVAILABLE" ||
+    value === "LOCAL_VAULT_REF_NOT_ALLOWED"
+  );
+}
+
+function isPlainObj(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Verify that no script step embeds a `machineVaultRef` or `reference` object
+ * directly in the script body (OV2), within a strict traversal depth and node
+ * budget so oversized/deep payloads fail closed (P5-15).
+ */
+const MAX_SCRIPT_TRAVERSAL_DEPTH = 32;
+const MAX_SCRIPT_TRAVERSAL_NODES = 10_000;
+
+function assertScriptHasNoMachineVaultRef(value: unknown): void {
+  const budget = { nodes: 0 };
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > MAX_SCRIPT_TRAVERSAL_DEPTH) {
+      throw new DeskRunBadRequest(
+        "script exceeds maximum nesting depth during secret-reference inspection",
+      );
+    }
+    if (node === null || typeof node !== "object") return;
+    budget.nodes += 1;
+    if (budget.nodes > MAX_SCRIPT_TRAVERSAL_NODES) {
+      throw new DeskRunBadRequest(
+        "script exceeds maximum node budget during secret-reference inspection",
+      );
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if ("machineVaultRef" in rec || "reference" in rec) {
+      throw new DeskRunBadRequest(
+        "script steps must not contain machineVaultRef or reference fields",
+      );
+    }
+    for (const v of Object.values(rec)) {
+      visit(v, depth + 1);
+    }
+  };
+  visit(value, 0);
+}
+
+function parseOnMachineStepEntry(
+  entry: unknown,
+  label: string,
+): AuthorizedOnMachineVaultRef {
+  if (!isPlainObj(entry)) {
+    throw new DeskRunBadRequest(`${label} must be an object`);
+  }
+  if ("ref" in entry && entry["ref"] !== undefined) {
+    throw new DeskRunBadRequest(
+      `${label} cannot mix a control-plane ref with an ON_MACHINE vault reference`,
+    );
+  }
+  const stepId = entry["stepId"];
+  if (
+    typeof stepId !== "string" ||
+    stepId.length === 0 ||
+    stepId.length > DESK_V3_LIMITS.idChars
+  ) {
+    throw new DeskRunBadRequest(`${label}.stepId must be a non-empty string`);
+  }
+  const retrieval = entry["retrieval"];
+  if (retrieval !== undefined && retrieval !== "ON_MACHINE") {
+    throw new DeskRunBadRequest(
+      `${label}.retrieval must be ON_MACHINE for a local vault reference`,
+    );
+  }
+  const hasMachineVaultRef = entry["machineVaultRef"] !== undefined;
+  const hasReference = entry["reference"] !== undefined;
+  if (!hasMachineVaultRef && !hasReference) {
+    throw new DeskRunBadRequest(
+      `${label} requires machineVaultRef or reference`,
+    );
+  }
+  if (hasMachineVaultRef && hasReference) {
+    throw new DeskRunBadRequest(
+      `${label} must specify only one of machineVaultRef or reference`,
+    );
+  }
+  const rawRef = hasMachineVaultRef
+    ? entry["machineVaultRef"]
+    : entry["reference"];
+  const parsedRef = parseMachineVaultRef(rawRef);
+  if (!parsedRef.ok) {
+    throw new DeskRunBadRequest(`${label}: ${parsedRef.message}`);
+  }
+  let expectedWindow: DesktopWindowBinding | undefined;
+  if (entry["expectedWindow"] !== undefined) {
+    const parsedWin = parseDesktopWindowBinding(entry["expectedWindow"]);
+    if (!parsedWin.ok) {
+      throw new DeskRunBadRequest(
+        `${label}.expectedWindow: ${parsedWin.message}`,
+      );
+    }
+    expectedWindow = parsedWin.value;
+  }
+  return {
+    stepId,
+    reference: parsedRef.value,
+    ...(expectedWindow !== undefined ? { expectedWindow } : {}),
+  };
+}
+
+/**
+ * Extract step-bound ON_MACHINE vault references from a `desk.run` payload
+ * before passing the control-plane-only payload to SDK `parseDeskRunRequest`.
+ * Enforces OV1 (no mixing control-plane and ON_MACHINE on the same stepId) and
+ * OV2 (no `machineVaultRef`/`reference` embedded in `script`).
+ */
+function extractOnMachineRunPayload(payload: unknown): {
+  sanitizedPayload: unknown;
+  onMachineVaultRefs: Map<string, AuthorizedOnMachineVaultRef>;
+} {
+  const onMachineVaultRefs = new Map<string, AuthorizedOnMachineVaultRef>();
+  if (!isPlainObj(payload)) {
+    return { sanitizedPayload: payload, onMachineVaultRefs };
+  }
+  // Enforce array length caps BEFORE scanning or copying entries (P5-15).
+  if (
+    payload["secretRefs"] !== undefined &&
+    (!Array.isArray(payload["secretRefs"]) ||
+      payload["secretRefs"].length > DESK_V3_LIMITS.runSecretRefs)
+  ) {
+    throw new DeskRunBadRequest(
+      `secretRefs must be an array of at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+    );
+  }
+  if (
+    payload["machineVaultRefs"] !== undefined &&
+    (!Array.isArray(payload["machineVaultRefs"]) ||
+      payload["machineVaultRefs"].length > DESK_V3_LIMITS.runSecretRefs)
+  ) {
+    throw new DeskRunBadRequest(
+      `machineVaultRefs must be an array of at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+    );
+  }
+  const totalBindingEntries =
+    (Array.isArray(payload["secretRefs"]) ? payload["secretRefs"].length : 0) +
+    (Array.isArray(payload["machineVaultRefs"])
+      ? payload["machineVaultRefs"].length
+      : 0);
+  if (totalBindingEntries > DESK_V3_LIMITS.runSecretRefs) {
+    throw new DeskRunBadRequest(
+      `combined secretRefs and machineVaultRefs must be at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+    );
+  }
+  assertScriptHasNoMachineVaultRef(payload["script"]);
+
+  const controlPlaneStepIds = new Set<string>();
+  const addOnMachine = (entry: AuthorizedOnMachineVaultRef, label: string) => {
+    if (
+      onMachineVaultRefs.has(entry.stepId) ||
+      controlPlaneStepIds.has(entry.stepId)
+    ) {
+      throw new DeskRunBadRequest(
+        `${label} duplicates or conflicts with another secret binding for stepId '${entry.stepId}'`,
+      );
+    }
+    if (onMachineVaultRefs.size >= DESK_V3_LIMITS.runSecretRefs) {
+      throw new DeskRunBadRequest(
+        `machineVaultRefs must be at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+      );
+    }
+    onMachineVaultRefs.set(entry.stepId, entry);
+  };
+
+  let sanitizedSecretRefs: unknown = payload["secretRefs"];
+  if (Array.isArray(payload["secretRefs"])) {
+    const kept: unknown[] = [];
+    for (const [i, item] of payload["secretRefs"].entries()) {
+      const isOnMachine =
+        isPlainObj(item) &&
+        (item["retrieval"] === "ON_MACHINE" ||
+          item["machineVaultRef"] !== undefined ||
+          item["reference"] !== undefined);
+      if (isOnMachine) {
+        addOnMachine(
+          parseOnMachineStepEntry(item, `secretRefs[${i}]`),
+          `secretRefs[${i}]`,
+        );
+      } else {
+        if (isPlainObj(item) && typeof item["stepId"] === "string") {
+          if (onMachineVaultRefs.has(item["stepId"])) {
+            throw new DeskRunBadRequest(
+              `secretRefs[${i}] conflicts with an ON_MACHINE binding for stepId '${item["stepId"]}'`,
+            );
+          }
+          controlPlaneStepIds.add(item["stepId"]);
+        }
+        kept.push(item);
+      }
+    }
+    sanitizedSecretRefs = kept.length > 0 ? kept : undefined;
+  }
+
+  if (payload["machineVaultRefs"] !== undefined) {
+    const list = payload["machineVaultRefs"];
+    if (!Array.isArray(list) || list.length > DESK_V3_LIMITS.runSecretRefs) {
+      throw new DeskRunBadRequest(
+        `machineVaultRefs must be an array of at most ${DESK_V3_LIMITS.runSecretRefs} entries`,
+      );
+    }
+    for (const [i, item] of list.entries()) {
+      addOnMachine(
+        parseOnMachineStepEntry(item, `machineVaultRefs[${i}]`),
+        `machineVaultRefs[${i}]`,
+      );
+    }
+  }
+
+  if (
+    onMachineVaultRefs.size === 0 &&
+    payload["machineVaultRefs"] === undefined
+  ) {
+    return { sanitizedPayload: payload, onMachineVaultRefs };
+  }
+  const copy: Record<string, unknown> = { ...payload };
+  delete copy["machineVaultRefs"];
+  if (sanitizedSecretRefs === undefined) {
+    delete copy["secretRefs"];
+  } else {
+    copy["secretRefs"] = sanitizedSecretRefs;
+  }
+  return { sanitizedPayload: copy, onMachineVaultRefs };
+}
+
+/**
+ * Construct a `DeskRemoteResult` carrying a Phase 5 local vault contract code
+ * (`LOCAL_VAULT_UNAVAILABLE` or `LOCAL_VAULT_REF_NOT_ALLOWED`, §52.2).
+ */
+function localVaultRemoteFailure(
+  code: LocalVaultErrorCode,
+  reason: string,
+  message: string,
+): DeskRemoteResult {
+  return {
+    ok: false,
+    provenance: "UNTRUSTED",
+    error: {
+      // Phase 5 contract codes (§52.2) are forwarded via ui-engine's `deskCode`
+      // detail and promoted onto `DeskJobError` (`code: string`), until
+      // `@vibecontrols/plugin-sdk` publishes the Phase 5 `DeskErrorCode` union.
+      code: code as DeskActError["code"],
+      message,
+      detail: { reason },
+    },
+  };
+}
+
 /** Wall time without the pauses, so a wait does not run out during one. */
 export class PausableClock implements UiClock {
   private pausedAt: number | null = null;
@@ -284,6 +579,10 @@ interface Job {
   refs: Map<string, RefProvenance>;
   /** Attempt counter for binding browser `desk-secret` lookups to one fill. */
   secretAttemptSeq: number;
+  /** Step-bound ON_MACHINE vault references authorized for this job (P5-09b). */
+  onMachineVaultRefs: ReadonlyMap<string, AuthorizedOnMachineVaultRef>;
+  /** Per-job unguessable nonce used to route ON_MACHINE steps through ui-engine. */
+  localVaultNonce: string;
   /** Active browser `secret_fill` attempt, if one is currently in flight. */
   activeBrowserSecret: {
     attemptId: number;
@@ -292,6 +591,14 @@ interface Job {
     origin: string;
     signal: AbortSignal;
     deadlineMs: number;
+    mode: "control_plane" | "on_machine";
+    consumed: boolean;
+    onMachine?: AuthorizedOnMachineVaultRef;
+    localError?: {
+      code: LocalVaultErrorCode;
+      reason: string;
+      message: string;
+    };
   } | null;
 }
 
@@ -307,6 +614,8 @@ export interface DeskRunnerOptions {
   canRecord?: (provider: string) => boolean;
   /** Whether a recorder or picker is currently active/flushing events (P2-17c). */
   isRecorderActive?: () => boolean;
+  /** Optional on-machine local vault resolver (P5-09b); defaults to local agent config. */
+  localVault?: LocalVaultResolver;
 }
 
 /** How a run request arrived. */
@@ -377,15 +686,52 @@ export class DeskRunner {
           return null;
         }
         const attemptId = active.attemptId;
+        const expectedAttempt = () =>
+          this.job === job &&
+          job.state === "running" &&
+          job.activeBrowserSecret?.attemptId === attemptId;
+
+        if (active.mode === "on_machine") {
+          // P5-10: atomically claim per-attempt handle so duplicate/stale calls never re-read the vault.
+          if (!active.onMachine || active.consumed) return null;
+          active.consumed = true;
+          // OV1: ON_MACHINE resolves locally ONLY; never falls back to bridge.redeemSecret.
+          // P5-01: forward verified page origin as destination for owner-pinned allow-list checks.
+          const resolved = await job.secretResolver.resolveLocal({
+            reference: active.onMachine.reference,
+            stepId: active.stepId,
+            expectedWindow: active.onMachine.expectedWindow,
+            destination: { origin: active.origin },
+            signal: active.signal,
+            stepDeadlineMs: active.deadlineMs,
+            expectedAttempt,
+          });
+          if (!resolved.ok) {
+            if (job.activeBrowserSecret?.attemptId === attemptId) {
+              job.activeBrowserSecret.localError = {
+                code: resolved.code,
+                reason: resolved.reason,
+                message: resolved.message,
+              };
+            }
+            return null;
+          }
+          try {
+            if (!expectedAttempt() || active.signal.aborted) {
+              return null;
+            }
+            return secretDecoder.decode(resolved.bytes);
+          } finally {
+            resolved.zero();
+          }
+        }
+
         const redeemed = await job.secretResolver.redeem({
           ref: secretRef,
           stepId: active.stepId,
           signal: active.signal,
           stepDeadlineMs: active.deadlineMs,
-          expectedAttempt: () =>
-            this.job === job &&
-            job.state === "running" &&
-            job.activeBrowserSecret?.attemptId === attemptId,
+          expectedAttempt,
         });
         if (!redeemed.ok) return null;
         try {
@@ -459,25 +805,36 @@ export class DeskRunner {
     for (const events of this.ended.values()) events.close();
   }
 
+  /** Return the active on-machine local vault resolver (injected or from agent config). */
+  private resolveLocalVault(): LocalVaultResolver {
+    return (
+      this.options.localVault ??
+      new LocalVaultResolver(this.options.manager.localVaultConfig())
+    );
+  }
+
   /**
-   * What a script can use on a provider's desk (contract section 6).
-   * `secret_fill` is advertised only when the agent bridge supports
-   * `desk.secret.redeem` and the provider can either execute `secret_fill`
-   * natively (browser) or type secrets with window verification and app-scope
-   * enforcement (desktop).
+   * What a script can use on a provider's desk (contract section 6 & §52.2).
+   * `secret_fill` is advertised when the provider supports it AND either the
+   * agent bridge supports `desk.secret.redeem` or at least one local vault kind
+   * is configured on this machine.
    */
   capabilities(
     provider: string,
     shell = this.shellSomewhere(),
     canRedeemSecrets = typeof this.options.bridge()?.redeemSecret ===
       "function",
-  ): DeskCapabilities {
+  ): DeskCapabilitiesWithLocalVaults {
     const desk = this.options.manager.capabilitiesOf(provider);
     const kind = this.options.manager.kindOf(provider);
     const rawActions = desk?.actions ?? [];
     const actions = rawActions.filter(
       (a) => a !== "secret_fill" && !DISABLED_SECRET_ACTIONS.has(a),
     );
+    const localVaultKinds =
+      kind === "browser" || ownBool(desk, "enforcesExpectedWindow") === true
+        ? this.resolveLocalVault().supportedKinds()
+        : [];
     const providerSupportsSecretFill =
       kind === "browser"
         ? rawActions.includes("secret_fill")
@@ -485,7 +842,10 @@ export class DeskRunner {
           this.options.manager.enforcesAppScope(provider) &&
           (rawActions.includes("list_windows") ||
             this.options.manager.hasActiveApp(provider));
-    if (canRedeemSecrets && providerSupportsSecretFill) {
+    if (
+      (canRedeemSecrets || localVaultKinds.length > 0) &&
+      providerSupportsSecretFill
+    ) {
       actions.push("secret_fill");
     }
     const nativeRecordInput = ownBool(desk, "nativeRecordInput");
@@ -503,6 +863,8 @@ export class DeskRunner {
       stream: rawActions.includes("screenshot"),
       allowShell: shell && this.options.manager.shellSetting,
       sessions: true,
+      localVaults: [...localVaultKinds],
+      localVaultKinds: [...localVaultKinds],
       ...(nativeRecordInput !== undefined ? { nativeRecordInput } : {}),
       ...(nativePickPoint !== undefined ? { nativePickPoint } : {}),
       ...(recordingIndicator !== undefined ? { recordingIndicator } : {}),
@@ -513,7 +875,8 @@ export class DeskRunner {
   }
 
   /** {@link capabilities} of the desk a request without a provider goes to. */
-  async defaultCapabilities(): Promise<DeskCapabilities | null> {
+  async defaultCapabilities(): Promise<DeskCapabilitiesWithLocalVaults | null> {
+    await this.options.manager.refreshLocalVaultConfig();
     const provider = await this.resolve(undefined);
     return typeof provider === "string" ? this.capabilities(provider) : null;
   }
@@ -563,7 +926,9 @@ export class DeskRunner {
     requester: DeskRequester,
     origin: RunOrigin,
   ): Promise<DeskRunAck> {
-    const parsed = parseDeskRunRequest(payload);
+    const { sanitizedPayload, onMachineVaultRefs } =
+      extractOnMachineRunPayload(payload);
+    const parsed = parseDeskRunRequest(sanitizedPayload);
     if (!parsed.ok) throw new DeskRunBadRequest(parsed.error);
     const request = parsed.value;
     const refused = (error: DeskActError): DeskRunAck => ({
@@ -611,6 +976,7 @@ export class DeskRunner {
           script as DesktopUiScript,
           capabilities,
           origin,
+          onMachineVaultRefs,
         );
         return this.execute(job, context);
       },
@@ -784,6 +1150,10 @@ export class DeskRunner {
     script: DesktopUiScript,
     capabilities: DeskCapabilities,
     origin: RunOrigin,
+    onMachineVaultRefs: ReadonlyMap<
+      string,
+      AuthorizedOnMachineVaultRef
+    > = new Map(),
   ): Job {
     const scrubber = new SecretScrubber();
     for (const entry of request.secretRefs ?? []) {
@@ -807,6 +1177,16 @@ export class DeskRunner {
       events,
       activeStepId: () => jobRef.current?.stepId ?? "",
       authorizedRef: (stepId) => jobRef.current?.context?.secretRef(stepId),
+      authorizedLocalVaultRef: (stepId) =>
+        jobRef.current?.onMachineVaultRefs.get(stepId),
+      // P5-06: dynamically read & refresh machine-owner local vault policy on every retrieval.
+      localVault: () => this.resolveLocalVault(),
+      refreshLocalVault: async () => {
+        if (!this.options.localVault) {
+          await this.options.manager.refreshLocalVaultConfig();
+        }
+        return this.resolveLocalVault();
+      },
       isFenced: () => jobRef.current?.context?.fenced() ?? true,
       deadlineMs,
       scrubber,
@@ -864,6 +1244,8 @@ export class DeskRunner {
       deadlineMs,
       refs: new Map(),
       secretAttemptSeq: 0,
+      onMachineVaultRefs,
+      localVaultNonce: crypto.randomUUID(),
       activeBrowserSecret: null,
     };
     jobRef.current = job;
@@ -972,10 +1354,20 @@ export class DeskRunner {
         stepCount,
       };
     }
-    const { code, message, stepId } = result.error ?? {
+    const {
+      code: rawCode,
+      message,
+      stepId,
+    } = result.error ?? {
       code: "ACTION_FAILED",
       message: "the script failed",
     };
+    const code =
+      rawCode === "DRIVER_ERROR" &&
+      job.lastError !== null &&
+      isLocalVaultErrorCode(job.lastError.code)
+        ? job.lastError.code
+        : rawCode;
     const detail =
       job.lastError?.code === code ? job.lastError.detail : undefined;
     return {
@@ -1083,8 +1475,15 @@ export class DeskRunner {
         const small =
           detail !== undefined &&
           JSON.stringify(detail).length <= this.limits.detailBytes;
+        const deskCode =
+          detail !== undefined && isPlainObj(detail)
+            ? detail["deskCode"]
+            : undefined;
+        const effectiveCode = isLocalVaultErrorCode(deskCode)
+          ? deskCode
+          : (event.errorCode ?? "ACTION_FAILED");
         job.lastError = {
-          code: event.errorCode ?? "ACTION_FAILED",
+          code: effectiveCode,
           message: job.scrubber.scrubText(event.message ?? "the step failed"),
           ...(small ? { detail } : {}),
         };
@@ -1146,7 +1545,10 @@ export class DeskRunner {
       }),
       {
         clock: job.clock,
-        secretRefFor: (stepId) => job.context?.secretRef(stepId),
+        secretRefFor: (stepId) =>
+          job.onMachineVaultRefs.has(stepId)
+            ? onMachineSentinel(job.localVaultNonce, stepId)
+            : job.context?.secretRef(stepId),
         ...(job.request.screenshots === "off"
           ? {}
           : { storeScreenshot: (png) => this.keepShot(job, png) }),
@@ -1336,12 +1738,25 @@ export class DeskRunner {
    */
   private async performSecretFill(
     job: Job,
-    action: Extract<DeskAction, { type: "secret_fill" }>,
+    action: Extract<DeskAction, { type: "secret_fill" }> &
+      OnMachineSecretFillFields,
     { stepId, timeoutMs, signal }: DeskCallContext,
   ): Promise<DeskRemoteResult> {
     job.secretStepActive = true;
     this.enterSecretCaptureSuppression(job);
-    if (action.secretRef.length > 0) {
+
+    const authorizedOnMachine = job.onMachineVaultRefs.get(stepId);
+    const directRefCandidate = action.machineVaultRef ?? action.reference;
+    const isSentinelRef =
+      typeof action.secretRef === "string" &&
+      action.secretRef.startsWith(ON_MACHINE_SENTINEL_PREFIX);
+    const isOnMachineMode =
+      authorizedOnMachine !== undefined ||
+      directRefCandidate !== undefined ||
+      action.retrieval === "ON_MACHINE" ||
+      isSentinelRef;
+
+    if (!isOnMachineMode && action.secretRef.length > 0) {
       job.scrubber.registerRef(action.secretRef);
     }
 
@@ -1377,12 +1792,58 @@ export class DeskRunner {
     }
     if (job.state !== "running") return cutOff();
 
+    // Validate ON_MACHINE binding before doing any work (OV1 & OV2: never
+    // fall back to control-plane `desk.secret.redeem`).
+    let onMachineEntry: AuthorizedOnMachineVaultRef | undefined;
+    if (isOnMachineMode) {
+      if (!authorizedOnMachine) {
+        return localVaultRemoteFailure(
+          "LOCAL_VAULT_REF_NOT_ALLOWED",
+          "ref_mismatch",
+          "no authorized on-machine vault reference exists for this step",
+        );
+      }
+      if (isSentinelRef) {
+        if (
+          action.secretRef !== onMachineSentinel(job.localVaultNonce, stepId)
+        ) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_REF_NOT_ALLOWED",
+            "ref_mismatch",
+            "on-machine secret reference sentinel did not match this step",
+          );
+        }
+      }
+      if (directRefCandidate !== undefined) {
+        const parsedDirect = parseMachineVaultRef(directRefCandidate);
+        if (
+          !parsedDirect.ok ||
+          parsedDirect.value.kind !== authorizedOnMachine.reference.kind ||
+          parsedDirect.value.path !== authorizedOnMachine.reference.path ||
+          parsedDirect.value.field !== authorizedOnMachine.reference.field
+        ) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_REF_NOT_ALLOWED",
+            "ref_mismatch",
+            "action machineVaultRef did not match the step's authorized reference",
+          );
+        }
+      }
+      onMachineEntry = authorizedOnMachine;
+    }
+
     const stepBudgetMs =
       timeoutMs ?? job.request.stepTimeoutMs ?? this.limits.actionMs;
     const stepDeadlineMs = Math.min(job.deadlineMs, Date.now() + stepBudgetMs);
     const remainingForStep = stepDeadlineMs - Date.now();
     if (remainingForStep <= 0) {
-      return secretFailure("expired", "the secret reference has expired");
+      return isOnMachineMode
+        ? localVaultRemoteFailure(
+            "LOCAL_VAULT_UNAVAILABLE",
+            "expired",
+            "the secret step has expired",
+          )
+        : secretFailure("expired", "the secret reference has expired");
     }
     const stop = new AbortController();
     const stepTimerSignal = AbortSignal.timeout(remainingForStep);
@@ -1401,34 +1862,53 @@ export class DeskRunner {
       // registered `"desk-secret"` provider (`secretResolverProvider`),
       // bound strictly to this attempt's ref, origin, signal, and deadline.
       if (kind === "browser") {
-        const flushed = await job.events.waitStepStartedFlushed(
-          stepId,
-          combinedSignal,
-        );
-        if (!flushed.flushed) {
-          const state = this.stateOf(job);
-          if (state === "ended") return over();
-          if (state !== "running") return cutOff();
-          return secretFailure(
-            flushed.reason,
-            "step_started was not flushed before secret redemption",
+        if (!isOnMachineMode) {
+          const flushed = await job.events.waitStepStartedFlushed(
+            stepId,
+            combinedSignal,
           );
+          if (!flushed.flushed) {
+            const state = this.stateOf(job);
+            if (state === "ended") return over();
+            if (state !== "running") return cutOff();
+            return secretFailure(
+              flushed.reason,
+              "step_started was not flushed before secret redemption",
+            );
+          }
         }
+        // P5-10: mint a fresh unpredictable per-attempt handle so delayed or
+        // duplicate callbacks from a prior attempt can never match a retry/resume.
+        const browserRef = isOnMachineMode
+          ? onMachineSentinel(crypto.randomUUID(), stepId)
+          : action.secretRef;
         job.activeBrowserSecret = {
           attemptId,
           stepId,
-          ref: action.secretRef,
+          ref: browserRef,
           origin: action.expectedOrigin,
           signal: combinedSignal,
           deadlineMs: stepDeadlineMs,
+          mode: isOnMachineMode ? "on_machine" : "control_plane",
+          consumed: false,
+          ...(onMachineEntry ? { onMachine: onMachineEntry } : {}),
+        };
+        const browserAction: Extract<DeskAction, { type: "secret_fill" }> = {
+          type: "secret_fill",
+          target: action.target,
+          secretRef: browserRef,
+          expectedOrigin: action.expectedOrigin,
         };
         let browserResult: DeskRemoteResult;
+        let recordedLocalError:
+          | { code: LocalVaultErrorCode; reason: string; message: string }
+          | undefined;
         try {
           browserResult = await this.options.safety.runInJob(
             job.requester,
             job.provider,
             context,
-            action,
+            browserAction,
             { stepId, timeoutMs: Math.max(1, stepDeadlineMs - Date.now()) },
             combinedSignal,
             (ended) => {
@@ -1443,6 +1923,9 @@ export class DeskRunner {
               scrubText: (text) => job.scrubber.scrubText(text),
             },
           );
+          if (job.activeBrowserSecret?.attemptId === attemptId) {
+            recordedLocalError = job.activeBrowserSecret.localError;
+          }
         } finally {
           if (job.activeBrowserSecret?.attemptId === attemptId) {
             job.activeBrowserSecret = null;
@@ -1462,11 +1945,24 @@ export class DeskRunner {
         if (browserResult.ok) {
           return { ok: true, provenance: "UNTRUSTED" };
         }
-        if (code === "DESK_OFFLINE") {
-          return secretFailure(
-            "secret_unavailable",
-            "secret fill could not be completed",
+        if (recordedLocalError) {
+          return localVaultRemoteFailure(
+            recordedLocalError.code,
+            recordedLocalError.reason,
+            job.scrubber.scrubText(recordedLocalError.message),
           );
+        }
+        if (code === "DESK_OFFLINE") {
+          return isOnMachineMode
+            ? localVaultRemoteFailure(
+                "LOCAL_VAULT_UNAVAILABLE",
+                "request_failed",
+                "local vault secret fill could not be completed",
+              )
+            : secretFailure(
+                "secret_unavailable",
+                "secret fill could not be completed",
+              );
         }
         return this.scrubResult(job, browserResult);
       }
@@ -1474,7 +1970,7 @@ export class DeskRunner {
       // Desktop target (`windows`, `macos`, `x11`): fail closed if the provider
       // does not enforce narrowed `appScope`, and parse step-level desktop
       // `expectedOrigin` before redeeming so malformed bindings fail closed
-      // without burning a one-time reference.
+      // without burning a one-time reference or touching the local vault.
       if (!this.options.manager.enforcesAppScope(job.provider)) {
         return secretFailure(
           "unverifiable_window",
@@ -1489,32 +1985,155 @@ export class DeskRunner {
         }
         stepBinding = parsed.value;
       }
+      let actionWindowBinding: DesktopWindowBinding | undefined;
+      if (action.expectedWindow !== undefined) {
+        const parsedActionWin = parseDesktopWindowBinding(
+          action.expectedWindow,
+        );
+        if (!parsedActionWin.ok) {
+          return secretFailure(parsedActionWin.reason, parsedActionWin.message);
+        }
+        actionWindowBinding = parsedActionWin.value;
+      }
 
-      const redeemed = await job.secretResolver.redeem({
-        ref: action.secretRef,
-        stepId,
-        signal: combinedSignal,
-        stepDeadlineMs,
-        expectedAttempt: () =>
-          this.job === job &&
-          job.state === "running" &&
-          job.secretAttemptSeq === attemptId,
-      });
-      if (!redeemed.ok) {
-        const state = this.stateOf(job);
-        if (state === "ended") return over();
-        if (state !== "running") return cutOff();
-        if (redeemed.reason === "fenced" && context.fenced()) {
+      const expectedAttempt = () =>
+        this.job === job &&
+        job.state === "running" &&
+        job.secretAttemptSeq === attemptId;
+
+      let resolvedBytes: Uint8Array;
+      let resolvedExpectedWindow: DesktopWindowBinding | undefined;
+      let resolvedExpiresAtMs: number | undefined;
+      let zeroSecret: () => void;
+
+      if (isOnMachineMode && onMachineEntry) {
+        // P5-11: desktop ON_MACHINE requires atomic expectedWindow enforcement
+        // on the provider so focus shifts cannot redirect plaintext.
+        const liveProviderCaps = this.options.manager.capabilitiesOf(
+          job.provider,
+        );
+        if (ownBool(liveProviderCaps, "enforcesExpectedWindow") !== true) {
+          return {
+            ok: false,
+            provenance: "UNTRUSTED",
+            error: {
+              code: "UNSUPPORTED_ON_DESK",
+              message:
+                "desktop ON_MACHINE secret_fill requires a provider that enforces expectedWindow atomically",
+            },
+          };
+        }
+        // Pre-validate desktop window binding & live focused window BEFORE
+        // retrieving the credential from the local vault (P5-01, P5-11).
+        const preBindings: DesktopWindowBinding[] = [
+          ...(stepBinding ? [stepBinding] : []),
+          ...(actionWindowBinding ? [actionWindowBinding] : []),
+          ...(onMachineEntry.expectedWindow
+            ? [onMachineEntry.expectedWindow]
+            : []),
+        ];
+        const preOs = desktopOsOf(kind);
+        const preMerged = mergeDesktopWindowBindings(preBindings, preOs);
+        if (!preMerged.ok) {
+          return secretFailure(preMerged.reason, preMerged.message);
+        }
+        const preRemaining = stepDeadlineMs - Date.now();
+        if (preRemaining <= 0) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_UNAVAILABLE",
+            "expired",
+            "the secret step has expired",
+          );
+        }
+        const preLive = await this.inspectLiveDesktopWindow(
+          job,
+          context,
+          stepId,
+          preRemaining,
+          combinedSignal,
+        );
+        const stateAfterPreInspect = this.stateOf(job);
+        if (stateAfterPreInspect === "ended") return over();
+        if (stateAfterPreInspect !== "running") return cutOff();
+        if (context.fenced()) {
           this.pause(job, "takeover");
           return cutOff();
         }
-        return secretFailure(redeemed.reason, redeemed.message);
+        const preRefProvenance =
+          action.target.by === "ref"
+            ? (job.refs.get(action.target.ref) ?? null)
+            : undefined;
+        for (const binding of preBindings) {
+          const preVerdict = verifyDesktopWindowBinding(binding, preLive, {
+            os: preOs,
+            target: action.target,
+            refProvenance: preRefProvenance,
+          });
+          if (!preVerdict.ok) {
+            return secretFailure(preVerdict.reason, preVerdict.message);
+          }
+        }
+
+        // OV1: ON_MACHINE resolves strictly locally — NEVER calls bridge.redeemSecret.
+        // P5-01: pass verified desktop destination for owner-pinned allow-list checks.
+        const local = await job.secretResolver.resolveLocal({
+          reference: onMachineEntry.reference,
+          stepId,
+          expectedWindow: onMachineEntry.expectedWindow,
+          destination: {
+            app: preMerged.value.app,
+            processName: preMerged.value.processName,
+          },
+          signal: combinedSignal,
+          stepDeadlineMs,
+          expectedAttempt,
+        });
+        if (!local.ok) {
+          const state = this.stateOf(job);
+          if (state === "ended") return over();
+          if (state !== "running") return cutOff();
+          if (local.reason === "fenced" && context.fenced()) {
+            this.pause(job, "takeover");
+            return cutOff();
+          }
+          return localVaultRemoteFailure(
+            local.code,
+            local.reason,
+            job.scrubber.scrubText(local.message),
+          );
+        }
+        resolvedBytes = local.bytes;
+        resolvedExpectedWindow = local.expectedWindow;
+        zeroSecret = local.zero;
+      } else {
+        const redeemed = await job.secretResolver.redeem({
+          ref: action.secretRef,
+          stepId,
+          signal: combinedSignal,
+          stepDeadlineMs,
+          expectedAttempt,
+        });
+        if (!redeemed.ok) {
+          const state = this.stateOf(job);
+          if (state === "ended") return over();
+          if (state !== "running") return cutOff();
+          if (redeemed.reason === "fenced" && context.fenced()) {
+            this.pause(job, "takeover");
+            return cutOff();
+          }
+          return secretFailure(redeemed.reason, redeemed.message);
+        }
+        resolvedBytes = redeemed.bytes;
+        resolvedExpectedWindow = redeemed.expectedWindow;
+        resolvedExpiresAtMs = redeemed.expiresAtMs;
+        zeroSecret = redeemed.zero;
       }
 
       try {
         const bindings: DesktopWindowBinding[] = [
           ...(stepBinding ? [stepBinding] : []),
-          ...(redeemed.expectedWindow ? [redeemed.expectedWindow] : []),
+          ...(actionWindowBinding ? [actionWindowBinding] : []),
+          ...(resolvedExpectedWindow ? [resolvedExpectedWindow] : []),
         ];
         if (bindings.length === 0) {
           return secretFailure(
@@ -1523,8 +2142,8 @@ export class DeskRunner {
           );
         }
         const effectiveDeadlineMs =
-          redeemed.expiresAtMs !== undefined
-            ? Math.min(stepDeadlineMs, redeemed.expiresAtMs)
+          resolvedExpiresAtMs !== undefined
+            ? Math.min(stepDeadlineMs, resolvedExpiresAtMs)
             : stepDeadlineMs;
         const remainingBeforeInspect = effectiveDeadlineMs - Date.now();
         if (remainingBeforeInspect <= 0) {
@@ -1611,6 +2230,39 @@ export class DeskRunner {
           narrowAppCandidates.add(verdict.matchedWindow.processName);
         }
 
+        const finalLocalDestination: LocalVaultDestination | undefined =
+          isOnMachineMode && onMachineEntry
+            ? {
+                app: mergedBinding.value.app,
+                processName: mergedBinding.value.processName,
+              }
+            : undefined;
+
+        if (isOnMachineMode && onMachineEntry) {
+          if (!this.options.localVault) {
+            await this.options.manager.refreshLocalVaultConfig();
+          }
+          const stateAfterPolicyRefresh = this.stateOf(job);
+          if (stateAfterPolicyRefresh === "ended") return over();
+          if (stateAfterPolicyRefresh !== "running") return cutOff();
+          if (context.fenced()) {
+            this.pause(job, "takeover");
+            return cutOff();
+          }
+          const postInspectAuth = this.resolveLocalVault().isAuthorized(
+            onMachineEntry.reference,
+            finalLocalDestination,
+          );
+          if (!postInspectAuth.ok) {
+            zeroSecret();
+            return localVaultRemoteFailure(
+              "LOCAL_VAULT_REF_NOT_ALLOWED",
+              postInspectAuth.reason,
+              "local vault authorization was revoked before typing",
+            );
+          }
+        }
+
         const remainingBeforeType = effectiveDeadlineMs - Date.now();
         if (fillSignal.aborted || remainingBeforeType <= 0) {
           return secretFailure(
@@ -1626,6 +2278,7 @@ export class DeskRunner {
         // never silently downgrade to an unbound `type` if the provider
         // reloads or fails its capability check (H6).
         const jobRequiresAtomic =
+          isOnMachineMode ||
           ownBool(job.capabilities, "enforcesExpectedWindow") === true;
         const liveEnforcesAtomic =
           ownBool(providerCaps, "enforcesExpectedWindow") === true;
@@ -1644,12 +2297,13 @@ export class DeskRunner {
         const typeAction: DeskAction = {
           type: "type",
           target: action.target,
-          text: secretDecoder.decode(redeemed.bytes),
+          text: secretDecoder.decode(resolvedBytes),
           ...(enforcesExpectedWindow
             ? { expectedWindow: mergedBinding.value }
             : {}),
         };
         let expiredAtDispatch = false;
+        let revokedAtDispatch: LocalVaultFailureReason | null = null;
         const typeResult = await this.options.safety.runInJob(
           job.requester,
           job.provider,
@@ -1670,6 +2324,17 @@ export class DeskRunner {
               if (context.fenced()) {
                 return "the desk lease was fenced out before typing";
               }
+              if (isOnMachineMode && onMachineEntry) {
+                const liveAuth = this.resolveLocalVault().isAuthorized(
+                  onMachineEntry.reference,
+                  finalLocalDestination,
+                );
+                if (!liveAuth.ok) {
+                  revokedAtDispatch = liveAuth.reason;
+                  zeroSecret();
+                  return "local vault authorization was revoked before typing";
+                }
+              }
               return null;
             },
             narrowApps: [...narrowAppCandidates],
@@ -1683,6 +2348,13 @@ export class DeskRunner {
         const stateAfterType = this.stateOf(job);
         if (stateAfterType === "ended") return over();
         if (stateAfterType !== "running") return cutOff();
+        if (revokedAtDispatch !== null) {
+          return localVaultRemoteFailure(
+            "LOCAL_VAULT_REF_NOT_ALLOWED",
+            revokedAtDispatch,
+            "local vault authorization was revoked before typing",
+          );
+        }
         if (expiredAtDispatch) {
           return secretFailure(
             "expired",
@@ -1712,7 +2384,7 @@ export class DeskRunner {
         }
         return this.scrubResult(job, typeResult);
       } finally {
-        redeemed.zero();
+        zeroSecret();
       }
     } finally {
       if (job.action === stop) job.action = null;
@@ -1945,6 +2617,26 @@ export class DeskRunner {
 
   /** `desk.resume`: the hand back of a paused job. */
   async resume(payload: unknown): Promise<JobAnswer> {
+    // P5-14: inspect raw resume secretRefs before SDK projection so contradictory
+    // ON_MACHINE or unknown fields are rejected fail-closed instead of stripped.
+    if (isPlainObj(payload) && payload["secretRefs"] !== undefined) {
+      const rawRefs = payload["secretRefs"];
+      if (!Array.isArray(rawRefs)) {
+        throw new DeskRunBadRequest("secretRefs must be an array");
+      }
+      for (const [i, item] of rawRefs.entries()) {
+        if (!isPlainObj(item)) {
+          throw new DeskRunBadRequest(`secretRefs[${i}] must be an object`);
+        }
+        for (const key of Object.keys(item)) {
+          if (key !== "stepId" && key !== "ref") {
+            throw new DeskRunBadRequest(
+              `secretRefs[${i}] contains unsupported field '${key}' on desk.resume`,
+            );
+          }
+        }
+      }
+    }
     const parsed = parseDeskResumeRequest(payload);
     if (!parsed.ok) throw new DeskRunBadRequest(parsed.error);
     const { jobId, fencingToken, secretRefs } = parsed.value;
@@ -1958,6 +2650,7 @@ export class DeskRunner {
       return no(errorOf("DESK_UNAVAILABLE", "no such running job"));
     }
     await job.quiesced;
+    // P5-06: refresh local vault policy on handback alongside remoteControlOn.
     if (!(await this.options.manager.remoteControlOn())) {
       return no(
         errorOf("LOCAL_CONSENT_OFF", "remote control is off on this machine"),
@@ -1978,11 +2671,13 @@ export class DeskRunner {
     });
     if (blocked !== null) return no(errorOf("DESK_UNAVAILABLE", blocked));
     // Validate replacement `secretRefs` BEFORE touching the guard (contract section 10.1):
-    // a replacement reference is accepted ONLY for the interrupted `secret_fill` step.
+    // a replacement reference is accepted ONLY for an interrupted control-plane `secret_fill` step
+    // (never for an ON_MACHINE step, OV1).
     if (secretRefs && secretRefs.length > 0) {
       if (
         secretRefs.length !== 1 ||
         job.interruptedSecretStepId === null ||
+        job.onMachineVaultRefs.has(job.interruptedSecretStepId) ||
         secretRefs[0]!.stepId !== job.interruptedSecretStepId ||
         secretRefs[0]!.stepId !== job.stepId ||
         job.secretResolver.isConsumed(secretRefs[0]!.ref)

@@ -339,7 +339,11 @@ export {
   type RecordingSummary,
 } from "./recorder.js";
 export { isSecretField, RecordingMask } from "./record-mask.js";
-export { DeskRunner, RUN_LIMITS } from "./run.js";
+export {
+  type DeskCapabilitiesWithLocalVaults,
+  DeskRunner,
+  RUN_LIMITS,
+} from "./run.js";
 export {
   type DeskSecretRedeemRequest,
   type DeskSecretRedeemResponse,
@@ -349,6 +353,7 @@ export {
   type StepStartedFlushResult,
 } from "./run-events.js";
 export {
+  type AuthorizedOnMachineVaultRef,
   DESK_SECRET_PROVIDER_TYPE,
   type DeskSecretResolver,
   desktopOsOf,
@@ -359,12 +364,15 @@ export {
   JobSecretResolver,
   type JobSecretResolverOptions,
   type LiveDesktopState,
+  type LocalSecretResolveFailureReason,
+  type LocalSecretResolveResult,
   MAX_BINDING_CHARS,
   MAX_SECRET_BYTES,
   mergeDesktopWindowBindings,
   parseDesktopWindowBinding,
   type RefProvenance,
   SECRET_REDACTED,
+  type SecretFillResolutionRequest,
   type SecretRedeemFailureReason,
   type SecretRedeemResult,
   SecretScrubber,
@@ -374,6 +382,43 @@ export {
   withSecretBytes,
   zeroBuffer,
 } from "./secret.js";
+export {
+  type BoundedFileReader,
+  DEFAULT_VAULT_AGENT_ADDR,
+  DEFAULT_VAULT_TIMEOUT_MS,
+  defaultDirectFetch,
+  type ExecFileRunner,
+  type FileStatChecker,
+  type HostLookup,
+  isMachineVaultKind,
+  LOCAL_VAULT_CONFIG,
+  type LocalVaultAllowRule,
+  type LocalVaultConfig,
+  type LocalVaultDependencies,
+  type LocalVaultDestination,
+  type LocalVaultErrorCode,
+  type LocalVaultFailureReason,
+  type LocalVaultFetch,
+  LocalVaultResolver,
+  type LocalVaultResolverOptions,
+  type LocalVaultResolveResult,
+  MACHINE_VAULT_KINDS,
+  type MachineVaultKind,
+  type MachineVaultRef,
+  matchesVaultAllowPrefix,
+  MAX_LOCAL_SECRET_BYTES,
+  MAX_VAULT_FIELD,
+  MAX_VAULT_FILE_BYTES,
+  MAX_VAULT_PATH,
+  MAX_VAULT_RESPONSE_BYTES,
+  parseCyberarkQuery,
+  parseLocalVaultAllowList,
+  parseMachineVaultRef,
+  validateConjurEndpoint,
+  validateCyberarkCliPath,
+  validateLoopbackEndpoint,
+  type WindowsCredReadFn,
+} from "./secrets/local-vault.js";
 export {
   intersectApps,
   normalizeApps,
