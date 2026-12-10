@@ -1225,10 +1225,13 @@ function parseConjurIdentity(
   const validLogin = (id: string): boolean =>
     id.length > 0 &&
     id.length <= 256 &&
+    id !== "." &&
+    id !== ".." &&
     !hasControlChars(id) &&
     !id.includes("..") &&
     !id.includes("?") &&
-    !id.includes("#");
+    !id.includes("#") &&
+    !id.split("/").some((s) => s === "." || s === "..");
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -1451,52 +1454,63 @@ export function defaultDirectFetch(
     };
 
     const onResponse = (res: http.IncomingMessage) => {
-      const status = res.statusCode ?? 500;
-      const respHeaders = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        if (Array.isArray(v)) {
-          for (const item of v) respHeaders.append(k, item);
-        } else if (v !== undefined) {
-          respHeaders.set(k, v);
+      try {
+        const status = res.statusCode ?? 500;
+        const respHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item);
+          } else if (v !== undefined) {
+            respHeaders.set(k, v);
+          }
         }
-      }
-      if (status >= 300 && status < 400) {
-        res.destroy();
-        resolve(new Response(null, { status, headers: respHeaders }));
-        return;
-      }
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          res.on("data", (chunk: Buffer) => {
-            const copy = new Uint8Array(chunk);
-            zeroBuffer(chunk);
-            try {
-              controller.enqueue(copy);
-            } catch {
-              zeroBuffer(copy);
-              res.destroy();
-            }
-          });
-          res.on("end", () => {
-            try {
-              controller.close();
-            } catch {
-              /* already closed */
-            }
-          });
-          res.on("error", (err) => {
-            try {
-              controller.error(err);
-            } catch {
-              /* already closed */
-            }
-          });
-        },
-        cancel() {
+        // P5-17: handle redirect & Fetch null-body statuses (204, 205, 304) without a stream body.
+        if (
+          (status >= 300 && status < 400) ||
+          status === 204 ||
+          status === 205 ||
+          status === 304
+        ) {
           res.destroy();
-        },
-      });
-      resolve(new Response(stream, { status, headers: respHeaders }));
+          resolve(new Response(null, { status, headers: respHeaders }));
+          return;
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on("data", (chunk: Buffer) => {
+              const copy = new Uint8Array(chunk);
+              zeroBuffer(chunk);
+              try {
+                controller.enqueue(copy);
+              } catch {
+                zeroBuffer(copy);
+                res.destroy();
+              }
+            });
+            res.on("end", () => {
+              try {
+                controller.close();
+              } catch {
+                /* already closed */
+              }
+            });
+            res.on("error", (err) => {
+              try {
+                controller.error(err);
+              } catch {
+                /* already closed */
+              }
+            });
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+        resolve(new Response(stream, { status, headers: respHeaders }));
+      } catch (err) {
+        res.destroy();
+        reject(err);
+      }
     };
 
     const req = isHttps
@@ -2540,6 +2554,20 @@ export class LocalVaultResolver {
       };
     }
     const { account, variableId } = parsedTarget;
+    if (
+      account === "." ||
+      account === ".." ||
+      variableId === "." ||
+      variableId === ".."
+    ) {
+      return {
+        ok: false,
+        code: "LOCAL_VAULT_REF_NOT_ALLOWED",
+        reason: "invalid_ref",
+        message:
+          "Conjur account or variable identifier must not be a dot segment",
+      };
+    }
 
     const transportOpts = {
       ...(caPem !== undefined ? { tls: { ca: caPem } } : {}),

@@ -2414,6 +2414,11 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
         res.end();
         return;
       }
+      if (req.url === "/v1/secret/data/erp/nocontent") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       if (req.url === "/authn/prod/bot/authenticate" && req.method === "POST") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end('{"protected":"p","payload":"q"}');
@@ -2475,6 +2480,17 @@ describe("dynamic capability reporting, P2-17c resolver wiring, and zero control
         ok: false,
         code: "LOCAL_VAULT_UNAVAILABLE",
         reason: "redirect_refused",
+      });
+      expect(
+        await directResolver.resolve({
+          kind: "hashicorp_vault_agent",
+          path: "secret/data/erp/nocontent",
+          field: "password",
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: "LOCAL_VAULT_UNAVAILABLE",
+        reason: "malformed_response",
       });
       expect(
         await directResolver.resolve({

@@ -2243,6 +2243,7 @@ export class DeskRunner {
         // never silently downgrade to an unbound `type` if the provider
         // reloads or fails its capability check (H6).
         const jobRequiresAtomic =
+          isOnMachineMode ||
           ownBool(job.capabilities, "enforcesExpectedWindow") === true;
         const liveEnforcesAtomic =
           ownBool(providerCaps, "enforcesExpectedWindow") === true;
