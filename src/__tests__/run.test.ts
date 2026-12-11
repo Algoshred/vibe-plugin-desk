@@ -1265,7 +1265,9 @@ describe("capabilities, sessions and health", () => {
       provider: "desk-test",
       fencingToken: 1n,
     });
-    expect(typeof releaseFirst).toBe("function");
+    if (typeof releaseFirst !== "function") {
+      throw new Error("expected first beginScript to return a release handle");
+    }
     const firstKey = t.safety.liveView()?.key;
 
     // A narrowed request for the same workflow/version replaces the ActiveSession.
@@ -1275,16 +1277,41 @@ describe("capabilities, sessions and health", () => {
       provider: "desk-test",
       fencingToken: 2n,
     });
-    expect(typeof releaseSecond).toBe("function");
+    if (typeof releaseSecond !== "function") {
+      throw new Error("expected second beginScript to return a release handle");
+    }
     const secondKey = t.safety.liveView()?.key;
     expect(secondKey).not.toBe(firstKey);
 
     // Releasing the superseded first script must not end the replacement session.
-    (releaseFirst as (leave?: boolean) => void)(true);
+    releaseFirst(true);
     expect(t.safety.liveView()?.key).toBe(secondKey);
     expect(t.safety.current()).not.toBeNull();
 
-    (releaseSecond as (leave?: boolean) => void)(true);
+    releaseSecond(true);
+    expect(t.safety.current()).toBeNull();
+
+    // Reverse release order: releasing the replacement session before the
+    // superseded first script still ends the replacement session immediately.
+    const releaseThird = t.safety.beginScript(broad, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 3n,
+    });
+    if (typeof releaseThird !== "function") {
+      throw new Error("expected third beginScript to return a release handle");
+    }
+    const releaseFourth = t.safety.beginScript(narrowed, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 4n,
+    });
+    if (typeof releaseFourth !== "function") {
+      throw new Error("expected fourth beginScript to return a release handle");
+    }
+    releaseFourth(true);
+    expect(t.safety.current()).toBeNull();
+    releaseThird(true);
     expect(t.safety.current()).toBeNull();
   });
 });

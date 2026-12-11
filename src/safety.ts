@@ -412,6 +412,8 @@ interface ActiveSession {
   holder: DeskHolder;
   /** By desk id. */
   leases: Map<string, SessionLease>;
+  /** Scripts currently running under this session: it does not go idle while > 0. */
+  runningScripts: number;
   /**
    * Aborts the session's own actions in flight when the session ends: the
    * person took control, withdrew consent, pressed the kill switch, or the
@@ -471,8 +473,6 @@ export class DeskSafety {
   private host: HostServices | undefined;
   private session: ActiveSession | null = null;
   private sessionSeq = 0;
-  // Scripts running now: their session does not go idle.
-  private runningScripts = 0;
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
@@ -999,7 +999,7 @@ export class DeskSafety {
 
   private expireIdle(): void {
     const idleMs = this.options.idleMs ?? SAFETY_LIMITS.idleMs;
-    if (!this.session || this.runningScripts > 0) return;
+    if (!this.session || this.session.runningScripts > 0) return;
     if (this.now() - this.session.lastActionAt >= idleMs) {
       this.endSession("idle");
     }
@@ -1078,6 +1078,7 @@ export class DeskSafety {
       requester,
       holder,
       leases: new Map(),
+      runningScripts: 0,
       stop: new AbortController(),
     };
     this.session = session;
@@ -1920,18 +1921,20 @@ export class DeskSafety {
       },
       lease,
     );
-    this.runningScripts += 1;
-    let open = true;
+    acquired.runningScripts += 1;
+    let released = false;
     return (leave = false) => {
-      if (!open) return;
-      open = false;
-      this.runningScripts -= 1;
+      if (released) return;
+      released = true;
+      acquired.runningScripts = Math.max(0, acquired.runningScripts - 1);
       if (this.session !== acquired) {
         return;
       }
       // The idle time counts from the script's end, not its last action.
       this.session.lastActionAt = this.now();
-      if (leave && this.runningScripts === 0) this.endSession("script_ended");
+      if (leave && acquired.runningScripts === 0) {
+        this.endSession("script_ended");
+      }
     };
   }
 
