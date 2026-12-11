@@ -74,6 +74,8 @@ describe("desk routes", () => {
       remoteControl: true,
       killSwitch: false,
       providers: 1,
+      providerNames: ["desk-browser"],
+      providerCount: 1,
     });
   });
 

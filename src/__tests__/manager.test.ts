@@ -183,6 +183,8 @@ describe("DeskManager safety", () => {
       remoteControl: false,
       killSwitch: false,
       providers: 1,
+      providerNames: ["desk-x11"],
+      providerCount: 1,
     });
   });
 

@@ -982,6 +982,8 @@ describe("capabilities, sessions and health", () => {
       "remoteControl",
       "killSwitch",
       "providers",
+      "providerNames",
+      "providerCount",
       "pauseOnInput",
       "inControl",
     ]);
@@ -989,12 +991,19 @@ describe("capabilities, sessions and health", () => {
       payload: { deskContractVersion: 3 },
     });
     expect(health).toMatchObject({
+      deskContractVersion: 3,
+      providers: ["desk-test"],
+      providerNames: ["desk-test"],
+      providerCount: 1,
       capabilities: {
         deskContractVersion: 3,
         scriptSchemaHashes: [DESKTOP_SCRIPT_SCHEMA_HASH],
         sessions: true,
       },
       sessions: [{ sessionKey: "default", busy: null }],
+      missingPermissions: [],
+      permissions: { missing: [] },
+      screenSize: null,
     });
     expect(JSON.stringify(health)).not.toContain("secret_fill");
     await t.remote.run(t.request(script([wait("w", 5_000)])));

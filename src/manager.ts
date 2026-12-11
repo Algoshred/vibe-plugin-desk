@@ -73,6 +73,31 @@ import {
 
 export const DESK_PROVIDER_TYPE = "desk";
 
+/** Provider type `@vibecontrols/vibe-plugin-desk-terminal` registers under. */
+export const DESK_TERMINAL_PROVIDER_TYPE = "desk-terminal";
+
+/** Plugin name `@vibecontrols/vibe-plugin-desk-terminal` registers with. */
+export const DESK_TERMINAL_PLUGIN_NAME = "desk-terminal";
+
+const PROVIDER_NAME_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const MAX_PROVIDER_ENTRIES = 64;
+const MAX_RAW_PROVIDER_NAME_LENGTH = 256;
+const PERMISSION_KEY_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const PERMISSION_NAME_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const DISALLOWED_PERMISSION_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const MAX_PERMISSION_KEYS = 32;
+const MAX_SCAN_PERMISSION_KEYS = 128;
+const MAX_MISSING_PERMISSIONS = 64;
+const MAX_SCAN_MISSING_PERMISSIONS = 256;
+const MAX_RAW_PERMISSION_NAME_LENGTH = 256;
+const MAX_SCREEN_DIMENSION = 100_000;
+const MAX_SCREEN_SCALE = 16;
+const DIAGNOSTICS_PROBE_TIMEOUT_MS = 3_000;
+
 /** The actions a takeover on the live-view stream can send (`input`). */
 const STREAM_INPUT_ACTIONS: ReadonlySet<DeskActionType> = new Set([
   "click",
@@ -386,6 +411,39 @@ interface DeskSessionSource {
   sessions?(signal?: AbortSignal): Promise<DeskSession[]>;
 }
 
+/** Optional provider diagnostics surfaced on v3 `desk.health`. */
+interface DeskProviderDiagnosticsSource {
+  permissions?(signal?: AbortSignal): Promise<unknown>;
+  health?(signal?: AbortSignal): Promise<unknown>;
+}
+
+/** Sanitized screen dimensions reported by a desk session or provider health hook. */
+export interface DeskScreenSize {
+  width: number;
+  height: number;
+  scale?: number;
+}
+
+/** Sanitized diagnostic facts collected from an active desk provider. */
+export interface DeskProviderHealthExtras {
+  permissions?: Record<string, boolean>;
+  missingPermissions?: string[];
+  screenSize?: DeskScreenSize;
+}
+
+/** Safety and active-provider readiness snapshot returned by `DeskManager.health()`. */
+export interface DeskManagerHealth {
+  ready: boolean;
+  remoteControl: boolean;
+  killSwitch: boolean;
+  /** Registered `desk` provider count (preserved for v2 / `/api/desk/health` callers). */
+  providers: number;
+  /** Active provider plugin names (e.g. `["desk-x11", "desk-vision"]`). */
+  providerNames: string[];
+  /** Count of active provider names (`providerNames.length`). */
+  providerCount: number;
+}
+
 /** Why a desk's fence rose: a takeover or a new lease, or the person's own input. */
 export type FenceReason = "takeover" | "user_input";
 
@@ -484,6 +542,18 @@ export class DeskManager {
   private readonly deskLeaseGenerations = new Map<string, number>();
   private readonly deskSyncedFences = new Map<string, bigint>();
   private readonly wrapperGenerations = new Map<string, number>();
+  // Pairs of (raw backend, vision provider) whose wrap() failed or returned a
+  // non-backend, tracked so read-only health checks never invoke wrap() yet
+  // still exclude known-broken vision wrappers.
+  private readonly failedVisionWraps = new WeakMap<
+    DeskBackend,
+    WeakSet<DeskVisionProvider>
+  >();
+  // Deduplicates concurrent v3 diagnostic probes per provider plugin.
+  private readonly inFlightDiagnostics = new Map<
+    string,
+    Promise<DeskProviderHealthExtras>
+  >();
   private killGeneration = 0;
   // In-flight deduplication for concurrent standalone `act` calls with the same
   // (provider, deskId, idempotencyKey).
@@ -1011,6 +1081,11 @@ export class DeskManager {
 
   get workspaceFolder(): string | undefined {
     return this.folder;
+  }
+
+  /** Abort signal that fires immediately when the kill switch is engaged. */
+  get safetySignal(): AbortSignal {
+    return this.epoch.signal;
   }
 
   private entries(): Array<{ pluginName: string; isDefault: boolean }> {
@@ -1800,6 +1875,285 @@ export class DeskManager {
     return isDeskVisionProvider(fallback) ? fallback : undefined;
   }
 
+  private hasTerminalProvider(): boolean {
+    const registry = this.registry;
+    if (!registry) return false;
+    try {
+      const candidate =
+        typeof registry.getProviderByName === "function"
+          ? registry.getProviderByName<unknown>(
+              DESK_TERMINAL_PROVIDER_TYPE,
+              DESK_TERMINAL_PLUGIN_NAME,
+            )
+          : registry.getProvider?.<unknown>(DESK_TERMINAL_PROVIDER_TYPE);
+      return (
+        typeof candidate === "object" &&
+        candidate !== null &&
+        typeof (candidate as { act?: unknown }).act === "function" &&
+        typeof (candidate as { capabilities?: unknown }).capabilities ===
+          "function"
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private recordFailedVisionWrap(
+    raw: DeskBackend,
+    vision: DeskVisionProvider,
+  ): void {
+    let failed = this.failedVisionWraps.get(raw);
+    if (!failed) {
+      failed = new WeakSet<DeskVisionProvider>();
+      this.failedVisionWraps.set(raw, failed);
+    }
+    failed.add(vision);
+  }
+
+  /**
+   * Read-only, bounded list of active provider plugin names: each valid
+   * registered `desk` provider, `"desk-vision"` whenever the vision wrapper is
+   * eligible and not known-broken for a registered provider, and
+   * `"desk-terminal"` when registered. Never creates, replaces, or aborts
+   * wrappers and never throws on a faulty registry or provider getter.
+   */
+  providerNames(): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const add = (name: unknown): void => {
+      if (
+        typeof name !== "string" ||
+        name.length > MAX_RAW_PROVIDER_NAME_LENGTH
+      ) {
+        return;
+      }
+      const trimmed = name.trim();
+      if (
+        !trimmed ||
+        !PROVIDER_NAME_RE.test(trimmed) ||
+        seen.has(trimmed) ||
+        names.length >= MAX_PROVIDER_ENTRIES
+      ) {
+        return;
+      }
+      seen.add(trimmed);
+      names.push(trimmed);
+    };
+    let vision: DeskVisionProvider | undefined;
+    try {
+      vision = this.visionProvider();
+    } catch {
+      vision = undefined;
+    }
+    let rawList: unknown;
+    try {
+      rawList = this.registry?.listProvidersForType?.(DESK_PROVIDER_TYPE);
+    } catch {
+      rawList = undefined;
+    }
+    const entries = Array.isArray(rawList) ? rawList : [];
+    let visionActive = false;
+    const limit = Math.min(entries.length, MAX_PROVIDER_ENTRIES);
+    for (let i = 0; i < limit; i += 1) {
+      let pluginName: unknown;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(entries, i);
+        const entry: unknown =
+          desc !== undefined && "value" in desc ? desc.value : undefined;
+        if (typeof entry === "string") {
+          pluginName = entry;
+        } else if (typeof entry === "object" && entry !== null) {
+          pluginName = readOwnData(
+            entry as Record<string, unknown>,
+            "pluginName",
+          );
+        }
+      } catch {
+        continue;
+      }
+      if (
+        typeof pluginName !== "string" ||
+        pluginName.length > MAX_RAW_PROVIDER_NAME_LENGTH
+      ) {
+        continue;
+      }
+      let raw: DeskBackend | undefined;
+      try {
+        raw = this.backendOf(pluginName);
+      } catch {
+        continue;
+      }
+      if (!raw) continue;
+      add(pluginName);
+      if (vision && !visionActive) {
+        try {
+          if (
+            supportsVisionCaptureCheck(raw) &&
+            !this.failedVisionWraps.get(raw)?.has(vision)
+          ) {
+            visionActive = true;
+          }
+        } catch {
+          // Ignore faulty provider property reads during read-only enumeration.
+        }
+      }
+    }
+    if (visionActive) add(DESK_VISION_PLUGIN_NAME);
+    if (this.hasTerminalProvider()) add(DESK_TERMINAL_PLUGIN_NAME);
+    return names;
+  }
+
+  /**
+   * Optional provider-level permissions and health diagnostics for v3
+   * `desk.health`. Always bounded by `signal`, deduplicated per provider with
+   * caller-isolated cancellation, and never throws.
+   */
+  async providerDiagnostics(
+    pluginName: string,
+    signal: AbortSignal,
+  ): Promise<DeskProviderHealthExtras> {
+    if (signal.aborted) return {};
+    const existing = this.inFlightDiagnostics.get(pluginName);
+    let probe: Promise<DeskProviderHealthExtras>;
+    if (existing) {
+      probe = existing;
+    } else {
+      // Give the shared probe its own timeout + safety signal so one caller's
+      // cancellation cannot deprive another live caller or launch duplicates.
+      const sharedSignal = AbortSignal.any([
+        AbortSignal.timeout(DIAGNOSTICS_PROBE_TIMEOUT_MS),
+        this.epoch.signal,
+      ]);
+      probe = this.runProviderDiagnostics(pluginName, sharedSignal).catch(
+        () => ({}),
+      );
+      this.inFlightDiagnostics.set(pluginName, probe);
+      void probe.then(() => {
+        if (this.inFlightDiagnostics.get(pluginName) === probe) {
+          this.inFlightDiagnostics.delete(pluginName);
+        }
+      });
+    }
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<DeskProviderHealthExtras>((resolve) => {
+      if (signal.aborted) {
+        resolve({});
+        return;
+      }
+      onAbort = () => resolve({});
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([probe, aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async runProviderDiagnostics(
+    pluginName: string,
+    signal: AbortSignal,
+  ): Promise<DeskProviderHealthExtras> {
+    let source: (DeskBackend & DeskProviderDiagnosticsSource) | undefined;
+    try {
+      source = this.backendOf(pluginName) as
+        (DeskBackend & DeskProviderDiagnosticsSource) | undefined;
+    } catch {
+      return {};
+    }
+    if (!source || signal.aborted) return {};
+    const settled = async (run: () => Promise<unknown>): Promise<unknown> => {
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<undefined>((resolve) => {
+        if (signal.aborted) {
+          resolve(undefined);
+          return;
+        }
+        onAbort = () => resolve(undefined);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        if (signal.aborted || !this.consent || this.killSwitchEngaged) {
+          return undefined;
+        }
+        let call: Promise<unknown>;
+        try {
+          call = Promise.resolve(run()).catch(() => undefined);
+        } catch {
+          return undefined;
+        }
+        return await Promise.race([call, aborted]);
+      } finally {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    };
+    let permissionsFn: ((signal?: AbortSignal) => Promise<unknown>) | undefined;
+    let healthFn: ((signal?: AbortSignal) => Promise<unknown>) | undefined;
+    try {
+      if (typeof source.permissions === "function") {
+        permissionsFn = source.permissions;
+      }
+    } catch {
+      permissionsFn = undefined;
+    }
+    try {
+      if (typeof source.health === "function") {
+        healthFn = source.health;
+      }
+    } catch {
+      healthFn = undefined;
+    }
+    const [rawPermissions, rawHealth] = await Promise.all([
+      permissionsFn
+        ? settled(() => permissionsFn.call(source, signal))
+        : Promise.resolve(undefined),
+      healthFn
+        ? settled(() => healthFn.call(source, signal))
+        : Promise.resolve(undefined),
+    ]);
+    const healthRecord =
+      typeof rawHealth === "object" &&
+      rawHealth !== null &&
+      !Array.isArray(rawHealth)
+        ? (rawHealth as Record<string, unknown>)
+        : undefined;
+    const fromHealthPerms = sanitizePermissionMap(
+      readOwnData(healthRecord, "permissions"),
+    );
+    const fromDirectPerms = sanitizePermissionMap(rawPermissions);
+    const mergedPermissions = mergePermissionMaps(
+      fromHealthPerms,
+      fromDirectPerms,
+    );
+    const missingSet = new Set<string>(
+      sanitizeMissingPermissions(
+        readOwnData(healthRecord, "missingPermissions"),
+      ),
+    );
+    if (mergedPermissions) {
+      for (const [key, granted] of Object.entries(mergedPermissions)) {
+        if (!granted && missingSet.size < MAX_MISSING_PERMISSIONS) {
+          missingSet.add(key);
+        }
+      }
+      // Reconcile contradictions fail-closed: a key reported missing cannot
+      // also be advertised as granted.
+      for (const key of missingSet) {
+        if (Object.hasOwn(mergedPermissions, key)) {
+          mergedPermissions[key] = false;
+        }
+      }
+    }
+    const screenSize = sanitizeScreenSize(
+      readOwnData(healthRecord, "screenSize"),
+    );
+    return {
+      ...(mergedPermissions ? { permissions: mergedPermissions } : {}),
+      ...(missingSet.size > 0 ? { missingPermissions: [...missingSet] } : {}),
+      ...(screenSize ? { screenSize } : {}),
+    };
+  }
+
   /**
    * The backend routed inside the desk guard: wrapped once per provider with
    * `@vibecontrols/vibe-plugin-desk-vision` when that plugin is installed and
@@ -1857,11 +2211,13 @@ export class DeskManager {
       });
       if (!isDeskBackend(wrapped)) {
         controller.abort();
+        this.recordFailedVisionWrap(raw, vision);
         this.options.logger?.warn(
           `desk-vision returned an invalid backend for '${pluginName}'; using raw provider`,
         );
         return raw;
       }
+      this.failedVisionWraps.get(raw)?.delete(vision);
       this.wrappedBackends.set(pluginName, {
         raw,
         vision,
@@ -1872,6 +2228,7 @@ export class DeskManager {
       return wrapped;
     } catch (err) {
       controller.abort();
+      this.recordFailedVisionWrap(raw, vision);
       this.options.logger?.warn(
         `desk-vision could not wrap '${pluginName}': ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -2990,21 +3347,144 @@ export class DeskManager {
     this.host?.audit?.emit(event, payload);
   }
 
-  /** Current safety state, for `GET /health` and `vibe status`. */
-  async health(): Promise<{
-    ready: boolean;
-    remoteControl: boolean;
-    killSwitch: boolean;
-    providers: number;
-  }> {
+  /** Current safety state and active providers, for `GET /health` and `vibe status`. */
+  async health(): Promise<DeskManagerHealth> {
     await this.refreshSafety();
+    let deskCount = 0;
+    try {
+      const raw = this.registry?.listProvidersForType?.(DESK_PROVIDER_TYPE);
+      deskCount = Array.isArray(raw) ? raw.length : 0;
+    } catch {
+      // Keep deskCount = 0 on registry failure.
+    }
+    let providerNames: string[] = [];
+    try {
+      providerNames = this.providerNames();
+    } catch {
+      // Keep providerNames = [] on enumeration failure.
+    }
     return {
       ready: Boolean(this.folder) && !this.stopped,
       remoteControl: this.consent,
       killSwitch: this.killSwitchEngaged,
-      providers: this.entries().length,
+      providers: deskCount,
+      providerNames,
+      providerCount: providerNames.length,
     };
   }
+}
+
+function readOwnData(
+  obj: Record<string, unknown> | undefined,
+  key: string,
+): unknown {
+  if (!obj) return undefined;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && "value" in desc ? desc.value : undefined;
+}
+
+function mergePermissionMaps(
+  base: Record<string, boolean> | undefined,
+  override: Record<string, boolean> | undefined,
+): Record<string, boolean> | undefined {
+  if (!base && !override) return undefined;
+  const out: Record<string, boolean> = {};
+  let count = 0;
+  for (const source of [base, override]) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (Object.hasOwn(out, key)) {
+        // Fail closed: if either source reports a permission false, keep false.
+        out[key] = out[key]! && value;
+      } else if (count < MAX_PERMISSION_KEYS) {
+        count += 1;
+        out[key] = value;
+      }
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function sanitizeMissingPermissions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const scanLimit = Math.min(raw.length, MAX_SCAN_MISSING_PERMISSIONS);
+  for (let i = 0; i < scanLimit; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(raw, i);
+    const entry: unknown =
+      desc !== undefined && "value" in desc ? desc.value : undefined;
+    if (
+      typeof entry !== "string" ||
+      entry.length > MAX_RAW_PERMISSION_NAME_LENGTH
+    ) {
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (!trimmed || !PERMISSION_NAME_RE.test(trimmed) || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_MISSING_PERMISSIONS) break;
+  }
+  return out;
+}
+
+function sanitizePermissionMap(
+  raw: unknown,
+): Record<string, boolean> | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const entries: Array<[string, boolean]> = [];
+  let scanned = 0;
+  for (const key in obj) {
+    scanned += 1;
+    if (scanned > MAX_SCAN_PERMISSION_KEYS) break;
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    if (!PERMISSION_KEY_RE.test(key) || DISALLOWED_PERMISSION_KEYS.has(key)) {
+      continue;
+    }
+    const value = readOwnData(obj, key);
+    if (typeof value !== "boolean") continue;
+    entries.push([key, value]);
+    if (entries.length >= MAX_PERMISSION_KEYS) break;
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+export function sanitizeScreenSize(raw: unknown): DeskScreenSize | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const width = readOwnData(candidate, "width");
+  const height = readOwnData(candidate, "height");
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_SCREEN_DIMENSION ||
+    height > MAX_SCREEN_DIMENSION
+  ) {
+    return undefined;
+  }
+  const scale = readOwnData(candidate, "scale");
+  const validScale =
+    typeof scale === "number" &&
+    Number.isFinite(scale) &&
+    scale > 0 &&
+    scale <= MAX_SCREEN_SCALE
+      ? scale
+      : undefined;
+  return validScale !== undefined
+    ? { width, height, scale: validScale }
+    : { width, height };
 }
 
 function parseFencingToken(value: bigint | string): bigint | null {

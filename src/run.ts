@@ -891,10 +891,21 @@ export class DeskRunner {
   }
 
   /** The machine's sessions with who is busy on them (contract section 9). */
-  async sessions(requested?: string): Promise<DeskSession[]> {
+  async sessions(
+    requested?: string,
+    signal?: AbortSignal,
+    options?: { requireConsent?: boolean },
+  ): Promise<DeskSession[]> {
     const provider = await this.resolve(requested);
     if (typeof provider !== "string") return [];
-    const sessions = await this.askSessions(provider);
+    if (
+      options?.requireConsent &&
+      (!this.options.manager.remoteControlCached ||
+        this.options.manager.killSwitchEngaged)
+    ) {
+      return [];
+    }
+    const sessions = await this.askSessions(provider, signal);
     const job = this.job;
     const holder = this.options.safety.current();
     const busy = job
@@ -908,7 +919,35 @@ export class DeskRunner {
       : holder
         ? { holderKind: holder.holderKind ?? ("steward" as const) }
         : null;
-    return (sessions ?? []).map((session) => ({ ...session, busy }));
+    const rawList = Array.isArray(sessions) ? sessions : [];
+    const limit = Math.min(rawList.length, 64);
+    const out: DeskSession[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(rawList, i);
+      const session =
+        desc !== undefined && "value" in desc
+          ? (desc.value as DeskSession | undefined)
+          : undefined;
+      if (typeof session !== "object" || session === null) continue;
+      // Copy own data properties only (no getter invocation and no __proto__
+      // prototype mutation on provider records).
+      const copy: Record<string, unknown> = {};
+      for (const key of Object.keys(session)) {
+        if (key === "__proto__") continue;
+        const kd = Object.getOwnPropertyDescriptor(session, key);
+        if (kd !== undefined && "value" in kd) {
+          Object.defineProperty(copy, key, {
+            value: kd.value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+      copy["busy"] = busy;
+      out.push(copy as unknown as DeskSession);
+    }
+    return out;
   }
 
   private async resolve(requested?: string): Promise<string | DeskActError> {
@@ -1039,22 +1078,25 @@ export class DeskRunner {
   /** The provider's sessions, within our time even if it ignores its signal. */
   private async askSessions(
     provider: string,
+    callerSignal?: AbortSignal,
   ): Promise<DeskSession[] | undefined> {
+    const timeout = AbortSignal.timeout(this.limits.sessionsMs);
+    const signals = [timeout, this.options.manager.safetySignal];
+    if (callerSignal) signals.push(callerSignal);
+    const signal = AbortSignal.any(signals);
+    if (signal.aborted) throw new Error("sessions request aborted");
     const late = Promise.withResolvers<never>();
-    const timer = setTimeout(
-      () => late.reject(new Error("no answer in time")),
-      this.limits.sessionsMs,
-    );
+    const onAbort = () => late.reject(new Error("no answer in time"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(onAbort, this.limits.sessionsMs);
     try {
       return await Promise.race([
-        this.options.manager.sessionsOf(
-          provider,
-          AbortSignal.timeout(this.limits.sessionsMs),
-        ),
+        this.options.manager.sessionsOf(provider, signal),
         late.promise,
       ]);
     } finally {
       clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
     }
   }
 

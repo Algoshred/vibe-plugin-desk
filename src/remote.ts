@@ -39,8 +39,17 @@
  * `recordStop` and `pick` for `desk.record.start`, `desk.record.stop` and
  * `desk.pick`, with the same rule: a refusal is an answer (`ok: false`).
  */
+import type { DeskSession } from "@vibecontrols/plugin-sdk/desk";
+
 import type { DeskBridgeStreams } from "./bridge-stream.js";
-import { type DeskManager, DeskManagerError } from "./manager.js";
+import {
+  type DeskManager,
+  DeskManagerError,
+  type DeskProviderHealthExtras,
+  type DeskScreenSize,
+  sanitizeMissingPermissions,
+  sanitizeScreenSize,
+} from "./manager.js";
 import { DeskRemoteError, ID, isRecord, parseRequester } from "./requester.js";
 import { parseActBody, toWire } from "./routes.js";
 import type { DeskRecorder } from "./recorder.js";
@@ -53,6 +62,111 @@ export {
   parseSteward,
   parseSubject,
 } from "./requester.js";
+
+/** Bounded time for optional provider diagnostics and sessions during v3 `desk.health`. */
+const HEALTH_DIAGNOSTICS_TIMEOUT_MS = 3_000;
+const MAX_HEALTH_SESSIONS = 64;
+const MAX_HEALTH_MISSING_PERMISSIONS = 64;
+const MAX_SESSION_STRING_LENGTH = 256;
+
+function readOwnValue(obj: object, key: string): unknown {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && "value" in desc ? desc.value : undefined;
+}
+
+function readShortString(obj: object, key: string): string | undefined {
+  const value = readOwnValue(obj, key);
+  return typeof value === "string" && value.length <= MAX_SESSION_STRING_LENGTH
+    ? value
+    : undefined;
+}
+
+function projectHealthSession(
+  raw: DeskSession,
+): Record<string, unknown> | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const sessionKey = readShortString(raw, "sessionKey");
+  if (!sessionKey) return null;
+  const out: Record<string, unknown> = { sessionKey };
+  const kind = readShortString(raw, "kind");
+  if (kind !== undefined) out["kind"] = kind;
+  const user = readShortString(raw, "user");
+  if (user !== undefined) out["user"] = user;
+  const display = readShortString(raw, "display");
+  if (display !== undefined) out["display"] = display;
+  const interactive = readOwnValue(raw, "interactive");
+  if (typeof interactive === "boolean") out["interactive"] = interactive;
+  const locked = readOwnValue(raw, "locked");
+  if (typeof locked === "boolean") out["locked"] = locked;
+  const size = sanitizeScreenSize(raw);
+  if (size) {
+    out["width"] = size.width;
+    out["height"] = size.height;
+    if (size.scale !== undefined) out["scale"] = size.scale;
+  }
+  const busy = readOwnValue(raw, "busy");
+  if (busy === null) {
+    out["busy"] = null;
+  } else if (
+    typeof busy === "object" &&
+    busy !== null &&
+    !Array.isArray(busy)
+  ) {
+    const busyObj: Record<string, string> = {};
+    const jobId = readShortString(busy, "jobId");
+    const holderKind = readShortString(busy, "holderKind");
+    if (jobId !== undefined) busyObj["jobId"] = jobId;
+    if (holderKind !== undefined) busyObj["holderKind"] = holderKind;
+    out["busy"] = busyObj;
+  }
+  const rawMissing = readOwnValue(raw, "missingPermissions");
+  if (Array.isArray(rawMissing)) {
+    out["missingPermissions"] = sanitizeMissingPermissions(rawMissing);
+  }
+  return out;
+}
+
+function screenSizeFromSessions(
+  sessions: readonly Record<string, unknown>[],
+): DeskScreenSize | null {
+  for (const session of sessions) {
+    if (session["interactive"] !== true) continue;
+    const size = sanitizeScreenSize(session);
+    if (size) return size;
+  }
+  for (const session of sessions) {
+    const size = sanitizeScreenSize(session);
+    if (size) return size;
+  }
+  return null;
+}
+
+function collectMissingPermissions(
+  sessions: readonly Record<string, unknown>[],
+  extra?: readonly string[],
+  grants?: Record<string, boolean>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addFrom = (items: unknown): void => {
+    for (const perm of sanitizeMissingPermissions(items)) {
+      if (grants && Object.hasOwn(grants, perm)) {
+        grants[perm] = false;
+      }
+      if (seen.has(perm)) continue;
+      if (out.length < MAX_HEALTH_MISSING_PERMISSIONS) {
+        seen.add(perm);
+        out.push(perm);
+      }
+    }
+  };
+  const limit = Math.min(sessions.length, MAX_HEALTH_SESSIONS);
+  for (let i = 0; i < limit; i += 1) {
+    addFrom(sessions[i]?.["missingPermissions"]);
+  }
+  if (extra) addFrom(extra);
+  return out;
+}
 
 /** The bridge streams, or DESK_OFFLINE when this remote has none. */
 function bridgeStreams(
@@ -132,10 +246,28 @@ export class DeskRemote {
     return answered(() => this.scripts().resume(payload));
   }
 
-  /** `desk.sessions`. Nothing while the person has remote control off. */
-  async sessions() {
+  /** `desk.sessions`. Nothing while the person has remote control off or killed. */
+  async sessions(signal?: AbortSignal) {
     const on = await this.manager.remoteControlOn();
-    return { ok: true, sessions: on ? await this.scripts().sessions() : [] };
+    if (!on || this.manager.killSwitchEngaged || signal?.aborted) {
+      return { ok: true, sessions: [] };
+    }
+    let sessions: DeskSession[];
+    try {
+      sessions = await this.scripts().sessions(undefined, signal, {
+        requireConsent: true,
+      });
+    } catch (err) {
+      if (this.manager.killSwitchEngaged || signal?.aborted) {
+        return { ok: true, sessions: [] };
+      }
+      throw err;
+    }
+    const stillOn = await this.manager.remoteControlOn();
+    if (!stillOn || this.manager.killSwitchEngaged || signal?.aborted) {
+      return { ok: true, sessions: [] };
+    }
+    return { ok: true, sessions };
   }
 
   /** `desk.stream.start` (S-16552a). */
@@ -219,26 +351,111 @@ export class DeskRemote {
    * Safety state the server may show: never the consent details. The
    * pause-on-input setting is reported read-only; nothing on this service
    * changes it. A caller of desk contract v3 also gets the desk's
-   * capabilities and sessions; without `payload` the answer is as before.
+   * provider names (in `providers` and `providerNames`), capabilities, target
+   * kinds, sessions, permissions, and screen size; without `payload` the
+   * answer keeps the v2 shape (`providers` count) plus additive
+   * `providerNames` and `providerCount`.
    */
   async health(context?: {
+    signal?: AbortSignal;
     payload?: unknown;
   }): Promise<Record<string, unknown>> {
-    const health = await this.manager.health();
+    const initialHealth = await this.manager.health();
+    let health = initialHealth;
+    const payload = context?.payload;
+    const isV3 =
+      Boolean(this.runner) &&
+      isRecord(payload) &&
+      payload["deskContractVersion"] === 3;
+    let v3: Record<string, unknown> = {};
+    if (isV3 && this.runner) {
+      const safetySignal = this.manager.safetySignal;
+      const cancelSignals: AbortSignal[] = [safetySignal];
+      if (context?.signal) cancelSignals.push(context.signal);
+      const cancelSignal = AbortSignal.any(cancelSignals);
+      const probeSignal = AbortSignal.any([
+        AbortSignal.timeout(HEALTH_DIAGNOSTICS_TIMEOUT_MS),
+        cancelSignal,
+      ]);
+
+      const capabilities = await this.runner.defaultCapabilities();
+      let projectedSessions: Record<string, unknown>[] = [];
+      let diagnostics: DeskProviderHealthExtras = {};
+
+      // Resolve default provider first, then check fresh safety flags with zero
+      // intervening awaits before launching live OS probes.
+      const defaultProvider =
+        initialHealth.remoteControl &&
+        !initialHealth.killSwitch &&
+        !probeSignal.aborted
+          ? await this.manager.resolveProviderName(undefined).catch(() => null)
+          : null;
+      health = await this.manager.health();
+      const canProbeLive =
+        health.remoteControl && !health.killSwitch && !probeSignal.aborted;
+
+      if (canProbeLive && defaultProvider) {
+        const [rawSessions, rawDiagnostics] = await Promise.all([
+          this.runner
+            .sessions(defaultProvider, probeSignal, { requireConsent: true })
+            .catch(() => []),
+          this.manager
+            .providerDiagnostics(defaultProvider, probeSignal)
+            .catch(() => ({})),
+        ]);
+        // Re-check safety flags and caller/kill cancellation before publishing
+        // live OS probe data. A diagnostics-only timeout does not discard
+        // already-returned healthy sessions.
+        health = await this.manager.health();
+        if (
+          health.remoteControl &&
+          !health.killSwitch &&
+          !cancelSignal.aborted
+        ) {
+          const limit = Math.min(rawSessions.length, MAX_HEALTH_SESSIONS);
+          for (let i = 0; i < limit; i += 1) {
+            const projected = projectHealthSession(rawSessions[i]!);
+            if (projected) projectedSessions.push(projected);
+          }
+          diagnostics = rawDiagnostics;
+        } else {
+          projectedSessions = [];
+          diagnostics = {};
+        }
+      }
+
+      const grants = diagnostics.permissions
+        ? { ...diagnostics.permissions }
+        : undefined;
+      const missingPermissions = collectMissingPermissions(
+        projectedSessions,
+        diagnostics.missingPermissions,
+        grants,
+      );
+      const permissions = {
+        missing: missingPermissions,
+        ...(grants ? { grants } : {}),
+      };
+      const screenSize =
+        screenSizeFromSessions(projectedSessions) ??
+        diagnostics.screenSize ??
+        null;
+      const targetKinds = capabilities ? [...capabilities.targetKinds] : [];
+      v3 = {
+        deskContractVersion: 3,
+        providers: [...health.providerNames],
+        capabilities,
+        targetKinds,
+        sessions: projectedSessions,
+        missingPermissions,
+        permissions,
+        screenSize,
+      };
+    }
     const session = this.safety.current();
     // Only while someone watches, so the answer is unchanged otherwise.
     const viewing = this.streams?.size ?? 0;
     const recording = this.recorder?.current() ?? null;
-    const payload = context?.payload;
-    const v3 =
-      this.runner && isRecord(payload) && payload["deskContractVersion"] === 3
-        ? {
-            capabilities: await this.runner.defaultCapabilities(),
-            sessions: await this.sessions()
-              .then((answer) => answer.sessions)
-              .catch(() => []),
-          }
-        : {};
     return {
       ...health,
       ...v3,
