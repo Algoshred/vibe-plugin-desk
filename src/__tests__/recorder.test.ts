@@ -620,7 +620,7 @@ describe("recording takeover input", () => {
   });
 
   it("records a click without an element or a crop on a desk that cannot give them", async () => {
-    const t = await setup({ kind: "windows", targetKinds: ["ref", "window"] });
+    const t = await setup({ kind: "macos", targetKinds: ["ref", "window"] });
     await t.start();
     await t.takeover({
       type: "click",
@@ -640,17 +640,26 @@ describe("recording takeover input", () => {
   });
 
   it("keeps no crop from a screenshot the desk could not mask", async () => {
-    const t = await setup({
-      answer: (action) =>
-        action.type === "screenshot"
-          ? { ok: true, screenshotPng: SCREEN, text: "masking failed" }
-          : undefined,
-    });
-    await t.start();
-    await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
-    await t.until(() => t.kinds().includes("pointer"));
-    const pointer = t.events.find((e) => e.event.kind === "pointer")!.event;
-    expect("cropPngBase64" in pointer).toBe(false);
+    for (const [kind, text] of [
+      ["x11", "masking failed"],
+      [
+        "windows",
+        "secret fields were not masked: UI Automation is unavailable",
+      ],
+    ] as const) {
+      const t = await setup({
+        kind,
+        answer: (action) =>
+          action.type === "screenshot"
+            ? { ok: true, screenshotPng: SCREEN, text }
+            : undefined,
+      });
+      await t.start();
+      await t.takeover({ type: "click", target: { by: "point", ...EDITOR } });
+      await t.until(() => t.kinds().includes("pointer"));
+      const pointer = t.events.find((e) => e.event.kind === "pointer")!.event;
+      expect("cropPngBase64" in pointer).toBe(false);
+    }
   });
 
   it("limits the rate to 10 events a second and counts what it drops", async () => {
@@ -735,7 +744,7 @@ describe("recording takeover input", () => {
 
 describe("recording the person at the machine", () => {
   it("records local input in detail from a provider that reports it", async () => {
-    const t = await setup({ local: true, kind: "windows" });
+    const t = await setup({ local: true, kind: "macos" });
     await t.start();
     t.local({ kind: "pointer", ...PASSWORD, button: "left" });
     t.local({ kind: "text", text: "s3cr" });
@@ -749,7 +758,7 @@ describe("recording the person at the machine", () => {
     await t.stop();
     const json = JSON.stringify(t.events);
     expect(json).not.toContain("s3cr");
-    // Windows screenshots are not vouched for: no crop leaves the machine.
+    // macOS unscoped screenshots are not vouched for: no crop leaves the machine.
     expect(json).not.toContain("cropPngBase64");
     const texts = t.events.map((e) => e.event).filter((e) => e.kind === "text");
     expect(texts[0]).toMatchObject({ masked: true });

@@ -215,7 +215,7 @@ export type SessionEndReason =
   | "preempted"
   /** FluidGrids only: another workflow, or version, got a newer lease. */
   | "superseded"
-  /** A script started on this machine ended; nothing follows it. */
+  /** A workflow or local script ended and released control immediately. */
   | "script_ended";
 
 /**
@@ -412,6 +412,8 @@ interface ActiveSession {
   holder: DeskHolder;
   /** By desk id. */
   leases: Map<string, SessionLease>;
+  /** Scripts currently running under this session: it does not go idle while > 0. */
+  runningScripts: number;
   /**
    * Aborts the session's own actions in flight when the session ends: the
    * person took control, withdrew consent, pressed the kill switch, or the
@@ -471,8 +473,6 @@ export class DeskSafety {
   private host: HostServices | undefined;
   private session: ActiveSession | null = null;
   private sessionSeq = 0;
-  // Scripts running now: their session does not go idle.
-  private runningScripts = 0;
   private poller: ReturnType<typeof setInterval> | null = null;
   private polling = false;
   private configKill = false;
@@ -999,7 +999,7 @@ export class DeskSafety {
 
   private expireIdle(): void {
     const idleMs = this.options.idleMs ?? SAFETY_LIMITS.idleMs;
-    if (!this.session || this.runningScripts > 0) return;
+    if (!this.session || this.session.runningScripts > 0) return;
     if (this.now() - this.session.lastActionAt >= idleMs) {
       this.endSession("idle");
     }
@@ -1078,6 +1078,7 @@ export class DeskSafety {
       requester,
       holder,
       leases: new Map(),
+      runningScripts: 0,
       stop: new AbortController(),
     };
     this.session = session;
@@ -1902,9 +1903,9 @@ export class DeskSafety {
   /**
    * A script starts, or gets the desk back after a pause: its holder is in
    * control until the returned function is called. With `leave` that ends
-   * the session too; without it the session stays until it is idle, so a
-   * live view can go on after a robot's script. False when the approval was
-   * withdrawn meanwhile.
+   * the session too (once no other script is running); without it the session
+   * stays until it is idle, so an interactive holder can follow up. False when
+   * the approval was withdrawn meanwhile.
    */
   beginScript(
     requester: DeskRequester,
@@ -1912,7 +1913,7 @@ export class DeskSafety {
   ): ((leave?: boolean) => void) | false {
     const verdict = this.permitOf(requester);
     if (!verdict.ok) return false;
-    this.startOrTouch(
+    const acquired = this.startOrTouch(
       requester,
       {
         name: printable(verdict.permit.name),
@@ -1920,18 +1921,20 @@ export class DeskSafety {
       },
       lease,
     );
-    this.runningScripts += 1;
-    let open = true;
+    acquired.runningScripts += 1;
+    let released = false;
     return (leave = false) => {
-      if (!open) return;
-      open = false;
-      this.runningScripts -= 1;
-      if (!this.session || !sameHolder(this.session.requester, requester)) {
+      if (released) return;
+      released = true;
+      acquired.runningScripts = Math.max(0, acquired.runningScripts - 1);
+      if (this.session !== acquired) {
         return;
       }
       // The idle time counts from the script's end, not its last action.
       this.session.lastActionAt = this.now();
-      if (leave) this.endSession("script_ended");
+      if (leave && acquired.runningScripts === 0) {
+        this.endSession("script_ended");
+      }
     };
   }
 
@@ -2002,6 +2005,9 @@ export class DeskSafety {
     }
     const busy = this.busyRefusal(requester, lease);
     if (busy) return refusal(busy.code, busy.message);
+    if (signal.aborted) {
+      return refusal("TIMEOUT", "the desk action was cancelled");
+    }
     const stop = this.startOrTouch(
       requester,
       { name: verdict.approvedName, revision: verdict.revision },

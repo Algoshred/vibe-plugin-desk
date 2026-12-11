@@ -857,6 +857,19 @@ export class DeskBridgeStreams {
   sessionEnded(reason: string | undefined): void {
     if (reason !== undefined && STREAM_ENDING_SESSION_ENDS.has(reason)) {
       this.stopAll("session_ended");
+      return;
+    }
+    if (reason === "script_ended") {
+      // Close view-only streams immediately when a workflow script ends; keep
+      // active person takeovers alive under their takeover idle window.
+      for (const stream of [...this.streams.values()]) {
+        if (
+          stream.lastInputAt === 0 ||
+          this.now() - stream.lastInputAt >= this.limits.takeoverIdleMs
+        ) {
+          this.end(stream, "session_ended");
+        }
+      }
     }
   }
 

@@ -227,6 +227,18 @@ const codeOf = (ack: DeskRunAck) => ack.error?.code;
 describe("a script over the bridge", () => {
   it("runs every step, reports events and checkpoints, and returns outputs", async () => {
     const t = await setup();
+    const sessionEvents: Array<{
+      event: string;
+      holderKind?: string;
+      reason?: string;
+    }> = [];
+    t.safety.onSessionEvent((e) => {
+      sessionEvents.push({
+        event: e.event,
+        ...(e.holderKind ? { holderKind: e.holderKind } : {}),
+        ...(e.reason ? { reason: e.reason } : {}),
+      });
+    });
     const ack = await t.remote.run(
       t.request(
         script(
@@ -266,7 +278,11 @@ describe("a script over the bridge", () => {
       stepCount: 3,
     });
     expect(t.events.map((e) => e.seq)).toEqual(t.events.map((_, i) => i + 1));
-    expect(t.safety.current()).toMatchObject({ holderKind: "workflow" });
+    expect(sessionEvents).toEqual([
+      { event: "started", holderKind: "workflow" },
+      { event: "ended", holderKind: "workflow", reason: "script_ended" },
+    ]);
+    expect(t.safety.current()).toBeNull();
     const audited = t.audit.map((a) => a.event);
     expect(audited).toContain("desk.run.started");
     expect(audited).toContain("desk.run.finished");
@@ -929,22 +945,28 @@ describe("screenshots (DR10)", () => {
   });
 
   it("sends a failure screenshot of a desk that masked it", async () => {
-    const t = await setup({ kind: "x11", wrap: shot() });
-    await t.remote.run(t.request(failing));
-    await t.end();
-    const sent = t.find("screenshot");
-    expect(sent).toMatchObject({
-      stepId: "gone",
-      reason: "failure",
-      mime: "image/jpeg",
-    });
-    expect(sent!.dataBase64.length).toBeLessThanOrEqual(512 * 1024);
-  }, 20_000);
+    for (const kind of ["x11", "windows"] as const) {
+      const t = await setup({ kind, wrap: shot() });
+      await t.remote.run(t.request(failing));
+      await t.end();
+      const sent = t.find("screenshot");
+      expect(sent).toMatchObject({
+        stepId: "gone",
+        reason: "failure",
+        mime: "image/jpeg",
+      });
+      expect(sent!.dataBase64.length).toBeLessThanOrEqual(512 * 1024);
+    }
+  }, 30_000);
 
   it("sends none when the desk could not mask, or does not mask reliably", async () => {
     for (const [kind, text] of [
       ["x11", "secret fields were not masked"],
-      ["windows", undefined],
+      [
+        "windows",
+        "secret fields were not masked: UI Automation is unavailable",
+      ],
+      ["macos", undefined],
     ] as const) {
       const t = await setup({ kind, wrap: shot(text) });
       await t.remote.run(t.request(failing));
@@ -1017,6 +1039,280 @@ describe("capabilities, sessions and health", () => {
     expect(t.manager.listProviders()[0]?.capabilities?.targetKinds).toContain(
       "selector",
     );
+  });
+
+  it("releases the workflow safety session immediately on finish, failure, cancel, and kill so sequential workflows are never blocked (BOFF-16845)", async () => {
+    const session = { sessionKey: "default", locked: false, interactive: true };
+    const indicators: Array<unknown> = [];
+    const t = await setup({
+      kind: "windows",
+      wrap: () => ({
+        sessions: async () => [session],
+        showIndicator: (state) => {
+          indicators.push(state);
+        },
+      }),
+    });
+
+    // 1. Succeeded remote workflow releases immediately; sequential job runs right away.
+    const ack1 = await t.remote.run(t.request(script([write("a", "first")])));
+    expect(ack1).toEqual({ jobId: "job-1", accepted: true });
+    expect((await t.end("job-1")).status).toBe("succeeded");
+    expect(t.safety.current()).toBeNull();
+    expect((await t.remote.sessions()).sessions).toMatchObject([
+      { ...session, busy: null },
+    ]);
+    expect(indicators.at(-1)).toBeNull();
+
+    const ack2 = await t.remote.run(
+      t.request(script([write("b", "second")]), { fencingToken: "6" }),
+    );
+    expect(ack2).toEqual({ jobId: "job-2", accepted: true });
+    expect((await t.end("job-2")).status).toBe("succeeded");
+    expect(t.safety.current()).toBeNull();
+    expect((await t.remote.sessions()).sessions[0]?.busy).toBeNull();
+    expect(t.typed()).toEqual(["first", "second"]);
+
+    // 2. Failed remote workflow releases immediately.
+    const failing = script([
+      {
+        id: "missing",
+        action: "invoke",
+        target: uia("Button", "Missing"),
+        timeoutMs: 20,
+      },
+    ]);
+    const ack3 = await t.remote.run(t.request(failing, { fencingToken: "7" }));
+    expect(ack3).toEqual({ jobId: "job-3", accepted: true });
+    expect((await t.end("job-3")).status).toBe("failed");
+    expect(t.safety.current()).toBeNull();
+    expect((await t.remote.sessions()).sessions[0]?.busy).toBeNull();
+
+    // 3. Cancelled remote workflow releases immediately (while running).
+    const ack4 = await t.remote.run(
+      t.request(script([wait("w", 10_000)]), { fencingToken: "8" }),
+    );
+    expect(ack4).toEqual({ jobId: "job-4", accepted: true });
+    await t.until(() => t.safety.current() !== null);
+    expect((await t.remote.sessions()).sessions[0]?.busy).toEqual({
+      jobId: "job-4",
+      holderKind: "workflow",
+    });
+    await t.remote.cancel({ jobId: "job-4" });
+    expect((await t.end("job-4")).status).toBe("cancelled");
+    expect(t.safety.current()).toBeNull();
+    expect((await t.remote.sessions()).sessions[0]?.busy).toBeNull();
+    expect(indicators.at(-1)).toBeNull();
+
+    // 4. Cancelled paused workflow (after desk.fence takeover) releases immediately.
+    const ack5 = await t.remote.run(
+      t.request(script([wait("w", 10_000)]), { fencingToken: "9" }),
+    );
+    expect(ack5).toEqual({ jobId: "job-5", accepted: true });
+    await t.until(() => t.safety.current() !== null);
+    await t.remote.fence({ deskId: "default", fencingToken: "10" });
+    await t.until(() => t.runner.current()?.paused === true);
+    await t.remote.cancel({ jobId: "job-5" });
+    expect((await t.end("job-5")).status).toBe("cancelled");
+    expect(t.safety.current()).toBeNull();
+    expect((await t.remote.sessions()).sessions[0]?.busy).toBeNull();
+
+    // 5. Killed remote workflow ends cleanly and leaves no stale busy session after resume.
+    const ack6 = await t.remote.run(
+      t.request(script([wait("w", 10_000)]), { fencingToken: "11" }),
+    );
+    expect(ack6).toEqual({ jobId: "job-6", accepted: true });
+    await t.until(() => t.safety.current() !== null);
+    t.safety.kill("test");
+    await t.end("job-6");
+    expect(t.safety.current()).toBeNull();
+    t.safety.resume();
+    expect((await t.remote.sessions()).sessions[0]?.busy).toBeNull();
+  }, 30_000);
+
+  it("keeps interactive Steward sessions active across actions and Steward script runs", async () => {
+    const session = { sessionKey: "default", locked: false, interactive: true };
+    const t = await setup({
+      wrap: () => ({ sessions: async () => [session] }),
+    });
+    const steward = {
+      id: "ada",
+      name: "Ada",
+      grantId: "g1",
+      grantVersion: "1",
+      apps: [APP],
+    };
+    const signal = new AbortController().signal;
+    await t.remote.act(
+      {
+        steward,
+        deskId: "default",
+        fencingToken: "1",
+        idempotencyKey: "s-pending",
+        timeoutMs: 1_000,
+        action: { type: "key", keys: ["a"] },
+      },
+      { signal },
+    );
+    t.store.approve("ada");
+
+    // Interactive Steward desk.act starts and holds a steward session.
+    expect(
+      await t.remote.act(
+        {
+          steward,
+          deskId: "default",
+          fencingToken: "1",
+          idempotencyKey: "s-act",
+          timeoutMs: 1_000,
+          action: { type: "key", keys: ["a"] },
+        },
+        { signal },
+      ),
+    ).toMatchObject({ ok: true });
+    expect(t.safety.current()?.stewardId).toBe("ada");
+    expect((await t.remote.sessions()).sessions[0]?.busy).toEqual({
+      holderKind: "steward",
+    });
+
+    // A remote script run by that Steward does not tear down its interactive session.
+    const ack = await t.remote.run({
+      deskContractVersion: 3,
+      jobId: "steward-job-1",
+      deskId: "default",
+      fencingToken: "2",
+      idempotencyKey: "s-run",
+      subject: {
+        subjectKind: "steward",
+        subjectRef: steward.id,
+        displayName: steward.name,
+        grantId: steward.grantId,
+        grantVersion: steward.grantVersion,
+        apps: steward.apps,
+      },
+      script: script([write("a", "by-steward")]),
+      schemaHash: DESKTOP_SCRIPT_SCHEMA_HASH,
+      allowShell: false,
+      timeoutMs: 20_000,
+    });
+    expect(ack).toEqual({ jobId: "steward-job-1", accepted: true });
+    expect((await t.end("steward-job-1")).status).toBe("succeeded");
+    expect(t.safety.current()?.stewardId).toBe("ada");
+    expect((await t.remote.sessions()).sessions[0]?.busy).toEqual({
+      holderKind: "steward",
+    });
+  }, 20_000);
+
+  it("does not let an action aborted during authorize resurrect a finished workflow session", async () => {
+    const t = await setup({ robot: false });
+    const subject = {
+      kind: "workflow" as const,
+      ref: "inv",
+      version: "1",
+      name: "Invoices",
+      apps: [APP],
+    };
+    t.store.recordPendingSubject(subject);
+    const pendingSubject = t.store.read().pendingSubjects?.["workflow:inv"];
+    if (!pendingSubject) throw new Error("expected pending workflow subject");
+    const { subjectDigest } = await import("../subjects.js");
+    t.store.approveSubject("workflow", "inv", {
+      request: subjectDigest("workflow:inv", pendingSubject),
+      apps: [APP],
+    });
+
+    const controller = new AbortController();
+    controller.abort();
+    const res = await t.safety.run(
+      subject,
+      "desk-test",
+      {
+        deskId: "default",
+        fencingToken: "1",
+        idempotencyKey: "aborted-during-auth",
+        timeoutMs: 1_000,
+        action: { type: "focus_window", app: APP },
+      },
+      controller.signal,
+    );
+    expect(res).toMatchObject({
+      ok: false,
+      error: { code: "TIMEOUT" },
+    });
+    expect(t.safety.current()).toBeNull();
+  });
+
+  it("does not let a released script tear down a replacement session of the same workflow", async () => {
+    const t = await setup({ robot: false });
+    const broad = {
+      kind: "workflow" as const,
+      ref: "inv",
+      version: "1",
+      name: "Invoices",
+      apps: [APP, "calc"],
+    };
+    t.store.recordPendingSubject(broad);
+    const pendingSubject = t.store.read().pendingSubjects?.["workflow:inv"];
+    if (!pendingSubject) throw new Error("expected pending workflow subject");
+    const { subjectDigest } = await import("../subjects.js");
+    t.store.approveSubject("workflow", "inv", {
+      request: subjectDigest("workflow:inv", pendingSubject),
+      apps: [APP, "calc"],
+    });
+
+    const releaseFirst = t.safety.beginScript(broad, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 1n,
+    });
+    if (typeof releaseFirst !== "function") {
+      throw new Error("expected first beginScript to return a release handle");
+    }
+    const firstKey = t.safety.liveView()?.key;
+
+    // A narrowed request for the same workflow/version replaces the ActiveSession.
+    const narrowed = { ...broad, apps: [APP] };
+    const releaseSecond = t.safety.beginScript(narrowed, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 2n,
+    });
+    if (typeof releaseSecond !== "function") {
+      throw new Error("expected second beginScript to return a release handle");
+    }
+    const secondKey = t.safety.liveView()?.key;
+    expect(secondKey).not.toBe(firstKey);
+
+    // Releasing the superseded first script must not end the replacement session.
+    releaseFirst(true);
+    expect(t.safety.liveView()?.key).toBe(secondKey);
+    expect(t.safety.current()).not.toBeNull();
+
+    releaseSecond(true);
+    expect(t.safety.current()).toBeNull();
+
+    // Reverse release order: releasing the replacement session before the
+    // superseded first script still ends the replacement session immediately.
+    const releaseThird = t.safety.beginScript(broad, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 3n,
+    });
+    if (typeof releaseThird !== "function") {
+      throw new Error("expected third beginScript to return a release handle");
+    }
+    const releaseFourth = t.safety.beginScript(narrowed, {
+      deskId: "default",
+      provider: "desk-test",
+      fencingToken: 4n,
+    });
+    if (typeof releaseFourth !== "function") {
+      throw new Error("expected fourth beginScript to return a release handle");
+    }
+    releaseFourth(true);
+    expect(t.safety.current()).toBeNull();
+    releaseThird(true);
+    expect(t.safety.current()).toBeNull();
   });
 });
 

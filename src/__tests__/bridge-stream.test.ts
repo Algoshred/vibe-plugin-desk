@@ -589,11 +589,32 @@ describe("DeskBridgeStreams.start", () => {
       t.streams.sessionEnded(reason);
       expect(t.streams.size).toBe(0);
     }
+    // View-only streams end on script_ended, while active takeovers survive.
+    await t.streams.start(START);
+    t.streams.sessionEnded("script_ended");
+    expect(t.streams.size).toBe(0);
     expect(
       t.audit.filter((a) => a.event === "desk.stream").at(-1)?.payload,
     ).toMatchObject({
       reason: "session_ended",
     });
+
+    await t.manager.raiseFence("default", "10");
+    const framesBefore = t.sink.frames.length;
+    await t.streams.start(START);
+    await until(() => t.sink.frames.length > framesBefore);
+    await t.streams.input(
+      {
+        streamId: START.streamId,
+        sessionKey: "default",
+        fencingToken: "10",
+        events: [{ kind: "text", text: "a" }],
+      },
+      { signal: new AbortController().signal },
+    );
+    t.streams.sessionEnded("script_ended");
+    expect(t.streams.size).toBe(1);
+    t.streams.stop({ streamId: START.streamId });
   });
 
   it("refuses without a frame sink or an encoder", async () => {
