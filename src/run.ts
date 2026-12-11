@@ -24,8 +24,9 @@
  *   answered bridge message is 30 seconds old; at 60 seconds the job ends
  *   `DESK_UNAVAILABLE` (`bridge_lost`) without its clean-up steps.
  * - **Screenshots** leave the machine only from a desk that masks secret
- *   fields itself and did so (X11 today; threat review DR10, BOFF-18783).
- *   Screenshots are suppressed during and right after a secret step (DR4).
+ *   fields itself and did so (X11 and Windows today; threat review DR10,
+ *   BOFF-18783). Screenshots are suppressed during and right after a secret
+ *   step (DR4).
  * - **Secrets** (`P2-17c`, `BOFF-19880`): job-scoped `desk-secret` resolver
  *   redeems one-time references via `desk.secret.redeem { jobId, ref, stepId }`
  *   only after `step_started` has flushed, verifies desktop `expectedOrigin` /
@@ -150,7 +151,10 @@ export const RUN_LIMITS = {
 } as const;
 
 /** Desks that mask secret fields in their screenshots, and say when not. */
-export const SELF_MASKING_KINDS: ReadonlySet<string> = new Set(["x11"]);
+export const SELF_MASKING_KINDS: ReadonlySet<string> = new Set([
+  "x11",
+  "windows",
+]);
 
 /** Terminal secret actions remain disabled until the terminal provider ships. */
 const DISABLED_SECRET_ACTIONS: ReadonlySet<string> = new Set([
@@ -2869,10 +2873,12 @@ export class DeskRunner {
     job.action?.abort();
     const release = job.release;
     job.release = null;
-    // Nothing follows a local script, so its holder leaves at once.
-    release?.(job.contact === null);
-    this.wake(job);
     if (this.job === job) this.job = null;
+    // Workflow and local scripts release their safety session immediately when
+    // the job finishes so sequential workflow runs are not blocked by the idle
+    // TTL; interactive Steward sessions stay active for follow-up actions.
+    release?.(job.contact === null || "kind" in job.requester);
+    this.wake(job);
     const rawError = result.error
       ? {
           code: result.error.code,
