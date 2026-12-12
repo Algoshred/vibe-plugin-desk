@@ -32,6 +32,12 @@ import {
   type DeskJobEventEnvelope,
 } from "@vibecontrols/plugin-sdk/desk";
 
+import type {
+  DeskRecordingRequest,
+  DeskRecordingResponse,
+  IssuedUpload,
+} from "./record.js";
+
 export const DESK_JOB_EVENT_TOPIC = "desk.job.event";
 
 export const OUTBOX_LIMITS = {
@@ -122,13 +128,27 @@ export interface JobBridge {
     request: DeskSecretRedeemRequest,
     signal?: AbortSignal,
   ): Promise<DeskSecretRedeemResponse | string | Uint8Array | null>;
+  /**
+   * Send one session recording request of a running job over the bridge
+   * (`desk.recording`, P5-13c; contracts README section 44.2). Optional:
+   * with an older agent the desk does not record.
+   */
+  recordingRequest?(
+    request: DeskRecordingRequest,
+    signal?: AbortSignal,
+  ): Promise<DeskRecordingResponse>;
 }
 
 /** Read {@link JobBridge} from the agent's service; null when it is older. */
 export function jobBridge(service: unknown): JobBridge | null {
   if (typeof service !== "object" || service === null) return null;
-  const { publishJobEvent, connectionEpoch, contactAgeMs, redeemSecret } =
-    service as Partial<Record<keyof JobBridge, unknown>>;
+  const {
+    publishJobEvent,
+    connectionEpoch,
+    contactAgeMs,
+    redeemSecret,
+    recordingRequest,
+  } = service as Partial<Record<keyof JobBridge, unknown>>;
   if (
     typeof publishJobEvent !== "function" ||
     typeof connectionEpoch !== "function" ||
@@ -167,7 +187,116 @@ export function jobBridge(service: unknown): JobBridge | null {
             ),
         }
       : {}),
+    ...(typeof recordingRequest === "function"
+      ? {
+          recordingRequest: (
+            request: DeskRecordingRequest,
+            signal?: AbortSignal,
+          ) =>
+            Promise.resolve(
+              (
+                recordingRequest as (
+                  req: DeskRecordingRequest,
+                  sig?: AbortSignal,
+                ) => Promise<unknown> | unknown
+              ).call(service, request, signal),
+            ).then(recordingResponseOf),
+        }
+      : {}),
   };
+}
+
+/** Read the agent's answer to a recording request; anything odd is a failure. */
+export function recordingResponseOf(value: unknown): DeskRecordingResponse {
+  const failed = (message: string): DeskRecordingResponse => ({
+    ok: false,
+    error: { code: "RECORDING_UNAVAILABLE", message },
+  });
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return failed("the agent sent no answer");
+  }
+  const answer = value as Record<string, unknown>;
+  if (answer["ok"] === true) {
+    const uploads: IssuedUpload[] = [];
+    const rawUploads = answer["uploads"];
+    if (rawUploads !== undefined) {
+      if (!Array.isArray(rawUploads) || rawUploads.length > 10) {
+        return failed("the agent sent malformed uploads");
+      }
+      for (const raw of rawUploads) {
+        const upload = issuedUploadOf(raw);
+        const batch = fieldsOf(raw)?.["batch"];
+        if (!upload || typeof batch !== "number" || !Number.isInteger(batch)) {
+          return failed("the agent sent a malformed upload");
+        }
+        uploads.push({ batch, ...upload });
+      }
+    }
+    const rawTimeline = answer["timelineUpload"];
+    const timelineUpload =
+      rawTimeline === undefined ? undefined : issuedUploadOf(rawTimeline);
+    if (timelineUpload === null) {
+      return failed("the agent sent a malformed timeline upload");
+    }
+    const requestId = answer["requestId"];
+    const recordingId = answer["recordingId"];
+    return {
+      ok: true,
+      ...(typeof requestId === "string" ? { requestId } : {}),
+      ...(typeof recordingId === "string" ? { recordingId } : {}),
+      ...(rawUploads !== undefined ? { uploads } : {}),
+      ...(timelineUpload ? { timelineUpload } : {}),
+    };
+  }
+  const error = answer["error"];
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as Record<string, unknown>)["code"] === "string"
+  ) {
+    const { code, message } = error as Record<string, unknown>;
+    return {
+      ok: false,
+      error: {
+        code: String(code).slice(0, 64),
+        ...(typeof message === "string"
+          ? { message: message.slice(0, 500) }
+          : {}),
+      },
+    };
+  }
+  return failed("the agent sent an answer without a code");
+}
+
+/** A plain object's own fields, or null for anything else. */
+function fieldsOf(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  // A non-array object read field by field; every field is checked below.
+  return value as Record<string, unknown>;
+}
+
+/** One issued upload, or null when a field is missing or of the wrong type. */
+function issuedUploadOf(value: unknown): Omit<IssuedUpload, "batch"> | null {
+  const fields = fieldsOf(value);
+  if (!fields) return null;
+  const { uploadId, url, headers, expiresAt } = fields;
+  const headerFields = fieldsOf(headers);
+  if (
+    typeof uploadId !== "string" ||
+    typeof url !== "string" ||
+    typeof expiresAt !== "string" ||
+    !headerFields
+  ) {
+    return null;
+  }
+  const plain: Record<string, string> = {};
+  for (const [name, header] of Object.entries(headerFields)) {
+    if (typeof header !== "string") return null;
+    plain[name] = header;
+  }
+  return { uploadId, url, headers: plain, expiresAt };
 }
 
 const OVERTAKING: ReadonlySet<DeskJobEvent["kind"]> = new Set([
