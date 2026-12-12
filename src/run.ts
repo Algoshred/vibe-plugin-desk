@@ -120,6 +120,14 @@ import {
   type MachineVaultRef,
   parseMachineVaultRef,
 } from "./secrets/local-vault.js";
+import {
+  parseRecordingSettings,
+  type RecordedFrame,
+  RECORDING_LIMITS,
+  type RecordingPut,
+  type RecordingSettings,
+  SessionRecorder,
+} from "./record.js";
 import { pngSize } from "./stream.js";
 import { terminalStepRefusal } from "./terminal-gate.js";
 
@@ -361,6 +369,28 @@ function parseOnMachineStepEntry(
 }
 
 /**
+ * Take the session recording setting (`recording { mode }`, P5-13c) out of a
+ * `desk.run` payload. The rest goes to the SDK parser unchanged, so a desk
+ * without recordings and this one read the same request the same way.
+ */
+export function extractRecording(payload: unknown): {
+  runPayload: unknown;
+  recording: RecordingSettings | null;
+} {
+  if (!isPlainObj(payload) || !Object.hasOwn(payload, "recording")) {
+    return { runPayload: payload, recording: null };
+  }
+  const { recording: raw, ...rest } = payload;
+  try {
+    return { runPayload: rest, recording: parseRecordingSettings(raw) };
+  } catch (err) {
+    throw new DeskRunBadRequest(
+      err instanceof Error ? err.message : "recording is not valid",
+    );
+  }
+}
+
+/**
  * Extract step-bound ON_MACHINE vault references from a `desk.run` payload
  * before passing the control-plane-only payload to SDK `parseDeskRunRequest`.
  * Enforces OV1 (no mixing control-plane and ON_MACHINE on the same stepId) and
@@ -587,6 +617,8 @@ interface Job {
   onMachineVaultRefs: ReadonlyMap<string, AuthorizedOnMachineVaultRef>;
   /** Per-job unguessable nonce used to route ON_MACHINE steps through ui-engine. */
   localVaultNonce: string;
+  /** The session recording of this job (P5-13c), when it records. */
+  recorder: SessionRecorder | null;
   /** Active browser `secret_fill` attempt, if one is currently in flight. */
   activeBrowserSecret: {
     attemptId: number;
@@ -620,6 +652,8 @@ export interface DeskRunnerOptions {
   isRecorderActive?: () => boolean;
   /** Optional on-machine local vault resolver (P5-09b); defaults to local agent config. */
   localVault?: LocalVaultResolver;
+  /** How session recordings PUT their uploads (P5-13c); `fetch` by default. */
+  recordingPut?: RecordingPut;
 }
 
 /** How a run request arrived. */
@@ -969,8 +1003,9 @@ export class DeskRunner {
     requester: DeskRequester,
     origin: RunOrigin,
   ): Promise<DeskRunAck> {
+    const { runPayload, recording } = extractRecording(payload);
     const { sanitizedPayload, onMachineVaultRefs } =
-      extractOnMachineRunPayload(payload);
+      extractOnMachineRunPayload(runPayload);
     const parsed = parseDeskRunRequest(sanitizedPayload);
     if (!parsed.ok) throw new DeskRunBadRequest(parsed.error);
     const request = parsed.value;
@@ -1020,6 +1055,7 @@ export class DeskRunner {
           capabilities,
           origin,
           onMachineVaultRefs,
+          recording,
         );
         return this.execute(job, context);
       },
@@ -1200,6 +1236,7 @@ export class DeskRunner {
       string,
       AuthorizedOnMachineVaultRef
     > = new Map(),
+    recording: RecordingSettings | null = null,
   ): Job {
     const scrubber = new SecretScrubber();
     for (const entry of request.secretRefs ?? []) {
@@ -1292,8 +1329,12 @@ export class DeskRunner {
       secretAttemptSeq: 0,
       onMachineVaultRefs,
       localVaultNonce: crypto.randomUUID(),
+      recorder: null,
       activeBrowserSecret: null,
     };
+    if (recording) {
+      job.recorder = this.recorderFor(job, recording, origin);
+    }
     jobRef.current = job;
     this.job = job;
     return job;
@@ -1325,6 +1366,7 @@ export class DeskRunner {
       provider: job.provider,
       stepCount: [...walkSteps(job.script)].length,
     });
+    job.recorder?.start();
     if (job.contact) {
       const watch = setInterval(
         () => this.watchContact(job),
@@ -1333,7 +1375,15 @@ export class DeskRunner {
       (watch as { unref?: () => void }).unref?.();
       job.timers.push(watch);
     }
-    return Promise.race([this.interpret(job), job.force.promise]);
+    const outcome = await Promise.race([
+      this.interpret(job),
+      job.force.promise,
+    ]);
+    // Finish the recording while the task and its lease are still live: the
+    // server accepts its last uploads only until the job's end is reported.
+    // Bounded, so a slow upload delays the end by seconds at most.
+    await this.endRecording(job, outcome.status, outcome.error?.code);
+    return outcome;
   }
 
   /** The job's holder is in control of the machine, under the job's token. */
@@ -1462,7 +1512,9 @@ export class DeskRunner {
         job.needsFreshStepStart = false;
         job.interruptedSecretStepId = null;
         job.steps += 1;
+        job.recorder?.mark({ kind: "step_started", stepId, stepPath });
         if (event.action === "typeSecret") {
+          job.recorder?.markSensitive();
           job.secretStepActive = true;
           this.enterSecretCaptureSuppression(job);
         } else {
@@ -1495,6 +1547,7 @@ export class DeskRunner {
         ) {
           this.leaveSecretCaptureSuppression(job);
         }
+        job.recorder?.mark({ kind: "step_succeeded", stepId, stepPath });
         job.events.push({
           kind: "step_succeeded",
           stepId,
@@ -1533,6 +1586,12 @@ export class DeskRunner {
           message: job.scrubber.scrubText(event.message ?? "the step failed"),
           ...(small ? { detail } : {}),
         };
+        job.recorder?.mark({
+          kind: "step_failed",
+          stepId,
+          stepPath,
+          errorCode: job.lastError.code,
+        });
         job.events.push({
           kind: "step_failed",
           stepId,
@@ -2526,6 +2585,141 @@ export class DeskRunner {
     return job.state;
   }
 
+  // Session recordings (P5-13c) ---------------------------------------------
+
+  /** Finish the job's recording, within a bound that keeps the job's end prompt. */
+  private async endRecording(
+    job: Job,
+    status: DeskRunOutcome["status"],
+    errorCode?: string,
+  ): Promise<void> {
+    const recorder = job.recorder;
+    if (!recorder) return;
+    const outcome =
+      status === "succeeded"
+        ? "succeeded"
+        : status === "cancelled"
+          ? "cancelled"
+          : "failed";
+    // A cancel, the kill switch or a lost bridge ends the job promptly.
+    const prompt =
+      outcome === "cancelled" ||
+      errorCode === "KILL_SWITCH" ||
+      errorCode === "DESK_UNAVAILABLE";
+    const withinMs = prompt
+      ? RECORDING_LIMITS.finishCancelledWithinMs
+      : Math.min(
+          RECORDING_LIMITS.finishWithinMs,
+          Math.max(1_000, job.deadlineMs - Date.now()),
+        );
+    try {
+      await recorder.finish(outcome, withinMs);
+    } catch {
+      // finish never throws; a recording never fails the run.
+    }
+  }
+
+  /**
+   * The recorder of a job that asked for one, or null (with a log line) when
+   * this machine cannot record it: a local script, an agent without the
+   * recording channel, or a desk that does not mask secret fields itself.
+   */
+  private recorderFor(
+    job: Job,
+    settings: RecordingSettings,
+    origin: RunOrigin,
+  ): SessionRecorder | null {
+    const bridge = origin.kind === "bridge" ? this.options.bridge() : null;
+    const request = bridge?.recordingRequest;
+    const kind = this.options.manager.kindOf(job.provider) ?? "";
+    const why =
+      origin.kind !== "bridge"
+        ? "local scripts are not recorded"
+        : !bridge || typeof request !== "function"
+          ? "the agent on this machine is too old to upload recordings; update it"
+          : !SELF_MASKING_KINDS.has(kind)
+            ? "this desk does not mask secret fields itself, so it is not recorded"
+            : !runtimeFrameEncoder()
+              ? "this runtime cannot encode frames"
+              : null;
+    if (why !== null || !bridge || typeof request !== "function") {
+      job.events.push({
+        kind: "log",
+        level: "warn",
+        message: `Session recording is off for this run: ${why ?? "unavailable"}.`,
+      });
+      return null;
+    }
+    return new SessionRecorder({
+      jobId: job.request.jobId,
+      settings,
+      capture: (signal) => this.recordFrame(job, signal),
+      ...(this.options.recordingPut ? { put: this.options.recordingPut } : {}),
+      request: (recordingRequest, signal) =>
+        request.call(bridge, recordingRequest, signal),
+      log: (level, message) => {
+        const text = job.scrubber.scrubText(message);
+        if (level === "warn") this.options.log?.warn(text);
+        else this.options.log?.info(text);
+      },
+    });
+  }
+
+  /**
+   * One recording frame: a screenshot under the person's app scope (windows
+   * of apps they did not approve are blacked out by the provider), from a
+   * desk that masked its secret fields, never during or right after a secret
+   * step and never while a person has the desk. Null skips the frame.
+   */
+  private async recordFrame(
+    job: Job,
+    signal: AbortSignal,
+  ): Promise<RecordedFrame | null> {
+    const { manager, safety } = this.options;
+    const { deskId } = job.request;
+    const quiet = () =>
+      job.state !== "running" ||
+      job.secretStepActive ||
+      job.suppressScreenshotAfterSecret ||
+      manager.isCaptureSuppressed(job.provider, deskId);
+    if (quiet() || !job.context) return null;
+    const permit = await safety.permitWatch(job.requester, job.provider, {
+      deskId,
+      fencingToken: job.context.fencingToken(),
+    });
+    if (!permit.ok || quiet()) return null;
+    const epoch = manager.captureEpochOf(job.provider, deskId);
+    const shot = await manager.inspect(
+      job.provider,
+      deskId,
+      { type: "screenshot" },
+      {
+        timeoutMs: RECORDING_LIMITS.frameIntervalMs * 4,
+        ...(permit.appScope ? { appScope: permit.appScope } : {}),
+        signal,
+      },
+    );
+    // A self-masking desk adds a text when it could not mask.
+    if (!shot.ok || !shot.screenshotPng || shot.text) return null;
+    const encode = runtimeFrameEncoder();
+    const screen = pngSize(shot.screenshotPng);
+    if (!encode || !screen) return null;
+    const size = frameSize(
+      screen,
+      RECORDING_LIMITS.maxFrameWidth,
+      RECORDING_LIMITS.maxFrameHeight,
+    );
+    const jpeg = await encode(shot.screenshotPng, {
+      ...size,
+      quality: RECORDING_LIMITS.jpegQuality,
+    });
+    // Drop the frame if a secret step began while it was taken or encoded.
+    if (quiet() || manager.captureEpochOf(job.provider, deskId) !== epoch) {
+      return null;
+    }
+    return { jpeg, width: size.width, height: size.height };
+  }
+
   /** Drop a screenshot that no one can vouch for (threat review DR10). */
   private maskedOnly(job: Job, result: DeskRemoteResult): DeskRemoteResult {
     if (!result.screenshotPng) return result;
@@ -2866,6 +3060,9 @@ export class DeskRunner {
     const held = job.state === "paused" || job.state === "pausing";
     job.state = "ended";
     job.activeBrowserSecret = null;
+    // Normally finished before the job's end (execute); this covers a job
+    // the guard ended on its own. A recording never changes the job's end.
+    void this.endRecording(job, result.status, result.error?.code);
     this.leaveSecretCaptureSuppression(job);
     job.secretResolver.dispose();
     for (const timer of job.timers) clearTimeout(timer);
