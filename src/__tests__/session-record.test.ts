@@ -440,6 +440,43 @@ describe("SessionRecorder", () => {
     expect(t.finished()?.stopReason).toBe("timeline larger than 1 MiB");
   });
 
+  it("keeps time for finished when a PUT outlasts the end's budget", async () => {
+    const asked: string[] = [];
+    const recorder = new SessionRecorder({
+      jobId: "job-slow",
+      settings: { mode: "always" },
+      capture: async () => null,
+      request: async (r) => {
+        asked.push(r.op);
+        if (r.op !== "upload_request") return { ok: true };
+        return {
+          ok: true,
+          requestId: r.requestId,
+          timelineUpload: {
+            uploadId: "t-1",
+            url: "https://store.example/timeline",
+            headers: {},
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+        };
+      },
+      // Storage that never answers: only an abort ends the PUT.
+      put: (_url, _headers, _body, signal) =>
+        new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          }),
+        ),
+      limits: { frameIntervalMs: 1 },
+    });
+    recorder.start();
+    await Bun.sleep(5);
+    const began = Date.now();
+    await recorder.finish("failed", 300);
+    expect(Date.now() - began).toBeLessThan(1_500);
+    expect(asked).toEqual(["upload_request", "finished"]);
+  });
+
   it("does nothing when it never started, and finishes once", async () => {
     const t = fake();
     await t.recorder.finish("failed");

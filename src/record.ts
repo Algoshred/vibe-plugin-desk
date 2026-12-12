@@ -65,6 +65,8 @@ export const RECORDING_LIMITS = {
   putTimeoutMs: 60_000,
   /** One bridge request gives up after this long. */
   requestTimeoutMs: 20_000,
+  /** Of the end's budget, the time kept for the `finished` request. */
+  finishReserveMs: 5_000,
   /** How long the end of a job may wait for the last uploads. */
   finishWithinMs: 30_000,
   /** The same for a cancelled job, which must end within 10 seconds. */
@@ -378,9 +380,17 @@ export class SessionRecorder {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (!this.started) return;
-    const deadline = AbortSignal.timeout(
-      Math.max(1, Math.min(withinMs, this.limits.finishWithinMs)),
+    // The uploads get the budget less a reserve, so the `finished` request
+    // always has time of its own and is never sent with a spent deadline.
+    const budget = Math.max(1, Math.min(withinMs, this.limits.finishWithinMs));
+    const reserve = Math.min(
+      this.limits.finishReserveMs,
+      Math.floor(budget / 3),
     );
+    const deadline = AbortSignal.timeout(Math.max(1, budget - reserve));
+    const last = () => AbortSignal.timeout(Math.max(1, reserve));
+    // Uploads still running at the deadline are abandoned.
+    deadline.addEventListener("abort", () => this.stop.abort(), { once: true });
     try {
       this.closeBatch();
       await this.drain(deadline);
@@ -396,7 +406,7 @@ export class SessionRecorder {
             batchTotal,
             discard: true,
           },
-          deadline,
+          last(),
         );
         return;
       }
@@ -421,7 +431,7 @@ export class SessionRecorder {
             : {}),
           ...(this.touchedSensitive ? { touchedSensitive: true } : {}),
         },
-        deadline,
+        last(),
       );
     } catch (err) {
       this.options.log?.(
@@ -528,7 +538,7 @@ export class SessionRecorder {
     this.uploading = (async () => {
       while (this.queue.length > 0) {
         const next = this.queue[0]!;
-        if (this.stopReason === null) {
+        if (this.stopReason === null && !this.stop.signal.aborted) {
           await this.uploadBatch(next).catch(() => undefined);
         }
         this.queue.shift();
@@ -614,7 +624,7 @@ export class SessionRecorder {
       deadline,
     );
     if (issued === "fatal" || !issued?.timelineUpload) return null;
-    return (await this.putBytes(issued.timelineUpload, body))
+    return (await this.putBytes(issued.timelineUpload, body, deadline))
       ? issued.timelineUpload.uploadId
       : null;
   }
@@ -659,6 +669,7 @@ export class SessionRecorder {
   private async putBytes(
     upload: Omit<IssuedUpload, "batch">,
     body: Uint8Array,
+    deadline?: AbortSignal,
   ): Promise<boolean> {
     const headers = checkIssuedUpload(upload, body.byteLength);
     if (!headers) {
@@ -678,7 +689,11 @@ export class SessionRecorder {
         upload.url,
         headers,
         body,
-        AbortSignal.any([AbortSignal.timeout(timeoutMs), this.stop.signal]),
+        AbortSignal.any([
+          AbortSignal.timeout(timeoutMs),
+          this.stop.signal,
+          ...(deadline ? [deadline] : []),
+        ]),
       );
       return status >= 200 && status < 300;
     } catch {
