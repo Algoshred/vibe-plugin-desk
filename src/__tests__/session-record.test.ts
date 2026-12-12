@@ -477,6 +477,46 @@ describe("SessionRecorder", () => {
     expect(asked).toEqual(["upload_request", "finished"]);
   });
 
+  it("cuts the end short when hurried, still sending finished", async () => {
+    const asked: string[] = [];
+    const recorder = new SessionRecorder({
+      jobId: "job-hurry",
+      settings: { mode: "always" },
+      capture: async () => null,
+      request: async (r) => {
+        asked.push(r.op);
+        if (r.op !== "upload_request") return { ok: true };
+        return {
+          ok: true,
+          requestId: r.requestId,
+          timelineUpload: {
+            uploadId: "t-1",
+            url: "https://store.example/timeline",
+            headers: {},
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+        };
+      },
+      put: (_url, _headers, _body, signal) =>
+        new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          }),
+        ),
+      limits: { frameIntervalMs: 1 },
+    });
+    recorder.start();
+    await Bun.sleep(5);
+    const hurry = new AbortController();
+    const began = Date.now();
+    const done = recorder.finish("succeeded", 30_000, hurry.signal);
+    await Bun.sleep(50);
+    hurry.abort();
+    await done;
+    expect(Date.now() - began).toBeLessThan(2_000);
+    expect(asked).toEqual(["upload_request", "finished"]);
+  });
+
   it("does nothing when it never started, and finishes once", async () => {
     const t = fake();
     await t.recorder.finish("failed");

@@ -67,6 +67,8 @@ export const RECORDING_LIMITS = {
   requestTimeoutMs: 20_000,
   /** Of the end's budget, the time kept for the `finished` request. */
   finishReserveMs: 5_000,
+  /** The same once a cancel or the kill switch hurried the end. */
+  finishHurriedReserveMs: 1_000,
   /** How long the end of a job may wait for the last uploads. */
   finishWithinMs: 30_000,
   /** The same for a cancelled job, which must end within 10 seconds. */
@@ -374,6 +376,7 @@ export class SessionRecorder {
   async finish(
     outcome: "succeeded" | "failed" | "cancelled",
     withinMs: number = this.limits.finishWithinMs,
+    hurry?: AbortSignal,
   ): Promise<void> {
     if (this.ended) return;
     this.ended = true;
@@ -387,8 +390,22 @@ export class SessionRecorder {
       this.limits.finishReserveMs,
       Math.floor(budget / 3),
     );
-    const deadline = AbortSignal.timeout(Math.max(1, budget - reserve));
-    const last = () => AbortSignal.timeout(Math.max(1, reserve));
+    // A cancel or the kill switch arriving now (`hurry`) ends the uploads at
+    // once and leaves `finished` a short reserve, so the job still ends
+    // within its cancel bound.
+    const deadline = AbortSignal.any([
+      AbortSignal.timeout(Math.max(1, budget - reserve)),
+      ...(hurry ? [hurry] : []),
+    ]);
+    const last = () =>
+      AbortSignal.timeout(
+        Math.max(
+          1,
+          hurry?.aborted
+            ? Math.min(reserve, this.limits.finishHurriedReserveMs)
+            : reserve,
+        ),
+      );
     // Uploads still running at the deadline are abandoned.
     deadline.addEventListener("abort", () => this.stop.abort(), { once: true });
     try {
@@ -684,17 +701,15 @@ export class SessionRecorder {
       ? Math.min(this.limits.putTimeoutMs, Math.max(0, expiresAt - this.now()))
       : this.limits.putTimeoutMs;
     if (timeoutMs <= 0) return false;
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(timeoutMs),
+      this.stop.signal,
+      ...(deadline ? [deadline] : []),
+    ]);
+    // Never start a PUT whose time is already up.
+    if (signal.aborted) return false;
     try {
-      const status = await this.put(
-        upload.url,
-        headers,
-        body,
-        AbortSignal.any([
-          AbortSignal.timeout(timeoutMs),
-          this.stop.signal,
-          ...(deadline ? [deadline] : []),
-        ]),
-      );
+      const status = await this.put(upload.url, headers, body, signal);
       return status >= 200 && status < 300;
     } catch {
       return false;

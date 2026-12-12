@@ -1381,9 +1381,29 @@ export class DeskRunner {
     ]);
     // Finish the recording while the task and its lease are still live: the
     // server accepts its last uploads only until the job's end is reported.
-    // Bounded, so a slow upload delays the end by seconds at most.
-    await this.endRecording(job, outcome.status, outcome.error?.code);
-    return outcome;
+    // Bounded, so a slow upload delays the end by seconds at most, and a
+    // cancel or the kill switch arriving meanwhile cuts it short.
+    if (!job.recorder) return outcome;
+    const hurry = new AbortController();
+    const late: { outcome: DeskRunOutcome | null } = { outcome: null };
+    const onCancel = () => hurry.abort();
+    job.cancel.signal.addEventListener("abort", onCancel, { once: true });
+    void job.force.promise.then((forced) => {
+      late.outcome = forced;
+      hurry.abort();
+    });
+    try {
+      await this.endRecording(
+        job,
+        outcome.status,
+        outcome.error?.code,
+        hurry.signal,
+      );
+    } finally {
+      job.cancel.signal.removeEventListener("abort", onCancel);
+    }
+    // The kill switch (or another forced end) during the recording's end wins.
+    return late.outcome ?? outcome;
   }
 
   /** The job's holder is in control of the machine, under the job's token. */
@@ -2592,6 +2612,7 @@ export class DeskRunner {
     job: Job,
     status: DeskRunOutcome["status"],
     errorCode?: string,
+    hurry?: AbortSignal,
   ): Promise<void> {
     const recorder = job.recorder;
     if (!recorder) return;
@@ -2613,7 +2634,7 @@ export class DeskRunner {
           Math.max(1_000, job.deadlineMs - Date.now()),
         );
     try {
-      await recorder.finish(outcome, withinMs);
+      await recorder.finish(outcome, withinMs, hurry);
     } catch {
       // finish never throws; a recording never fails the run.
     }

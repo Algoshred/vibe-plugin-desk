@@ -51,6 +51,8 @@ interface Options {
   channel?: boolean;
   /** What the screenshot returns: masked (default), unmasked, or nothing. */
   shot?: "masked" | "unmasked";
+  /** Storage never answers a PUT (only an abort ends it). */
+  hangingStore?: boolean;
 }
 
 async function setup(options: Options = {}) {
@@ -138,9 +140,14 @@ async function setup(options: Options = {}) {
     safety,
     bridge: () => bridge,
     limits: { quiesceMs: 100 },
-    recordingPut: async (url) => {
+    recordingPut: (url, _headers, _body, signal) => {
       puts.push(url);
-      return 200;
+      if (!options.hangingStore) return Promise.resolve(200);
+      return new Promise<number>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        }),
+      );
     },
   });
   const remote = new DeskRemote(manager, safety, undefined, runner);
@@ -287,6 +294,21 @@ describe("a recorded script", () => {
     await t.remote.run(t.request(slow(50), { recording: { mode: "always" } }));
     await t.until(() => t.runner.current() === null);
     expect(t.logs().join("\n")).toContain("too old to upload recordings");
+  }, 30_000);
+
+  it("ends promptly when cancelled while the recording finishes", async () => {
+    const t = await setup({ hangingStore: true });
+    await t.remote.run(t.request(slow(300), { recording: { mode: "always" } }));
+    // The script is over: its only batch is closed and uploading when the
+    // recording's end starts, and storage never answers.
+    await t.until(() => t.asked.some((r) => r.op === "upload_request"));
+    const began = Date.now();
+    expect(await t.remote.cancel({ jobId: "job-1" })).toMatchObject({
+      cancelled: true,
+    });
+    await t.until(() => t.runner.current() === null, 10_000);
+    expect(Date.now() - began).toBeLessThan(5_000);
+    expect(t.asked.some((r) => r.op === "finished")).toBe(true);
   }, 30_000);
 
   it("records nothing when the request does not ask", async () => {
